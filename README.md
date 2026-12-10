@@ -19,9 +19,11 @@ shells, permission modes, sandboxes, browsers or the applications that use it.
 
 This package is a project of its own: its own `pyproject.toml`, its own
 wheel and sdist, its own contract suite and its own CI, and it imports
-nothing of the repository that hosts it. It is not a dependency of
+nothing of the repository that hosts it. It is not a RUNTIME dependency of
 `chatgpt-use` - the application does not use it yet, and the wiring of its
-call sites is chatgpt-use#85.
+call sites is chatgpt-use#85. The consumers pin the release as a DEV
+dependency, so the parity between the library and the code that is here
+now is checked on real child processes before the old mechanics go.
 
 Its HOME is this repository, `gazon1/pgroups`, and it came here by the MOVE
 that repository's issue #4 asked for - "Move the existing process-kit
@@ -814,9 +816,10 @@ its own CI: the contract suite runs on real child processes on every change,
 and the wheel smoke test proves that the built artifacts install and run
 outside this checkout.
 
-The package is deliberately NOT a dependency of `chatgpt-use`: a published
-wheel must not depend on an unpublished one, and the release that the
-consumers pin is published here - see "The release".
+The package is deliberately NOT a RUNTIME dependency of `chatgpt-use` yet:
+a published wheel must not carry a dependency the published code does not
+use, and the release that the consumers pin is published here - see "The
+release".
 
 ## Licence
 
