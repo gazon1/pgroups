@@ -546,20 +546,30 @@ def test_a_look_that_runs_out_of_time_is_not_a_look_that_found_nothing(
     could look at was stopped.
     """
 
+    # The leader is asked about apart: the walk skips its number without
+    # reading it. The listing of the test holds the whole range, so the
+    # number the machine gave the child - if it fell into that range - is
+    # one entry that is NOT read, and the count of the reads depends on it.
+    leader = [0]
+
     class FakeEntry:
         def __init__(self, name: str) -> None:
             self.name = name
 
     class FakeListing:
         def __enter__(self) -> Iterator[FakeEntry]:
-            return iter(FakeEntry(str(number)) for number in range(1000, 4000))
+            return iter(
+                FakeEntry(str(number))
+                for number in range(1000, 4000)
+                if number != leader[0]
+            )
 
         def __exit__(self, *exc: object) -> bool:
             return False
 
     class OneEntry:
         def __enter__(self) -> Iterator[FakeEntry]:
-            return iter([FakeEntry("1000")])
+            return iter([FakeEntry(str(1000 if leader[0] != 1000 else 1001))])
 
         def __exit__(self, *exc: object) -> bool:
             return False
@@ -589,10 +599,12 @@ def test_a_look_that_runs_out_of_time_is_not_a_look_that_found_nothing(
     proc = spawn_tree(LEADER, base, 30.0, "stay")
     try:
         wait_for_pid(base)
+        leader[0] = proc.pid
         # A look with time to spare reads the whole listing and finds a
         # group that holds nothing that runs.
         assert backend.group_state(proc, time.monotonic() + 60.0) is backend.GroupState.EMPTY
-        assert len(reads) == 3000, f"the whole listing was not read: {len(reads)}"
+        expected = 3000 - (1 if 1000 <= proc.pid <= 3999 else 0)
+        assert len(reads) == expected, f"the whole listing was not read: {len(reads)}"
 
         # A look with no time to spare stops, and a look that did not
         # finish is not an empty group.
