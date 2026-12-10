@@ -3094,3 +3094,173 @@ def test_a_child_that_another_reaper_took_is_gone_and_not_ours(
     finally:
         monkeypatch.undo()
         assert wait_gone(proc.pid)
+
+
+#: A child that starts a descendant that LEAVES the group with `setsid()`
+#: and records the pids and the group of BOTH: the test that uses it has
+#: to prove that the descendant really left the group, and not only that
+#: it was not stopped.
+LEAVES_AND_RECORDS = (
+    "import os, subprocess, sys, time; "
+    "p = subprocess.Popen([sys.executable, '-c', "
+    "'import os, time; os.setsid(); time.sleep(30)']); "
+    "open(sys.argv[1], 'w').write(f'{os.getpid()} {os.getpgid(0)} {p.pid}'); "
+    "sys.stdout.flush(); time.sleep(30)"
+)
+
+#: A child that records its own pid and sleeps: the test that uses it has
+#: to know that the child is UP before it says anything about it, and it
+#: has to be able to look at it while it runs.
+SLEEPS_AFTER_RECORDING = (
+    "import os, sys, time; "
+    "open(sys.argv[1], 'w').write(str(os.getpid())); "
+    "sys.stdout.flush(); time.sleep({seconds})"
+)
+
+#: A child that records its own pid and waits for a FILE to appear: the
+#: test that uses it decides when the child ends, so the window in which
+#: the child runs is the window the test chose and not a guess. The wait
+#: is a comprehension and not a `while`: a compound statement cannot
+#: follow a semicolon.
+WAITS_FOR_A_FILE_AFTER_RECORDING = (
+    "import os, sys, time; "
+    "open(sys.argv[1], 'w').write(str(os.getpid())); "
+    "sys.stdout.flush(); "
+    "[time.sleep(0.02) for _ in iter(lambda: not os.path.exists(sys.argv[2]), False)]"
+)
+
+
+def test_the_escape_boundary_is_pinned(tmp_path: Path) -> None:
+    """A descendant that calls `setsid()` escapes, survives, and is not ours.
+
+    The three facts are ONE boundary, and a test that proves only one of
+    them proves half of it: the descendant left the group - its group is
+    not the group's any more - it SURVIVED the stop of that group, and the
+    library does not claim it: it left on its own, so the library does not
+    own it, and a handle that said it did would be a lie.
+
+    A process group is not a containment mechanism, and a test that does
+    not pin that would let a future change claim a containment the
+    mechanism does not have while every other test stayed green.
+    """
+    pidfile = tmp_path / "pids"
+    # The descendant is a real process, and it outlives the group: so the
+    # whole scenario is under ONE cleanup, and a failure of any of the
+    # assertions below still takes the descendant down with it.
+    descendant: int | None = None
+    try:
+        result = run(python(LEAVES_AND_RECORDS, str(pidfile)), group_policy(timeout=1.0))
+        assert isinstance(result.outcome, TimedOut)
+        leader, group, descendant = (int(part) for part in pidfile.read_text().split())
+        assert alive(descendant), "the descendant that left the group was stopped anyway"
+        assert os.getpgid(descendant) != group, "the descendant is still in the group it left"
+        assert os.getpgid(descendant) == descendant, "the descendant leads no group of its own"
+        assert result.left_running is None, (
+            "a descendant that left the group was handed back as ours"
+        )
+        assert leader != descendant
+    finally:
+        # The failure may have come BEFORE the pid was read - and the pid
+        # is in the file all the same: the leader writes it as soon as the
+        # descendant exists, so the cleanup recovers it from there. A
+        # descendant that outlived the group is a real process, and it must
+        # not outlive the test either.
+        if descendant is None:
+            with contextlib.suppress(OSError, ValueError, IndexError):
+                descendant = int(pidfile.read_text().split()[2])
+        if descendant is not None:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                os.kill(descendant, signal.SIGKILL)
+            wait_not_running(descendant)
+
+
+def test_the_readme_does_not_claim_a_containment_the_group_does_not_have() -> None:
+    """The limit is said where the caller reads it, and not only in the code.
+
+    A caller that reads the README has to be told that a descendant that
+    walks out of the group is not stopped - the promise is the narrow one,
+    and a document that hid it would be a claim the library does not make.
+    """
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+    assert "not a containment mechanism" in readme
+    assert "setsid()" in readme
+
+
+def test_a_cancelled_invocation_does_not_cancel_another(tmp_path: Path) -> None:
+    """A cancel flag belongs to ONE invocation, and to no other.
+
+    Two runs at the same time, each with its own child and its own owned
+    group, and the cancel flag of ONE of them set: the other run is not
+    touched. Its child keeps running, and the run ends with the answer
+    its own child gave.
+
+    The flag is per invocation on purpose, and the group is per invocation
+    on purpose - so the two runs have nothing to share. A test that ran
+    them one after the other would prove nothing about that: the point is
+    that they are alive AT THE SAME TIME.
+    """
+    kept_pid = tmp_path / "kept"
+    cancelled_pid = tmp_path / "cancelled"
+    release = tmp_path / "release"
+    cancel = threading.Event()
+    results: dict[str, RawResult] = {}
+
+    def _run(key: str, command: CommandSpec, **kwargs: Any) -> None:
+        results[key] = run(command, group_policy(timeout=20.0), **kwargs)
+
+    kept = threading.Thread(
+        target=_run,
+        args=(
+            "kept",
+            python(WAITS_FOR_A_FILE_AFTER_RECORDING, str(kept_pid), str(release)),
+        ),
+    )
+    cancelled = threading.Thread(
+        target=_run,
+        args=("cancelled", python(SLEEPS_AFTER_RECORDING.format(seconds=30), str(cancelled_pid))),
+        kwargs={"cancelled": cancel},
+    )
+    kept.start()
+    cancelled.start()
+    try:
+        # Both children are UP: the two runs overlap, and the flag of one
+        # of them is set while the other one is still running.
+        assert _wait_for(kept_pid), "the first child never started"
+        assert _wait_for(cancelled_pid), "the second child never started"
+        cancel.set()
+        cancelled.join(timeout=15.0)
+        assert not cancelled.is_alive(), "the cancelled run did not end"
+        assert isinstance(results["cancelled"].outcome, Cancelled)
+        # The other run is untouched: its child is still working, and it
+        # was not stopped with the other one.
+        assert alive(int(kept_pid.read_text())), "the other invocation was cancelled too"
+        # The other child is let go, and its run ends with its own answer.
+        release.write_text("go")
+        kept.join(timeout=30.0)
+        assert not kept.is_alive(), "the other invocation did not end"
+        assert isinstance(results["kept"].outcome, Exited)
+        assert results["kept"].returncode == 0
+        assert results["kept"].left_running is None
+    finally:
+        # The cleanup does NOT replace the error that brought us here: it
+        # says nothing, it fails nothing, and it leaves no thread and no
+        # child behind - a failure of an assertion above must not leave a
+        # child running until its own timeout.
+        cancel.set()
+        with contextlib.suppress(OSError):
+            release.write_text("go")
+        for pid_file in (kept_pid, cancelled_pid):
+            with contextlib.suppress(OSError, ValueError):
+                os.kill(int(pid_file.read_text()), signal.SIGKILL)
+        kept.join(timeout=5.0)
+        cancelled.join(timeout=5.0)
+
+
+def _wait_for(path: Path, timeout: float = 10.0) -> bool:
+    """Wait for a child to record its pid, and say whether it did."""
+    stop = time.monotonic() + timeout
+    while time.monotonic() < stop:
+        if path.exists() and path.read_text().strip():
+            return True
+        time.sleep(0.02)
+    return False
