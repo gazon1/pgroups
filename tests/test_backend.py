@@ -559,9 +559,7 @@ def test_a_look_that_runs_out_of_time_is_not_a_look_that_found_nothing(
     class FakeListing:
         def __enter__(self) -> Iterator[FakeEntry]:
             return iter(
-                FakeEntry(str(number))
-                for number in range(1000, 4000)
-                if number != leader[0]
+                FakeEntry(str(number)) for number in range(1000, 4000) if number != leader[0]
             )
 
         def __exit__(self, *exc: object) -> bool:
