@@ -66,8 +66,8 @@ def test_the_package_does_not_import_a_consumer() -> None:
 def test_the_version_is_pinned_and_immutable() -> None:
     project = _config()["project"]
     assert isinstance(project, dict)
-    assert project["version"] == "0.2.0"
-    assert "0.2.0" in (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert project["version"] == "0.3.0"
+    assert "0.3.0" in (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
 
 
 def test_the_classifiers_match_the_range_the_package_claims() -> None:

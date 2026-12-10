@@ -1,6 +1,6 @@
 [project]
 name = "process-kit"
-version = "0.2.0"
+version = "0.3.0"
 description = "The shared synchronous process primitives: the direct child and the owned process group."
 readme = "README.md"
 # The range BOTH consumers actually need and that the package's own CI

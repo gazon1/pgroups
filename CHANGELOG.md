@@ -16,12 +16,20 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-11
+
 The lifecycle is split out of the runner, the answer about the group is one
 of three, and the ownership of a number is not lost by a question that
 failed. The public API does not change.
 
 ### Changed
 
+- THE FIRST PUBLISHED RELEASE. The package is published from THIS
+  repository: a tag, and the wheel and the sdist built from it attached to
+  a GitHub Release. The release is immutable - the tag and its assets
+  cannot be changed or deleted once it is published - and a consumer pins
+  the released asset, never a branch and never a checkout. The name
+  `process-kit` on PyPI belongs to another project, so the release is here.
 - THE LICENCE TRAVELS WITH THE CODE. The package is cut out of another
   repository, and the wheel ships the notice of the author the code was
   written by: `src/process_kit/LICENSE` is the package's own file, and the
