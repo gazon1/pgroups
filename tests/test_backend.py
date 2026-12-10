@@ -571,8 +571,12 @@ def test_a_look_that_runs_out_of_time_is_not_a_look_that_found_nothing(
     def slow_read(name: str) -> bytes:
         reads.append(name)
         # The read of the ONE entry of the last listing crosses the
-        # deadline: the walk ends AFTER the window it was given.
-        time.sleep(0.03 if slow[0] else 0.01)
+        # deadline: the walk ends AFTER the window it was given. The read
+        # of an ordinary entry is short: the whole listing has to be read
+        # inside the generous window below, and a sleep that was long
+        # enough to make that window tight would make the test a race
+        # against the machine it runs on.
+        time.sleep(0.03 if slow[0] else 0.002)
         # A process of ANOTHER group: the walk goes on, and the deadline is
         # what ends it.
         return f"1 (x) S 1 {4242 + int(name)}".encode()
