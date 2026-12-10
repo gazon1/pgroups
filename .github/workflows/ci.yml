@@ -1,0 +1,38 @@
+# The library's own gate: lint, type check, the real-process tests and the
+# wheel and sdist smoke test. The package is stdlib-only, so the matrix is
+# narrow on purpose - Linux and the Python the consumers run.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12"]
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install the pinned tools
+        run: uv sync --locked
+      - name: The formatting
+        run: uv run ruff format --check --diff .
+      - name: The lint
+        run: uv run ruff check .
+      - name: The type check
+        run: uv run ty check
+      - name: The tests, on real child processes
+        run: uv run pytest
+      - name: The wheel and the sdist install and run a real child
+        run: bash scripts/smoke-wheel.sh
