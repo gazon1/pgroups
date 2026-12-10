@@ -132,3 +132,41 @@ def test_the_public_api_is_small() -> None:
         "run",
         "stop_left_running",
     ]
+
+
+def _holder(text: str) -> str:
+    """The copyright line the licence names."""
+    for line in text.splitlines():
+        if line.startswith("Copyright"):
+            return line
+    raise AssertionError("the licence names no copyright holder")
+
+
+def test_the_package_ships_the_licence_the_code_was_cut_out_with() -> None:
+    """THE LICENCE TRAVELS WITH THE CODE.
+
+    The package was cut out of another repository, and the code carries the
+    notice of the author it was written by. The licence that names that
+    author is the one the wheel ships, and the metadata points at it: a
+    wheel that shipped another file would ship a notice that is not the one
+    the code came with.
+    """
+    licence = (SOURCE / "LICENSE").read_text(encoding="utf-8")
+    assert "MIT License" in licence
+    project = _config()["project"]
+    assert isinstance(project, dict)
+    assert project["license"] == "MIT"
+    assert project["license-files"] == ["src/process_kit/LICENSE"]
+
+
+def test_the_readme_names_the_holder_the_licence_names() -> None:
+    """The README, the licence and the metadata agree on the holder.
+
+    The licence names the author of the code. The README says who that is,
+    and the two may not drift: a package that claims a different holder
+    than its licence names is a licensing question nobody answered on
+    purpose.
+    """
+    licence = (SOURCE / "LICENSE").read_text(encoding="utf-8")
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert _holder(licence) in readme

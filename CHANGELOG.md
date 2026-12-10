@@ -22,6 +22,14 @@ failed. The public API does not change.
 
 ### Changed
 
+- THE LICENCE TRAVELS WITH THE CODE. The package is cut out of another
+  repository, and the wheel ships the notice of the author the code was
+  written by: `src/process_kit/LICENSE` is the package's own file, and the
+  metadata points at it. The repository's own `LICENSE` is the repository's.
+  The two name the same person under two names, and the package's own test
+  keeps the licence, the README and the metadata from drifting apart - a
+  package that claims a different holder than its licence names is a
+  licensing question nobody answered on purpose.
 - THE DRAIN READS PIPES, AND ONLY PIPES. The selector the runner built
   carries the pipes of the child AND the writer of the payload, and the
   two are told apart by their kind: a pipe is read, and a writer is

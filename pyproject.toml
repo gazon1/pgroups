@@ -7,7 +7,11 @@ readme = "README.md"
 # tests: the intersection, not either project's metadata copied over.
 requires-python = ">=3.12,<3.13"
 license = "MIT"
-license-files = ["LICENSE"]
+# The licence the CODE was cut out with travels with the code: it is the
+# package's own file, and it is not the repository's file. The two name
+# the same holder - the same person, under two names - and the package's
+# own test keeps the licence, the README and the metadata from drifting.
+license-files = ["src/process_kit/LICENSE"]
 # Nothing at runtime: the package is the standard library and nothing else.
 # A consumer that needs more than that needs it in its own code.
 dependencies = []

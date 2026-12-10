@@ -796,11 +796,11 @@ consumers pin is this repository's own business - pgroups#4, step 7.
 
 ## Licence
 
-MIT - the same licence, and the same copyright holder, as the repository this
-package lives in: `Copyright (c) 2026 leeguooooo`. The package is developed
-inside that repository, so it carries its licence unchanged (see `LICENSE`),
-and the repository's own test keeps the two from drifting apart.
-
-The standalone repository has an owner of its own, and the holder changes
-with it: until that owner is confirmed, the licence and the holder are the
-repository's.
+MIT - the licence the CODE was cut out with travels with the code:
+`Copyright (c) 2026 leeguooooo`. It is the package's own file,
+`src/process_kit/LICENSE`, and the wheel ships it; the repository's own
+`LICENSE` is the repository's, and the two name the same person under two
+names. The package's own test keeps the licence, this README and the
+metadata from drifting apart: a package that claims a different holder
+than the one its licence names is a licensing question nobody answered on
+purpose.
