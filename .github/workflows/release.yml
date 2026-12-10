@@ -1,0 +1,81 @@
+name: release
+
+# The release is built from the TAG, and the tag IS the source of the
+# release: a version that is not a tag is not a release, and a release
+# never depends on a moving branch.
+#
+# The artifacts are attached to a GitHub Release, and this repository has
+# immutable releases enabled: once the release is published, the tag and
+# the assets cannot be changed or deleted, so a consumer that pins the
+# asset URL pins the BYTES.
+#
+# The package is not on PyPI: the name `process-kit` there belongs to
+# another project. This repository publishes the release the consumers pin.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The tag to publish"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # the release and its assets
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # A manual run publishes the TAG it names, not whatever main is now.
+          ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
+      - name: Install uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          python-version: "3.12"
+      - name: check that the tag is the version of the package
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$'; then
+            echo "error: '$TAG' is not a version tag (vX.Y.Z)" >&2
+            exit 1
+          fi
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' pyproject.toml | head -1)"
+          if [ "$version" != "${TAG#v}" ]; then
+            echo "error: tag '$TAG' does not match the package version '$version'" >&2
+            exit 1
+          fi
+      - name: build the wheel and the sdist
+        run: uv build --out-dir dist
+      - name: publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The notes are the section of the changelog that belongs to this
+          # version: the changelog is the record, and it is said once.
+          notes="$(awk -v tag="${TAG#v}" '
+            index($0, "## [" tag "]") == 1 {inside=1; next}
+            inside && /^## \[/ {exit}
+            inside {print}
+          ' CHANGELOG.md)"
+          if [ -z "$notes" ]; then
+            echo "error: the changelog has no section for '${TAG#v}'" >&2
+            exit 1
+          fi
+          gh release create "$TAG" dist/* \
+            --title "process-kit ${TAG#v}" \
+            --notes "$notes" \
+            --verify-tag
+      - name: the published wheel installs and runs a real child
+        run: bash scripts/smoke-release.sh "$TAG"

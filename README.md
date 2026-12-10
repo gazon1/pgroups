@@ -12,7 +12,7 @@ shells, permission modes, sandboxes, browsers or the applications that use it.
 - **Runtime dependencies:** none. The standard library and nothing else.
 - **Supported range:** Python 3.12 on Linux - the intersection of what both
   consumers actually need and what this package's own CI tests.
-- **Version:** `0.2.0`. The version is immutable: a consumer pins a released
+- **Version:** `0.3.0`. The version is immutable: a consumer pins a released
   version, and a release never depends on a moving branch.
 
 ## Where this package lives
@@ -33,6 +33,30 @@ lived in one place before this and it lives in one place now.
 The reasoning is in ONE place and not in two: ADR 0010 of the
 `chatgpt-use` repository, "The synchronous supervisor and no cgroup", which
 says why the contract is what it is.
+
+## The release
+
+A release is a TAG and the artifacts built from it: the wheel and the
+sdist, attached to a GitHub Release. This repository has immutable releases
+enabled, so a published tag and its assets cannot be changed or deleted
+afterwards - a consumer that pins the asset pins the BYTES.
+
+A consumer pins the exact version, never a branch and never a checkout:
+
+```toml
+dependencies = [
+    "process-kit @ https://github.com/gazon1/pgroups/releases/download/v0.3.0/process_kit-0.3.0-py3-none-any.whl",
+]
+```
+
+The package is not on PyPI: the name `process-kit` there belongs to another
+project. The release is published here, and the URL above is what a
+consumer pins.
+
+The release is built and proved by `.github/workflows/release.yml`: it
+builds from the tag, publishes the assets, and then installs the PUBLISHED
+wheel into a clean environment and runs a real child from it. The same
+check runs anywhere with `bash scripts/smoke-release.sh v0.3.0`.
 
 ## The public API
 
@@ -792,7 +816,7 @@ outside this checkout.
 
 The package is deliberately NOT a dependency of `chatgpt-use`: a published
 wheel must not depend on an unpublished one, and the release that the
-consumers pin is this repository's own business - pgroups#4, step 7.
+consumers pin is published here - see "The release".
 
 ## Licence
 
