@@ -1409,7 +1409,7 @@ def test_the_measured_child_is_reaped_and_the_cleanup_is_empty(host, mode):
         assert record[key] == "", f"the subtree of {key} was not cleaned up: {record[key]}"
 
 
-def test_the_scratch_of_the_spawn_race_goes_away_even_when_it_fails(monkeypatch):
+def test_the_scratch_of_the_spawn_race_goes_away_even_when_it_fails(monkeypatch, tmp_path):
     """A scenario that fails in the middle does not leave its files behind."""
 
     before = set(Path("/tmp").glob("poc-scratch-*"))
@@ -1417,6 +1417,11 @@ def test_the_scratch_of_the_spawn_race_goes_away_even_when_it_fails(monkeypatch)
     def failing(root, scratch):
         raise RuntimeError("the scenario failed in the middle")
 
+    # The scratch is what this test is about, and the scratch does not
+    # need a cgroup: the root of the subtree is a directory here, so the
+    # test runs on every host - and a host that cannot do the experiment
+    # does not have to skip it.
+    monkeypatch.setattr(scenarios, "cgroup_root", lambda: tmp_path)
     monkeypatch.setattr(scenarios, "_spawn_race", failing)
     with pytest.raises(RuntimeError):
         scenarios.scenario_spawn_race()
