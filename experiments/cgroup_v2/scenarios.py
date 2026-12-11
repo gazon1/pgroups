@@ -407,8 +407,9 @@ def _spawn_race(root: Path, scratch: _Scratch) -> dict:
     measured_pid = 0
     try:
         try:
-            pid = workload.spawn_clone3([sys.executable, CHILD, "marker", str(marker)])
-            clone_pid = pid
+            spawned = workload.spawn_clone3([sys.executable, CHILD, "marker", str(marker)])
+            pid = spawned
+            clone_pid = spawned
         except UnsupportedHost as exc:
             record["clone3"] = {
                 "placed": False,
@@ -436,12 +437,22 @@ def _spawn_race(root: Path, scratch: _Scratch) -> dict:
                 "in_cgroup_when_the_code_ran": workload.contains(pid),
                 "marker_written": marker.exists(),
                 "cgroup_of_the_code": code_cgroup,
+                # The placement is told apart: PLACED is a child that is
+                # in the subtree, EXITED is a child that had already left
+                # when the placement was checked, and MISPLACED is a child
+                # that is alive somewhere else.  An EXITED placement is a
+                # run only when the program proved that it ran - the marker
+                # is the proof.
+                "placement": spawned.placement.state,
+                "the_workload_is_running": spawned.running,
+                "the_program_ran": marker.exists(),
             }
         # The MEASUREMENT: the same call, with nobody verifying it.  The
         # child is given the time to say where IT is, so that the answer
         # does not depend on the parent reading a file in a hurry.
         try:
-            measured_pid = workload.clone3_into([sys.executable, CHILD, "marker", str(measured)])
+            measured_child = workload.clone3_into([sys.executable, CHILD, "marker", str(measured)])
+            measured_pid = measured_child
         except UnsupportedHost as exc:
             record["clone3_measured"] = {
                 "the_call_was_refused": True,
@@ -457,6 +468,10 @@ def _spawn_race(root: Path, scratch: _Scratch) -> dict:
                 "in_the_subtree": workload.contains(measured_pid),
                 "cgroup_of_the_child": cgroup_of(measured_pid),
                 "cgroup_of_the_code": _marker(measured).get("cgroup"),
+                # The measurement is not refused: the placement is said,
+                # and a child that is alive outside the subtree is
+                # MISPLACED rather than a failure of the measurement.
+                "placement": measured_child.placement.state,
             }
             # The child is stopped AND reaped here, and the answer says
             # whether it went: a child that is not reaped is a zombie,

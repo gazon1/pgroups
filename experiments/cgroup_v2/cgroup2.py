@@ -283,6 +283,104 @@ class Membership:
         return self.state == "EMPTY"
 
 
+def _validate_argv(argv: list[str]) -> list[str]:
+    """The program to run, or a refusal: an argv that is not one is not a program.
+
+    The check is made BEFORE anything is done: a descriptor that was made
+    for a program that cannot be run is a descriptor that has to be closed
+    again, and a fork that was made for it is a child of nobody.  An empty
+    argv is refused here and not by the child that would look at argv[0]
+    and fail in the middle of its own bootstrap - the caller hears about
+    it while it can still do something about it.
+    """
+
+    if not argv:
+        raise ValueError("the program to run is empty: a workload needs a program")
+    for number, argument in enumerate(argv):
+        if not isinstance(argument, str):
+            raise ValueError(f"the argument {number} is not a string: {argument!r}")
+        if not argument:
+            raise ValueError(
+                f"the argument {number} is empty: a program and its arguments are not empty"
+            )
+    return list(argv)
+
+
+@dataclass(frozen=True)
+class Placement:
+    """Where a child is: PLACED, EXITED or MISPLACED.
+
+    The three answers are apart on purpose.  A child that is IN the
+    subtree is placed, a child that has LEFT before the check is exited,
+    and a child that is alive somewhere else is misplaced.  The second one
+    is not a failure of the kernel: the kernel does not list a task that
+    is dying in `cgroup.procs`, so a child that left cannot be looked for
+    there.  The third one IS a failure of the kernel, and it is refused
+    with the evidence.
+    """
+
+    state: str
+    """PLACED, EXITED or MISPLACED."""
+
+    pid: int
+    """The child the answer is about."""
+
+    reason: str = ""
+    """Why it is that - the evidence, and not the story."""
+
+    @property
+    def placed(self) -> bool:
+        return self.state == "PLACED"
+
+    @property
+    def exited(self) -> bool:
+        return self.state == "EXITED"
+
+    @property
+    def misplaced(self) -> bool:
+        return self.state == "MISPLACED"
+
+
+class Spawned(int):
+    """The pid of a child that was started, and where it is.
+
+    It IS the pid: everything that takes a pid takes this one, and the
+    answer about the placement travels with it.  A spawn whose
+    placement is EXITED is a spawn whose workload had already left when
+    the placement was checked - the spawn happened, and there is no
+    running workload to own.
+    """
+
+    placement: Placement
+    """Where the child is, as the kernel has it."""
+
+    def __new__(cls, pid: int, placement: Placement) -> Spawned:
+        started = super().__new__(cls, pid)
+        started.placement = placement
+        return started
+
+    @property
+    def running(self) -> bool:
+        """Whether the workload is still there to be owned."""
+
+        return self.placement.placed
+
+    __format__ = int.__format__
+    """The pid is the pid, in every way it is written down.
+
+    A pid is written into the listing of a cgroup and into the path of
+    /proc, and a repr of this class must not get in the way of that:
+    the str() and the format() of a spawn are the number, and only the
+    repr says what the spawn found.
+    """
+
+    def __str__(self) -> str:
+        return str(int(self))
+
+    def __repr__(self) -> str:
+        return f"Spawned({int(self)}, {self.placement.state})"
+
+
 def _write_the_token(fd: int) -> None:
     """Write the whole token of the gate, and say if it could not be written.
 
@@ -647,7 +745,7 @@ def _workload_class():
                     "another manager, and this handle may not touch it."
                 )
 
-        def spawn_clone3(self, argv: list[str]) -> int:
+        def spawn_clone3(self, argv: list[str]) -> Spawned:
             """Start a child INSIDE the subtree, with no window at all.
 
             The kernel places the child in the cgroup before the child runs, so
@@ -659,8 +757,14 @@ def _workload_class():
             The placement is VERIFIED and not believed: a kernel that accepts the
             call and does not do it is refused, because a workload that is not
             owned is not a workload.
+
+            The answer about the placement travels with the pid: a spawn
+            whose placement is EXITED is a spawn whose workload had already
+            left when the placement was checked, and a caller that needs a
+            workload that is still there asks the returned Spawned for it.
             """
 
+            argv = _validate_argv(argv)
             fd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY)
             try:
                 pid, exec_fd = _clone3_into_cgroup(fd, argv)
@@ -671,24 +775,27 @@ def _workload_class():
                 # not exist is not a placement that failed, and the parent
                 # must not say that the kernel did not do the call.
                 _the_child_must_have_run(exec_fd, pid, argv)
-                self._require_placed(pid, "clone3(CLONE_INTO_CGROUP)")
+                placement = self._require_placed(pid, "clone3(CLONE_INTO_CGROUP)")
             except BaseException as exc:
                 # The child exists and is NOT ours: take it down before the
                 # refusal leaves a stray process behind.
                 if take_down(pid) != "GONE":
                     exc.add_note(f"the child {pid} could not be stopped: it is still running")
                 raise
-            return pid
+            return Spawned(pid, placement)
 
-        def clone3_into(self, argv: list[str]) -> int:
+        def clone3_into(self, argv: list[str]) -> Spawned:
             """Start a child in the subtree, and do NOT check that it is there.
 
             This is the MEASUREMENT path: the caller wants to see what the
             kernel does, and the answer may be "nothing at all".  A caller
             that wants a workload uses spawn_clone3(), which refuses what it
-            cannot verify.
+            cannot verify.  The placement is told apart here as well - it is
+            measured and not refused: a child that is alive somewhere else
+            is MISPLACED, and a child that has left is EXITED.
             """
 
+            argv = _validate_argv(argv)
             fd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY)
             try:
                 pid, exec_fd = _clone3_into_cgroup(fd, argv)
@@ -705,7 +812,7 @@ def _workload_class():
                 if take_down(pid) != "GONE":
                     exc.add_note(f"the child {pid} could not be stopped: it is still running")
                 raise
-            return pid
+            return Spawned(pid, self.placement(pid))
 
         def spawn_attached(
             self,
@@ -714,7 +821,7 @@ def _workload_class():
             barrier: bool = True,
             attach_delay: float = 0.0,
             uid: int = 0,
-        ) -> int:
+        ) -> Spawned:
             """Start a child and attach it afterwards.
 
             With barrier the child waits for the attachment before it runs any
@@ -733,6 +840,7 @@ def _workload_class():
             supervisor has and a grandchild does not.
             """
 
+            argv = _validate_argv(argv)
             if not barrier:
                 pid, _write_fd, exec_fd = self._fork(argv, gated=False, uid=uid)
                 try:
@@ -744,7 +852,7 @@ def _workload_class():
                     if attach_delay:
                         time.sleep(attach_delay)
                     self.attach(pid)
-                    self._require_placed(pid, "the attachment")
+                    placement = self._require_placed(pid, "the attachment")
                 except BaseException as exc:
                     # The child is NOT ours: it must not go on running as a
                     # workload of nobody.  It is killed and reaped, and the
@@ -752,14 +860,14 @@ def _workload_class():
                     if take_down(pid) != "GONE":
                         exc.add_note(f"the child {pid} could not be stopped: it is still running")
                     raise
-                return pid
+                return Spawned(pid, placement)
 
             gate = self.spawn_gated(argv, uid=uid)
             try:
                 if attach_delay:
                     time.sleep(attach_delay)
                 self.attach(gate.pid)
-                self._require_placed(gate.pid, "the attachment")
+                placement = self._require_placed(gate.pid, "the attachment")
             except BaseException as exc:
                 # The gate stays shut: a child that is not in the subtree must
                 # not run at all.  It is killed and reaped instead.
@@ -776,7 +884,7 @@ def _workload_class():
                 if take_down(gate.pid) != "GONE":
                     exc.add_note(f"the child {gate.pid} could not be stopped: it is still running")
                 raise
-            return gate.pid
+            return Spawned(gate.pid, placement)
 
         def spawn_gated(self, argv: list[str], uid: int = 0) -> Gate:
             """Start a child that waits for the gate before it runs any code.
@@ -787,6 +895,7 @@ def _workload_class():
             while it is open.
             """
 
+            argv = _validate_argv(argv)
             pid, write_fd, exec_fd = self._fork(argv, gated=True, uid=uid)
             return Gate(
                 pid=pid,
@@ -874,7 +983,43 @@ def _workload_class():
                 write_fd = -1
             return pid, write_fd, exec_read
 
-        def _require_placed(self, pid: int, how: str) -> None:
+        def placement(self, pid: int) -> Placement:
+            """Where the child is: PLACED, EXITED or MISPLACED.
+
+            The answer never refuses: it is the MEASUREMENT of the
+            placement, and a measurement that refuses is a measurement that
+            says nothing.  A child that is alive outside the subtree is
+            MISPLACED, and a child that has left is EXITED - the kernel
+            does not list a dying task in `cgroup.procs`, so a child that
+            left cannot be looked for there, and its absence is not a proof
+            that the kernel did not place it.
+            """
+
+            try:
+                inside = self.contains(pid)
+            except UnsupportedHost as exc:
+                # The listing of the subtree cannot be read: the placement
+                # is not proved, and an unproved placement is not a
+                # placement.
+                inside = False
+                unreadable = str(exc)
+            else:
+                unreadable = ""
+            if inside:
+                return Placement("PLACED", pid)
+            state = _the_state_of_the_process(pid)
+            if not state or state == "Z":
+                return Placement(
+                    "EXITED",
+                    pid,
+                    f"the child {pid} left before the placement could be checked",
+                )
+            reason = f"{pid} is in {cgroup_of(pid) or 'no cgroup at all'} and not in {self.path}"
+            if unreadable:
+                reason = f"{reason}; the listing of the subtree cannot be read: {unreadable}"
+            return Placement("MISPLACED", pid, reason)
+
+        def _require_placed(self, pid: int, how: str) -> Placement:
             """The child must be in the subtree, or the workload is refused.
 
             A child that is not running any more is not a member of the
@@ -882,15 +1027,12 @@ def _workload_class():
             `cgroup.procs` and does not count it as live, even though
             the task stays associated with the cgroup until it is reaped.
             There is no workload to own then, and the placement of a
-            child that has left cannot be said to have failed.
+            child that has left cannot be said to have failed.  The answer
+            says so: PLACED or EXITED, and never a guess.
             """
 
-            if not self.contains(pid):
-                state = _the_state_of_the_process(pid)
-                if not state or state == "Z":
-                    # The child is gone: there is nothing to own and
-                    # nothing that could be verified.
-                    return
+            answer = self.placement(pid)
+            if answer.misplaced:
                 raise UnsupportedHost(
                     f"{pid} is in {cgroup_of(pid) or 'no cgroup at all'} and not in "
                     f"{self.path} after {how}: the kernel did not "
@@ -901,6 +1043,7 @@ def _workload_class():
                     cgroup_of_the_workload=str(self.path),
                     how=how,
                 )
+            return answer
 
         def attach(self, pid: int) -> None:
             """Move a running process into the subtree."""

@@ -542,6 +542,14 @@ def test_the_kernel_places_the_child_or_the_workload_is_refused(host, mode):
 
     clone3 = run("spawn-race", mode)["clone3"]
     measured = run("spawn-race", mode)["clone3_measured"]
+    if "placement" in clone3:
+        # The placement is one of the three answers, and an EXITED one
+        # is a run only when the program proved that it ran.
+        assert clone3["placement"] in ("PLACED", "EXITED"), clone3
+        if clone3["placement"] == "EXITED":
+            assert clone3["the_program_ran"] is True, clone3
+    if "placement" in measured:
+        assert measured["placement"] in ("PLACED", "EXITED", "MISPLACED"), measured
     if clone3["placed"]:
         assert clone3["in_cgroup_when_the_code_ran"] is True
         assert clone3["marker_written"] is True
@@ -2446,6 +2454,140 @@ def test_a_clone3_child_that_leaves_at_once_is_not_refused(tmp_path, monkeypatch
         monkeypatch.undo()
     assert pid > 0, "the spawn did not happen"
     assert _reap_within(pid) == 0, "the child did not leave at once"
+
+
+def test_a_program_that_is_not_a_program_is_refused(tmp_path):
+    """An argv that is not one is refused before anything is made.
+
+    The check is made before the descriptors and before the fork: a
+    program that cannot be run is not a workload, and the caller hears
+    about it instead of a child that fails in the middle of its own
+    bootstrap.  Nothing is left behind either: a refused program does
+    not leak a descriptor and does not start a child.
+    """
+
+    workload = _a_directory(tmp_path)
+    before_fds = len(os.listdir("/proc/self/fd"))
+    before_children = _the_children_of_this_process()
+    for argv in ([], [""], [sys.executable, ""], [None]):
+        for call in (
+            lambda given=argv: workload.spawn_clone3(given),
+            lambda given=argv: workload.clone3_into(given),
+            lambda given=argv: workload.spawn_attached(given),
+            lambda given=argv: workload.spawn_gated(given),
+        ):
+            with pytest.raises(ValueError):
+                call()
+    assert len(os.listdir("/proc/self/fd")) == before_fds, "a refused program left a descriptor"
+    assert _the_children_of_this_process() == before_children, "a refused program started a child"
+
+
+def test_a_spawn_is_the_pid_and_not_the_story_of_the_spawn():
+    """The pid of a spawn is written down as the number.
+
+    A pid goes into the listing of a cgroup and into the path of /proc,
+    and a spawn that carries the placement must not change the way the
+    pid is written: the story of the spawn is in the repr, and the pid
+    is the pid everywhere else.
+    """
+
+    spawned = cgroup2.Spawned(4242, cgroup2.Placement("PLACED", 4242))
+    assert str(spawned) == "4242", str(spawned)
+    assert f"{spawned}" == "4242", f"{spawned}"
+    assert int(spawned) == 4242, int(spawned)
+    assert spawned + 1 == 4243, spawned + 1
+    assert json.dumps({"pid": spawned}) == '{"pid": 4242}', json.dumps({"pid": spawned})
+    assert "PLACED" in repr(spawned), repr(spawned)
+
+
+def test_a_child_that_leaves_before_the_check_is_exited(tmp_path):
+    """A child that has left is EXITED, and not a placement that failed.
+
+    The kernel does not list a task that is dying in `cgroup.procs`, so a
+    child that left cannot be looked for there: its absence is not a proof
+    that the kernel did not place it.  The answer says EXITED, and it says
+    it about a child that is really gone.
+    """
+
+    workload = _a_directory(tmp_path)
+    # The stand-in has a cgroup.procs of its own: the kernel is never
+    # asked about it, and the file says that nobody is in it.
+    (workload.path / "cgroup.procs").write_text("")
+    pid = os.fork()
+    if pid == 0:  # pragma: no cover - the child leaves at once
+        os._exit(0)
+    try:
+        deadline = time.monotonic() + 10
+        while _state(pid) not in ("Z", "gone") and time.monotonic() < deadline:
+            time.sleep(0.01)
+        placement = workload.placement(pid)
+    finally:
+        problem = _the_child_is_stopped_and_reaped(pid)
+        if problem:
+            pytest.fail(problem)
+    assert placement.state == "EXITED", placement
+    assert placement.exited, placement
+    assert not placement.placed, placement
+    assert not placement.misplaced, placement
+
+
+def test_a_spawn_that_leaves_at_once_says_that_it_left(tmp_path, monkeypatch):
+    """The spawn of a child that had left is not a running workload.
+
+    The placement travels with the pid, so a caller that needs a
+    workload that is still there can tell the two apart: PLACED is a
+    child in the subtree, and EXITED is a child that had already left
+    when the placement was checked.
+    """
+
+    workload = _a_directory(tmp_path)
+    (workload.path / "cgroup.procs").write_text("")
+    read_fd, write_fd = os.pipe2(os.O_CLOEXEC)
+
+    def fake_clone3(cgroup_fd: int, argv: list[str]) -> tuple[int, int]:
+        pid = os.fork()
+        if pid == 0:  # pragma: no cover - the child leaves at once
+            os.close(read_fd)
+            os._exit(0)
+        os.close(write_fd)
+        return pid, read_fd
+
+    monkeypatch.setattr(cgroup2, "_clone3_into_cgroup", fake_clone3)
+    try:
+        spawned = workload.spawn_clone3([sys.executable, CHILD, "marker", str(tmp_path / "marker")])
+    finally:
+        monkeypatch.undo()
+    assert spawned.placement.state == "EXITED", spawned.placement
+    assert not spawned.running, "a child that had left is not a running workload"
+    assert _reap_within(spawned) == 0, "the child did not leave at once"
+
+
+def test_a_child_that_is_alive_outside_the_subtree_is_misplaced(tmp_path):
+    """A live child that is not in the subtree is MISPLACED, and refused.
+
+    This is the failure of the kernel that the experiment measures: the
+    call was accepted, the child is alive, and the child is somewhere
+    else.  The answer says MISPLACED, and a spawn that is asked to own
+    such a child is refused with the evidence.
+    """
+
+    workload = _a_directory(tmp_path)
+    (workload.path / "cgroup.procs").write_text("")
+    pid = os.fork()
+    if pid == 0:  # pragma: no cover - the child stays alive
+        time.sleep(30)
+        os._exit(0)
+    try:
+        placement = workload.placement(pid)
+        assert placement.state == "MISPLACED", placement
+        assert placement.misplaced, placement
+        with pytest.raises(UnsupportedHost) as refusal:
+            workload._require_placed(pid, "clone3(CLONE_INTO_CGROUP)")
+    finally:
+        problem = _the_child_is_stopped_and_reaped(pid)
+        if problem:
+            pytest.fail(problem)
+    assert refusal.value.detail.get("pid") == pid, refusal.value.detail
 
 
 def test_the_status_of_a_corpse_is_not_taken_away_from_the_caller():

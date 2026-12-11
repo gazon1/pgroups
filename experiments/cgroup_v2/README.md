@@ -141,6 +141,29 @@ reported as a workload.  There is no silent fallback to the attach path:
 the two are different named paths, and a host that cannot do the race
 free one is told so.
 
+The placement has THREE answers, and they are apart on purpose:
+
+| The answer | What it means |
+| --- | --- |
+| `PLACED` | the child is in the subtree, and the placement is proved |
+| `EXITED` | the child had already left when the placement was checked - the kernel does not list a dying task in `cgroup.procs`, so its absence is not a proof that the kernel did not place it |
+| `MISPLACED` | the child is alive and it is somewhere else - this is a failure of the kernel, and it is refused with the evidence |
+
+The answer travels with the pid: `spawn_clone3()` returns the pid AND
+the placement, so a caller that needs a workload that is still there can
+tell the two apart instead of reading a spawn of a child that had left
+as an ordinary success.  The MEASUREMENT path (`clone3_into()`) never
+refuses a placement - it measures it - and the scenario records the
+answer.  An `EXITED` answer counts as a run only when the program
+proved that it ran: the marker the program wrote is the proof.
+
+The program itself is checked as well, and the check is made BEFORE
+anything is done: an empty argv, an empty executable and an argument
+that is not a string are refused with a `ValueError`, before a
+descriptor is made and before a child is started.  A program that
+cannot be run is not a workload, and the caller hears about it instead
+of a child that fails in the middle of its own bootstrap.
+
 ### 4. One write stops the whole workload, and the stop is idempotent
 
 The members of the workload ignore `SIGTERM` on purpose, and one of them
@@ -310,6 +333,7 @@ do about it, and none of them is a silent change of plan:
 | No `cgroup.kill` | "this kernel cannot stop a whole workload with one write" |
 | `clone3` refused | "this process needs CAP_SYS_ADMIN in the user namespace that owns the cgroup namespace" |
 | `clone3` accepted, child not placed | "the kernel did not do what the call promised" - with the cgroup the child was really in |
+| A program that is not a program | "the program to run is empty" - the check is made before a descriptor is made and before a child is started |
 | A subtree that somebody else created | "a subtree has exactly one manager, and this process did not create that one" |
 | A handle made by hand for somebody else's subtree | "this handle was not created by this process: it belongs to another manager" |
 | No second uid for the workload | "this host gives the sandbox no second uid" - the boundary against another uid is not measured here |
@@ -562,6 +586,17 @@ and not of the kernel:
   is empty.  The experiment now MEASURES it: the subtree of the killed
   workload read `EMPTY`, and `cgroup.procs` was empty, while the two
   children were still unreaped.
+- the PROGRAM was not checked before it was started: an empty argv
+  reached the child, and the failure of the child became a failure of
+  the bootstrap instead of a refusal of the caller.  The argv is checked
+  now, before a descriptor is made and before a child is started, and an
+  argv that is not a program is refused with a ValueError.
+- the PLACEMENT was one answer where it is three: a child that had
+  already left was an ordinary spawn, and a child that was alive
+  somewhere else was the same answer.  The three answers - PLACED,
+  EXITED and MISPLACED - are told apart now, and the answer travels with
+  the pid, so a spawn of a child that had left is not read as a
+  workload that is running.
 
 These are the reason the tests read the facts and not the story: a
 scenario that says "it works" may well be wrong.  Some of the bugs above
