@@ -18,8 +18,10 @@ The short answer this experiment gives is measured, not argued:
 - the workload CANNOT migrate itself out of its cgroup: the kernel
   refuses the write with `EACCES`, and the refusal was corroborated
   from the host side;
-- the workload could NOT get root back: 13 setuid-root binaries and
-  4 file-capability programs were SCANNED out of the host itself and
+  the workload could NOT get root back: 13 setuid-root binaries and
+  4 file-capability programs were SCANNED out of the six directories
+  of the programs of the host - the list is in the section below, and
+  the scan does not walk into the subdirectories of them - and
   executed, and none of them gave the workload a uid of `0` or a
   single capability bit; the experiment MEASURED the control itself -
   the same programs, executed from the same identity WITHOUT
@@ -80,9 +82,9 @@ the kernel cannot be made by a process that may not touch the kernel.
 - The sibling cgroup, created by the supervisor for the migration
   experiment: `.../poc-sibling-<pid>`.
 
-The same suite runs anywhere: as an unprivileged user it SKIPS the 24
+The same suite runs anywhere: as an unprivileged user it SKIPS the 26
 acceptance tests with the reason "the host-root experiment needs root:
-this session is uid 1000", and the 18 tests that need no root still
+this session is uid 1000", and the 32 tests that need no root still
 run.  Those two numbers are not written by hand: a test in the suite
 counts the tests of the suite and fails when this README names another
 number.
@@ -417,6 +419,30 @@ FILE capabilities are found that way.  A list of names written down in
 the source would leave the programs of this host unmeasured, and the
 first version of this experiment did exactly that - it executed eight
 of them and never heard of `sudo`.
+
+**THE SCAN IS LIMITED TO SIX DIRECTORIES**, and it does not walk into
+the subdirectories of them:
+
+| the directory |
+| --- |
+| `/usr/local/sbin` |
+| `/usr/local/bin` |
+| `/usr/sbin` |
+| `/usr/bin` |
+| `/sbin` |
+| `/bin` |
+
+The scan is NOT a scan of the whole host.  A privileged program of
+this host may live in `/opt`, in `/usr/libexec` or in a directory
+of its own, and this scan does not see it - and the record of the run
+names the directories that were walked, so that a reader knows the
+coverage of the measurement instead of guessing it.  (On this host
+`/bin` is `/usr/bin`, and the scan walks the directory once.)
+
+The scan is an EXTRA piece of evidence and not the mechanism.  The
+workload may not gain a privilege because of `no_new_privs=1`, of
+the empty bounding set and of the empty capability sets - and not
+because the scan found every program of the host.
 
 A file that could not be read is a PROBLEM of the scan and not a
 program that is not there: an unknown is not an absence.  The scan of
@@ -1139,6 +1165,107 @@ experiment that the host produced, and what they were:
     refusal of a program that never refused anything.  Both sets count
     now, and the record says which of them the bit was in.
 
+57. **An observation that could wait for ever.**  The observation of
+    a child waited for the exit of the child with a BLOCKING
+    `waitpid()` at its end, without a deadline: a child in a state of
+    the kernel that `SIGKILL` does not end hung the whole
+    measurement, and a measurement that hangs proves nothing.  The
+    wait is a NON-BLOCKING wait with a deadline now, and the reap is
+    non-blocking as well.
+
+58. **A child that did not exit was read as an answer.**  The
+    observation of a child that was still there carried the
+    credentials of a process that was still running, and the record
+    called it the refusal of the kernel or the elevation of the
+    kernel - and it was neither.  A child that did not exit is NOT a
+    measurement now: the record says `process-did-not-exit`, and the
+    cleanup of such a child belongs to the supervisor and to the
+    cgroup.
+
+59. **An error of the cleanup that took the reason of the failure
+    with it.**  The reading of `cgroup.procs` was outside the
+    handler of the errors of the cleanup: a failure of that reading
+    threw the exception out of the cleanup, and the failure record of
+    the scenario - the thing the experiment was measuring - was never
+    written.  The evidence of the cleanup is collected in ONE place
+    now, every reading of it is attempted, and a reading that failed
+    is an error and not an empty cgroup.  The cgroup is removed only
+    on COMPLETE evidence, and the cleanup does not raise at all.
+
+60. **A reason that did not say what was not proven.**  The reason
+    of the cleanup was "the cleanup failed" for a cleanup that had
+    proved everything but the reap of the child.  The reason is built
+    out of the independent facts now - the workload was empty, the
+    child was gone, the child was reaped, the cgroup was removed, the
+    evidence was complete - and it names the part that is missing.
+
+61. **A flag that could not be set was a flag that was set.**  The
+    bootstrap marked the two descriptors of the protocol as
+    non-inheritable and SWALLOWED the errors: a descriptor that may
+    be inherited is a descriptor the program inherits, and the
+    program may then talk to the supervisor.  The flag is set and
+    CHECKED now, and a bootstrap that cannot guarantee it refuses to
+    run the program.
+
+62. **A descriptor that could not be read was a descriptor that was
+    not there.**  The identification of the pipes of the protocol
+    answered an empty target when the reading failed, and a pipe
+    whose inode is unknown is a pipe that cannot be recognized in the
+    descriptor list of the program later on: a leak that cannot be
+    recognized is a leak that is not detected.  The reading fails
+    closed now, and both pipes have to be identified before the
+    bootstrap is started at all.
+
+63. **A unit that did not start, and the next scenario on top of
+    it.**  The driver returned FAILED when the unit did not start and
+    went on to the next scenario: a unit that did not start may still
+    be running, and the next scenario would have run on top of it.
+    The unit is a TRANSACTION now: it is started, it is measured, it
+    is stopped, and the stop is VERIFIED.  A unit whose state could
+    not be confirmed ends the experiment there, and the summary says
+    where it stopped.
+
+64. **A scan of six directories that was read as a scan of the
+    host.**  The scan of the privileged programs walks six
+    directories and does not walk into the subdirectories of them,
+    and this file called it the programs of the host.  The coverage
+    of the scan is named now - in the record of the run and in this
+    file - and the scan is what it is: an extra piece of evidence
+    and not the mechanism that forbids the elevation.
+
+## The question of `setpriv`
+
+The drop of the bootstrap is written by hand: `prctl(2)`,
+`capset(2)`, the order of the steps, and the window in which the
+effective set holds the one capability that the drop of the bounding
+set needs.  The order is not a matter of taste: the drop of the
+bounding set needs `CAP_SETPCAP` in the EFFECTIVE set, and a
+process that has already left root does not have it.
+
+`setpriv` of util-linux does the same thing in one command:
+`--reuid`, `--regid`, `--clear-groups`, `--inh-caps=-all`,
+`--ambient-caps=-all`, `--bounding-set=-all` and `--no-new-privs`.
+It cannot replace the bootstrap WHOLE: the bootstrap is a two-phase
+protocol - the child blocks until the parent says that it is in the
+cgroup, drops, REPORTS who it is, and only then execs the program -
+and a program of one command cannot report to the parent and wait
+for the gate.
+
+The privilege scenario MEASURES the two on the same host: `setpriv`
+is run with the identity of the workload, and the credentials it
+leaves behind are compared with the credentials the manual drop left
+behind, field by field - the four uids and the four gids, the
+supplementary groups, the five sets of capabilities and
+`no_new_privs`.  The record of the run says whether they agree and
+where they do not.
+
+**THE MANUAL DROP STAYS**, and that is a decision and not an
+omission: the measurement of the parity is what a replacement of the
+mechanism has to be based on, and a host that has no `setpriv` - or a
+host where the two do not agree - is a host where the manual drop is
+the mechanism that is known to work.  Nothing of the package depends
+on this, and nothing of the package knows about it.
+
 ## The attack surface that is NOT closed
 
 This experiment measures ONE thing: the cgroup boundary between the
@@ -1203,7 +1330,7 @@ so is this file.
 | `driver.py` | the side of the experiment that is NOT in the unit: the host matrix, the crash, the faults |
 | `poc-supervisor.service.in` | the unit, with the two policies that are measured |
 | `install.sh` | the workload identity and the unit |
-| `test_experiment.py` | 18 tests that need no root, 24 that need a root host |
+| `test_experiment.py` | 32 tests that need no root, 26 that need a root host |
 
 The scripts of this experiment put their own directory on `sys.path`,
 so that the modules of the experiment import each other, and they are

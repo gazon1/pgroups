@@ -383,6 +383,18 @@ experiment carries programs that a hardcoded list never heard of, and
 a program that is not measured is a program nobody may rely on.  The
 directories are scanned instead, and what the kernel says about every
 file in them is what is measured.
+
+THE SCAN IS LIMITED TO THESE DIRECTORIES, and it does not walk into
+the subdirectories of them.  A host may carry a privileged program
+anywhere else - in /opt, in /usr/libexec, in a directory of its own -
+and this scan does not see it.  The measurement says so: the
+directories that were scanned are part of the record, and a reader
+that wants the coverage of the host knows what it is.
+
+The scan is an EXTRA piece of evidence and not the mechanism: the
+workload may not gain a privilege because of no_new_privs, of an
+empty bounding set and of the empty capability sets, and not because
+the scan found every program of the host.
 """
 
 CAPABILITY_NAMES = (
@@ -540,6 +552,12 @@ def scan_privileged_programs() -> dict[str, object]:
                 continue
             capability_programs.append({"path": entry.path, **data})
     return {
+        # The directories the scan looked at, and the ones it really
+        # walked: the same directory under another name is one
+        # directory, and the record says which ones those were.
+        "directories": list(BINARY_DIRECTORIES),
+        "directories_scanned": sorted(seen_directories),
+        "recursive": False,
         "setuid_root": sorted(setuid_programs),
         "file_capabilities": sorted(capability_programs, key=lambda entry: entry["path"]),
         "problems": problems,
@@ -580,30 +598,51 @@ class ChildObservation:
     EPERM, and that is a refusal that was measured.  A probe that
     could not be prepared is a different thing, and its errno says so.
     """
+    did_not_exit: bool = False
+    """The child did not exit before the deadline of the observation.
+
+    A child that is still there has NOT said anything: the exec may
+    have happened, or it may not, and the credentials of a process
+    that is still running are not the credentials of the program that
+    ran.  An observation that could not confirm the exit is not a
+    measurement, and it says so instead of being read as one.
+    """
 
 
-def observe_child(pid: int, deadline: float = 1.0) -> ChildObservation:
+def observe_child(pid: int, deadline: float = 1.0, kill: bool = True) -> ChildObservation:
     """The credentials of a child that has run, read where they survive.
 
-    The child is waited for and NOT reaped: the zombie of an exited
-    child still holds the credentials of the process that exited, and
-    that is where the answer is.  Reading them there is not a
-    shortcut, it is the only reading that is not a race: a program
-    that prints its usage and exits within a millisecond is gone
-    before a sampler that sleeps between its samples ever sees it.
+    The credentials are read BEFORE the corpse is released: the
+    zombie of an exited child still holds the credentials of the
+    process that exited, and that is where the answer is.  Reading
+    them there is not a shortcut, it is the only reading that is not
+    a race: a program that prints its usage and exits within a
+    millisecond is gone before a sampler that sleeps between its
+    samples ever sees it.
 
     A child that does not exit within the deadline is killed, and its
     zombie is read the same way: the credentials of a killed process
     are the credentials it had, and the exec has already happened.
+
+    NO PATH OF THIS FUNCTION WAITS FOR EVER.  The wait for the exit
+    is a NON-BLOCKING wait with a deadline, and the reap at the end
+    is non-blocking as well: a child in a state of the kernel that
+    SIGKILL does not end would otherwise hang the whole measurement,
+    and a measurement that hangs proves nothing.  A child that did
+    not exit is NOT a measurement: the observation says so, and the
+    cleanup of such a child belongs to the supervisor and to the
+    cgroup, and not to this function.
     """
 
     seen: list[list[str]] = []
     end = time.monotonic() + deadline
     killed = False
+    alive = True
     while time.monotonic() < end:
         try:
             text = Path(f"/proc/{pid}/status").read_text()
         except OSError:
+            alive = False
             break
         columns = next(
             (line.split()[1:] for line in text.splitlines() if line.startswith("Uid:")),
@@ -615,9 +654,17 @@ def observe_child(pid: int, deadline: float = 1.0) -> ChildObservation:
         # readable, and waiting for it to disappear would be waiting
         # for the reap that comes later.
         if status_state(text).startswith("Z"):
+            # The child has exited on its own: a kill sent to a
+            # corpse would be a kill the probe did not need, and the
+            # record would claim a kill that never happened.
+            alive = False
             break
         time.sleep(0.002)
-    else:
+    if alive and kill:
+        # The child is still there at the deadline: it is killed, and
+        # the kill is recorded.  A kill that could not be sent is not
+        # hidden, and the observation below says that the exit was
+        # not confirmed.
         killed = True
         with contextlib.suppress(OSError):
             os.kill(pid, signal.SIGKILL)
@@ -627,7 +674,7 @@ def observe_child(pid: int, deadline: float = 1.0) -> ChildObservation:
     # the credentials of the process that exited.  The wait is not a
     # block for ever: a child that does not die is a child the
     # measurement stops waiting for.
-    give_up = time.monotonic() + 2.0
+    give_up = time.monotonic() + 1.0
     while True:
         try:
             info = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
@@ -644,14 +691,21 @@ def observe_child(pid: int, deadline: float = 1.0) -> ChildObservation:
         if time.monotonic() > give_up:
             break
         time.sleep(0.005)
+    # The exit was NOT confirmed: the child either did not die, or it
+    # died where nobody could read it.  Neither is an answer of the
+    # kernel about an exec, and the observation says so.
+    did_not_exit = exit_status is None and exit_code is None
     status: dict[str, str] = {}
     try:
         status = _status_of(pid)
     except OSError:
         status = {}
-    finally:
+    else:
+        # The corpse is released, and the release does NOT WAIT: a
+        # child that is still running stays the duty of the
+        # supervisor, and a wait here would be a wait for ever.
         with contextlib.suppress(OSError):
-            os.waitpid(pid, 0)
+            os.waitpid(pid, os.WNOHANG)
     return ChildObservation(
         uid_columns_seen=seen,
         final_uid_columns=status.get("Uid", "").split(),
@@ -663,6 +717,7 @@ def observe_child(pid: int, deadline: float = 1.0) -> ChildObservation:
         exit_code=exit_code,
         exec_failed=exit_code == CLD_EXITED and exit_status == EXEC_FAILED,
         status_read=bool(status),
+        did_not_exit=did_not_exit,
     )
 
 
@@ -693,6 +748,12 @@ def elevation(baseline: dict[str, int], observed: ChildObservation) -> dict[str,
     and the process gains nothing, not even the run of the program.
     That is a measured refusal, and it is told apart from a probe
     that broke.
+
+    A child that did NOT EXIT is neither of them either: the program
+    may not have run at all, and the credentials of a process that is
+    still there are not the credentials of the program.  Such an
+    observation is NOT a measurement, and it is not a refusal of the
+    kernel: the record says that the process did not exit.
     """
 
     columns = observed.final_uid_columns
@@ -727,7 +788,12 @@ def elevation(baseline: dict[str, int], observed: ChildObservation) -> dict[str,
     # or the state before the exec could not be read.
     measured = observed.status_read and (not observed.exec_failed or refused)
     reason = ""
-    if refused:
+    if observed.did_not_exit:
+        # The exit of the child was not confirmed, and an exec that
+        # was not observed to happen is not an answer of the kernel.
+        measured = False
+        reason = "process-did-not-exit"
+    elif refused:
         reason = "the kernel refused to execute the program"
     elif not observed.status_read:
         measured = False
@@ -855,6 +921,7 @@ def _exec_probe(binary: str, deadline: float = 1.0) -> dict[str, object]:
         "exec_errno": observed.exec_errno,
         "exit_status": observed.exit_status,
         "status_read": observed.status_read,
+        "did_not_exit": observed.did_not_exit,
         **elevation(baseline, observed),
     }
 
@@ -901,6 +968,12 @@ def mode_regain(path: str) -> None:
             "file_capability_binaries": capability_binaries,
             "file_capability_details": list(scan["file_capabilities"]),
             "capability_attempts": capability_attempts,
+            # The coverage of the scan is part of the record: the
+            # directories that were walked are named, and a reader
+            # that wants the coverage of the host knows what it is.
+            "scanned_directories": list(scan["directories"]),
+            "scanned_directories_walked": list(scan["directories_scanned"]),
+            "scan_recursive": bool(scan["recursive"]),
             "scan_problems": list(scan["problems"]),
             "setuid_call": syscall,
             "any_elevation": any(bool(attempt["elevated"]) for attempt in attempts)

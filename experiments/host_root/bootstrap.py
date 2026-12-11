@@ -50,8 +50,10 @@ import ctypes
 import errno
 import json
 import os
+import select
 import struct
 import sys
+import time
 from pathlib import Path
 
 CTRL_FD_ENV = "POC_CTRL_FD"
@@ -485,31 +487,75 @@ def close_everything(keep: tuple[int, ...]) -> list[int]:
     return closed
 
 
-def read_message(fd: int) -> bytes | None:
+def make_non_inheritable(fds: tuple[int, ...]) -> None:
+    """Mark the descriptors of the protocol non-inheritable, and prove it.
+
+    The workload must not inherit the pipe of the protocol: a
+    descriptor that survives the exec is a way to talk to the
+    supervisor, and the supervisor is the other side of the boundary.
+
+    A flag that could not be set is a flag that is NOT set, and a
+    descriptor that may be inherited is a descriptor that may be
+    inherited by the program.  The error is raised, and the caller
+    refuses to run the program: this is the one invariant that is
+    never traded for anything.
+    """
+
+    for fd in fds:
+        try:
+            os.set_inheritable(fd, False)
+        except OSError as exc:
+            raise OSError(f"the descriptor {fd} could not be made non-inheritable: {exc}") from exc
+        if os.get_inheritable(fd) is not False:
+            raise OSError(f"the descriptor {fd} is still inheritable")
+
+
+def read_message(fd: int, timeout: float | None = None) -> bytes | None:
     """One framed message, or None when the pipe is closed.
 
     A message that is cut in half is not a message: the frame says how
     long it is, and a short read is waited out.  The end of the pipe is
     the answer "nobody said anything", and it is not a message.
+
+    A timeout, when one is given, is a DEADLINE and not a hint: the
+    read gives up when it passes and says that there was no message.
+    The parent uses it, and the child does not: the child waits for
+    what it waits for.
     """
 
-    header = _read_exactly(fd, LENGTH.size)
+    header = _read_exactly(fd, LENGTH.size, timeout)
     if header is None:
         return None
     (length,) = LENGTH.unpack(header)
     if length == 0:
         return b""
-    body = _read_exactly(fd, length)
+    body = _read_exactly(fd, length, timeout)
     if body is None:
         return None
     return body
 
 
-def _read_exactly(fd: int, count: int) -> bytes | None:
-    """Read exactly count bytes, or None when the pipe ends first."""
+def _read_exactly(fd: int, count: int, timeout: float | None = None) -> bytes | None:
+    """Read exactly count bytes, or None when the pipe ends first.
+
+    With a timeout, the wait is bounded: a pipe that nobody writes
+    into does not hold the reader for ever, and the reader says that
+    there was no message.
+    """
 
     data = b""
+    deadline = None if timeout is None else time.monotonic() + timeout
     while len(data) < count:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            try:
+                ready, _, _ = select.select([fd], [], [], remaining)
+            except (OSError, ValueError):
+                return None
+            if not ready:
+                return None
         try:
             chunk = os.read(fd, count - len(data))
         except InterruptedError:
@@ -552,10 +598,23 @@ def main(argv: list[str]) -> int:
         return CHILD_FAILED_EXIT
 
     # The two descriptors of the protocol do not survive the exec: the
-    # workload inherits nothing of the pipe.
-    for fd in (ctrl, report):
+    # workload inherits nothing of the pipe.  The flag is set, and it
+    # is CHECKED: a flag that could not be set is a descriptor the
+    # program may inherit, and the child refuses to run the program
+    # rather than run it with a door open.
+    try:
+        make_non_inheritable((ctrl, report))
+    except OSError as exc:
+        print(
+            f"bootstrap: the protocol descriptors could not be closed to the program: {exc}",
+            file=sys.stderr,
+        )
         with contextlib.suppress(OSError):
-            os.set_inheritable(fd, False)
+            write_message(
+                report,
+                json.dumps({"event": "exec-failed", "error": repr(exc)}).encode(),
+            )
+        return CHILD_FAILED_EXIT
 
     # Everything else the supervisor had open goes away here, BEFORE
     # any privilege is given up and before any program is run.  A

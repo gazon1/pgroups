@@ -111,6 +111,28 @@ def _fail_on(result: dict[str, object], problems: list[str]) -> None:
     result["state"] = "FAILED"
 
 
+def _cleanup(supervisor: Supervisor) -> dict[str, object]:
+    """The cleanup of the supervisor, and its diagnostic if it fails.
+
+    The cleanup is what the failure record is built around, and an
+    error of the cleanup that RAISED would take the record of the
+    failure with it: the experiment would lose the very thing it was
+    measuring.  An error here is an error of the cleanup, and it is
+    in the record as one.
+    """
+
+    try:
+        return supervisor.cleanup()
+    except Exception as exc:
+        return {
+            "performed": True,
+            "proven": False,
+            "error": repr(exc),
+            "errors": [f"the cleanup could not be carried out: {exc}"],
+            "reason": f"the cleanup could not be carried out: {exc}",
+        }
+
+
 def scenario_host(identity: host.WorkloadIdentity, unit: str) -> dict[str, object]:
     """The host matrix: what this host is and what it may do."""
 
@@ -143,7 +165,7 @@ def _launch_and_stop(
         # needs the record to say which one it was.
         result["error"] = repr(exc)
         result["fault"] = os.environ.get("POC_FAULT")
-        result["cleanup"] = supervisor.cleanup()
+        result["cleanup"] = _cleanup(supervisor)
         result["left"] = supervisor.remove_cgroups()
         result["state"] = "FAILED"
         return result
@@ -163,7 +185,7 @@ def _launch_and_stop(
             result["observe_error"] = repr(exc)
             result["error"] = repr(exc)
             result["fault"] = os.environ.get("POC_FAULT")
-            result["cleanup"] = supervisor.cleanup()
+            result["cleanup"] = _cleanup(supervisor)
             result["left"] = supervisor.remove_cgroups()
             result["state"] = "FAILED"
             return result
@@ -178,12 +200,12 @@ def _launch_and_stop(
         result["stop_error"] = repr(exc)
         result["error"] = repr(exc)
         result["fault"] = os.environ.get("POC_FAULT")
-        result["cleanup"] = supervisor.cleanup()
+        result["cleanup"] = _cleanup(supervisor)
         result["left"] = supervisor.remove_cgroups()
         result["state"] = "FAILED"
         return result
     result["reap"] = supervisor.reap(launch.pid)
-    result["cleanup"] = supervisor.cleanup()
+    result["cleanup"] = _cleanup(supervisor)
     result["left"] = supervisor.remove_cgroups()
     # The state is a CONCLUSION and not a constant: it is what the
     # three facts above say.  A scenario that could not reap its
@@ -407,11 +429,18 @@ def scenario_privilege(
         # making a claim the experiment would not be making.
         control = supervisor.control_setuid_probe()
         capability_control = supervisor.control_capability_probe()
+        # The manual drop and setpriv are compared on THIS host, and
+        # the difference is a finding and not a failure of the
+        # boundary: the boundary does not rest on setpriv, and the
+        # measurement exists so that the question of replacing the
+        # manual drop is answered with a measurement.
+        parity = sup.setpriv_parity(launch.identity, identity.uid, identity.gid)
         return {
             "workload_report": found,
             "report_problems": problems,
             "control": control,
             "capability_control": capability_control,
+            "setpriv_parity": parity,
             "host_view": {
                 "uid": sup.process_status(launch.pid).get("Uid"),
                 "gid": sup.process_status(launch.pid).get("Gid"),
@@ -650,7 +679,7 @@ def run(name: str, unit: str, identity: host.WorkloadIdentity) -> int:
             fault=os.environ.get("POC_FAULT"),
             error=repr(exc),
             steps=supervisor.steps,
-            cleanup=supervisor.cleanup(),
+            cleanup=_cleanup(supervisor),
             left=supervisor.remove_cgroups(),
         )
     except (Refused, OSError) as exc:
@@ -664,7 +693,7 @@ def run(name: str, unit: str, identity: host.WorkloadIdentity) -> int:
             fault=os.environ.get("POC_FAULT"),
             error=repr(exc),
             steps=supervisor.steps,
-            cleanup=supervisor.cleanup(),
+            cleanup=_cleanup(supervisor),
             left=supervisor.remove_cgroups(),
         )
     record.setdefault("steps", supervisor.steps)

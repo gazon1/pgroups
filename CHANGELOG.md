@@ -124,6 +124,33 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   holds the credentials of the process that exited - so that a program that
   is gone within a millisecond cannot be missed by a sampler that sleeps
   between its samples.
+  An EIGHTH ROUND found eight more, and they were fixed the same way: the
+  observation of a child no longer WAITS FOR EVER (the wait for the exit
+  is a non-blocking wait with a deadline, and the reap is non-blocking as
+  well), and a child that did NOT exit is not an answer of the kernel any
+  more - it says `process-did-not-exit` and measures nothing; the
+  evidence of the cleanup is collected in ONE place, every reading of it
+  is attempted, a reading that failed is an error and not an empty cgroup,
+  the cgroup is removed only on COMPLETE evidence, and the cleanup does
+  not raise, so that an error of the cleanup cannot take the reason of the
+  failure with it; the reason of the cleanup is built out of the
+  independent facts - the workload was empty, the child was gone, the child
+  was reaped, the cgroup was removed, the evidence was complete - and it
+  names the part that is not proven; the flag that keeps the two
+  descriptors of the protocol out of the program is SET and CHECKED, and a
+  bootstrap that cannot guarantee it refuses to run the program; the
+  identification of the pipes of the protocol fails closed, and BOTH of
+  them have to be identified before the bootstrap is started at all; the
+  unit of the experiment is a TRANSACTION - it is started, it is measured,
+  it is stopped, and the stop is VERIFIED - and a unit whose state cannot
+  be confirmed ends the experiment there instead of letting the next
+  scenario run on top of it; and the scan of the privileged programs says
+  WHICH DIRECTORIES it walked, because six directories are not the whole
+  host and the scan is an extra piece of evidence and not the mechanism
+  that forbids the elevation.  The manual drop and `setpriv` are MEASURED
+  against each other on the host of the run, field by field, and the manual
+  drop stays: a replacement of a mechanism that works needs a measurement,
+  and the measurement is in the record of the privilege scenario.
   And the refusal of the workload is told apart from a BROKEN PROBE: the
   errno of an exec that did not happen is written down in a form that a
   reader cannot misparse and is read back, a REFUSAL of the kernel is a

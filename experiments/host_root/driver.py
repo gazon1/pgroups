@@ -62,6 +62,15 @@ substring anywhere in it: a file that mentions the issue in a comment
 of its own is somebody else's file.
 """
 
+STOP_TIMEOUT = 30.0
+"""The deadline of the stop of the unit.
+
+    The stop of the unit is a step of the experiment and not a
+    courtesy: a unit that is still running after the stop is a unit
+    that the next scenario would run on top of, and the experiment
+    stops there.  The deadline is what makes the wait bounded.
+    """
+
 
 def _run(argv: list[str], timeout: float = 60.0) -> tuple[int, str, str]:
     """Run a command and say what it said."""
@@ -232,6 +241,56 @@ def wait_for_the_unit(timeout: float = 120.0) -> dict[str, str]:
     return last
 
 
+def unit_state() -> dict[str, str]:
+    """The state of the unit, as the manager of the unit has it."""
+
+    code, out, _ = _run(
+        ["systemctl", "show", UNIT, "-pActiveState", "-pSubState", "-pResult", "-pControlGroup"]
+    )
+    found: dict[str, str] = {}
+    if code != 0:
+        return found
+    for line in out.splitlines():
+        name, _, value = line.partition("=")
+        if name:
+            found[name] = value
+    return found
+
+
+def stop_the_unit(timeout: float | None = None) -> dict[str, object]:
+    """Stop the unit of the experiment, and prove that it is stopped.
+
+    A unit that is still active after the stop is a unit that the NEXT
+    scenario would run on top of, and a scenario that runs on top of
+    a running unit measures a host that nobody described.  The stop is
+    therefore a step of the experiment and not a courtesy: it is
+    waited out with a deadline, and a unit that did not stop is a
+    failure that ends the experiment.
+    """
+
+    timeout = STOP_TIMEOUT if timeout is None else timeout
+    code, _, err = _run(["systemctl", "stop", UNIT])
+    deadline = time.monotonic() + timeout
+    state: dict[str, str] = {}
+    while time.monotonic() < deadline:
+        state = unit_state()
+        if state.get("ActiveState") in ("inactive", "failed"):
+            return {
+                "stopped": True,
+                "stop_exit_code": code,
+                "stop_error": err.strip(),
+                "unit": state,
+            }
+        time.sleep(0.2)
+    return {
+        "stopped": False,
+        "stop_exit_code": code,
+        "stop_error": err.strip(),
+        "unit": state,
+        "reason": "the unit did not stop in time",
+    }
+
+
 def read_records() -> list[dict[str, object]]:
     """The records the scenarios wrote, one JSON object per line."""
 
@@ -259,7 +318,15 @@ def last_record(scenario: str) -> dict[str, object] | None:
 
 
 def run_scenario(scenario: str, uid: int, gid: int, fault: str = "") -> dict[str, object]:
-    """Run one scenario in its own start of the unit."""
+    """Run one scenario in its own start of the unit.
+
+    The unit is a TRANSACTION: it is started, it is measured, and it
+    is stopped and PROVEN to be stopped before anything else happens.
+    A unit that could not be started, or that could not be stopped,
+    is a unit whose state is unknown, and the experiment stops there:
+    the next scenario would otherwise run on top of a unit that is
+    still there.
+    """
 
     RESULTS.parent.mkdir(parents=True, exist_ok=True)
     RESULTS.write_text("")
@@ -269,44 +336,87 @@ def run_scenario(scenario: str, uid: int, gid: int, fault: str = "") -> dict[str
     reset = {"exit_code": code, "error": err.strip()}
     code, _, err = _run(["systemctl", "start", UNIT])
     if code != 0:
-        return {
+        # The unit did not start, and a unit that did not start may
+        # still be RUNNING: the state of the unit is asked, and the
+        # unit is stopped and verified before the next scenario is
+        # allowed to begin.
+        recovery = stop_the_unit()
+        record = {
             "scenario": scenario,
             "state": "FAILED",
             "error": f"the unit did not start: {err}",
             "reset_failed": reset,
+            "unit_recovery": recovery,
         }
-    unit_state = wait_for_the_unit()
+        if not recovery.get("stopped"):
+            record["abort"] = True
+            record["error"] = (
+                f"{record['error']}; the unit could not be stopped: {recovery.get('reason')}"
+            )
+        return record
+    # The name is not the one of the function above on purpose: a local
+    # that has the name of a function is a local that hides it, and a
+    # reader that cannot tell them apart is a reader that is wrong
+    # about one of them.
+    state = wait_for_the_unit()
     after = unit_invocation()
+    # The unit is stopped and verified here as well: the scenario
+    # measured what it measured, and the unit that measured it is
+    # gone before the next one begins.
+    recovery = stop_the_unit()
     if before and before == after:
         # The unit did not run: the state below belongs to an EARLIER
         # run, and reporting it as the result of this one would be a
         # stale measurement.
-        return {
+        stale = {
             "scenario": scenario,
             "state": "FAILED",
             "error": "the unit did not run in this invocation: its state is stale",
-            "unit": unit_state,
+            "unit": state,
             "reset_failed": reset,
+            "unit_recovery": recovery,
         }
-    if unit_state.get("timeout"):
-        return {
+        if not recovery.get("stopped"):
+            stale["abort"] = True
+        return stale
+    if state.get("timeout"):
+        stalled = {
             "scenario": scenario,
             "state": "FAILED",
             "error": "the unit did not stop in time",
-            "unit": unit_state,
+            "unit": state,
             "reset_failed": reset,
+            "unit_recovery": recovery,
         }
+        if not recovery.get("stopped"):
+            stalled["abort"] = True
+        return stalled
     record = last_record(scenario)
     if record is None:
-        return {
+        failed = {
             "scenario": scenario,
             "state": "FAILED",
             "error": "the unit wrote no record",
-            "unit": unit_state,
+            "unit": state,
+            "reset_failed": reset,
+            "unit_recovery": recovery,
         }
+        if not recovery.get("stopped"):
+            failed["abort"] = True
+        return failed
     record = dict(record)
-    record["unit"] = unit_state
+    record["unit"] = state
     record["reset_failed"] = reset
+    record["unit_recovery"] = recovery
+    if not recovery.get("stopped"):
+        # The unit is still there: the record of the scenario is
+        # there, but the experiment does not go on, because the next
+        # scenario would run on top of this one.
+        record["state"] = "FAILED"
+        record["abort"] = True
+        problems = list(record.get("problems") or [])
+        problems.append(f"the unit was not stopped: {recovery.get('reason')}")
+        record["problems"] = problems
     return record
 
 
@@ -418,7 +528,18 @@ def crash_scenario(uid: int, gid: int) -> dict[str, object]:
     reset = {"exit_code": code, "error": err.strip()}
     code, _, err = _run(["systemctl", "start", UNIT])
     if code != 0:
-        return {"state": "FAILED", "error": f"the unit did not start: {err}"}
+        # A unit that did not start may still be running: its state
+        # is asked, and it is stopped and verified before anything
+        # else happens.
+        recovery = stop_the_unit()
+        failed = {
+            "state": "FAILED",
+            "error": f"the unit did not start: {err}",
+            "unit_recovery": recovery,
+        }
+        if not recovery.get("stopped"):
+            failed["abort"] = True
+        return failed
 
     deadline = time.monotonic() + 60.0
     record = None
@@ -428,9 +549,25 @@ def crash_scenario(uid: int, gid: int) -> dict[str, object]:
             break
         time.sleep(0.2)
     if record is None:
-        return {"state": "FAILED", "error": "the workload was never launched"}
+        recovery = stop_the_unit()
+        failed = {
+            "state": "FAILED",
+            "error": "the workload was never launched",
+            "unit_recovery": recovery,
+        }
+        if not recovery.get("stopped"):
+            failed["abort"] = True
+        return failed
     if before and before == unit_invocation():
-        return {"state": "FAILED", "error": "the unit did not run in this invocation"}
+        recovery = stop_the_unit()
+        failed = {
+            "state": "FAILED",
+            "error": "the unit did not run in this invocation",
+            "unit_recovery": recovery,
+        }
+        if not recovery.get("stopped"):
+            failed["abort"] = True
+        return failed
 
     launch = record.get("launch") or {}
     pid = int(launch.get("pid") or 0)
@@ -505,6 +642,10 @@ def crash_scenario(uid: int, gid: int) -> dict[str, object]:
         cgroups_final = _child_cgroups(boundary)
 
     code, journal, _ = _run(["journalctl", "-u", UNIT, "-n", "60", "--no-pager"])
+    # The unit is stopped and verified at the end as well: the crash
+    # scenario leaves a unit that was killed, and a unit that is still
+    # there is a unit the next step would run on top of.
+    recovery = stop_the_unit()
     if not killed:
         owner = "NOT MEASURED: the supervisor was not killed"
     elif survivors:
@@ -557,9 +698,10 @@ def crash_scenario(uid: int, gid: int) -> dict[str, object]:
         and workload_in_cgroup
         and not survivors
         and unit_stopped
+        and recovery.get("stopped")
         else "FAILED"
     )
-    return {
+    result = {
         "state": verdict,
         "workload_pid": pid,
         "supervisor_killed": killed,
@@ -580,11 +722,17 @@ def crash_scenario(uid: int, gid: int) -> dict[str, object]:
         "workload_alive_after_kill": workload_alive,
         "workload_state_after_kill": workload_state,
         "cleanup_owner": owner,
+        "unit_recovery": recovery,
         "reset_failed": reset,
         "unit": state,
         "journal": journal.strip().splitlines()[-25:],
         "control_group": control,
     }
+    if not recovery.get("stopped"):
+        # The unit is still there: the experiment does not go on, and
+        # the record says why.
+        result["abort"] = True
+    return result
 
 
 def write_summary(path: str, summary: dict[str, object]) -> None:
@@ -648,17 +796,41 @@ def main(argv: list[str]) -> int:
         write_summary(args.summary, summary)
         return 1
 
+    # The scenarios run one after the other, and the next one does not
+    # begin while the state of the previous one is unknown: a scenario
+    # that could not stop its unit ABORTS the experiment, because the
+    # next scenario would run on top of a unit that is still there.
+    aborted = ""
     for scenario in ("credentials", "migration", "descendants", "privilege", "stop"):
         records[scenario] = run_scenario(scenario, args.uid, args.gid)
+        if records[scenario].get("abort"):
+            aborted = scenario
+            break
     summary["scenarios"] = records
 
-    if not args.skip_crash:
+    if not args.skip_crash and not aborted:
         summary["crash"] = crash_scenario(args.uid, args.gid)
-    if not args.skip_faults:
+        if isinstance(summary["crash"], dict) and summary["crash"].get("abort"):
+            # The crash scenario left a unit whose state could not be
+            # confirmed: the faults would run on top of it.
+            aborted = "crash"
+    if not args.skip_faults and not aborted:
         faults: dict[str, object] = {}
         for point in FAULT_POINTS:
             faults[point] = run_scenario("credentials", args.uid, args.gid, fault=point)
+            if faults[point].get("abort"):
+                aborted = f"fault:{point}"
+                break
         summary["faults"] = faults
+    if aborted:
+        # The experiment stopped in the middle, and the summary says
+        # where: a summary that looked complete would be a claim
+        # about measurements that were not taken.
+        summary["aborted"] = aborted
+        summary["aborted_reason"] = (
+            f"the scenario {aborted} left the unit in a state that could not be "
+            "confirmed: the experiment stopped there"
+        )
 
     # The unit of the experiment is stopped at the end, and a unit
     # that is still RUNNING when the experiment is over is a unit the

@@ -19,12 +19,15 @@ Run the second kind as root:
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -265,6 +268,427 @@ def test_a_child_that_could_not_exec_says_so() -> None:
     observed = workload.observe_child(pid, deadline=5.0)
     assert observed.exit_status == workload.EXEC_FAILED, observed
     assert observed.exec_failed is True, observed
+
+
+def test_a_child_that_does_not_exit_is_not_a_measurement() -> None:
+    """A child that did not exit says nothing about an exec.
+
+    The observation of a child that is still there is not the
+    credentials of a program that ran: the exec may have happened, or
+    it may not, and a probe that cannot tell the two apart would read
+    an unfinished probe as an answer of the kernel.  The observation
+    says that the process did not exit, and the elevation says that
+    nothing was measured.
+    """
+
+    pid = os.fork()
+    if pid == 0:
+        time.sleep(30.0)
+        os._exit(0)
+    try:
+        observed = workload.observe_child(pid, deadline=0.2, kill=False)
+        assert observed.did_not_exit is True, observed
+        assert observed.exit_status is None, observed
+        answer = workload.elevation(workload.baseline_of_self(), observed)
+        assert answer["measured"] is False, answer
+        assert answer["elevated"] is False, answer
+        assert answer["reason"] == "process-did-not-exit", answer
+        assert answer["refused"] is False, answer
+    finally:
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
+        with contextlib.suppress(OSError):
+            os.waitpid(pid, 0)
+
+
+def test_the_observation_of_a_child_never_waits_for_ever() -> None:
+    """Every path of the observation is bounded by a deadline.
+
+    A child in a state of the kernel that SIGKILL does not end would
+    hang a measurement that waits for it, and a measurement that hangs
+    proves nothing at all.  The observation gives up, says that the
+    child did not exit, and leaves the child to the supervisor and to
+    the cgroup.
+    """
+
+    pid = os.fork()
+    if pid == 0:
+        time.sleep(30.0)
+        os._exit(0)
+    try:
+        started = time.monotonic()
+        observed = workload.observe_child(pid, deadline=0.2, kill=False)
+        elapsed = time.monotonic() - started
+        assert observed.did_not_exit is True, observed
+        assert elapsed < 10.0, elapsed
+    finally:
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
+        with contextlib.suppress(OSError):
+            os.waitpid(pid, 0)
+
+
+def test_the_cleanup_survives_a_failure_of_every_reading(tmp_path: Path) -> None:
+    """A reading that failed is an error and not an empty cgroup.
+
+    The cleanup reads the events and the members of the cgroup, and
+    both of them may fail.  A failure of one of them must not throw
+    the failure of the other away, and a cgroup whose emptiness was
+    not proven must NOT be removed on evidence that is not complete.
+    """
+
+    def broken(directory: Path) -> None:
+        raise OSError(f"the reading of {directory} failed")
+
+    for events_broken, procs_broken, name in (
+        (True, False, "events"),
+        (False, True, "members"),
+        (True, True, "both"),
+    ):
+        directory = tmp_path / name
+        directory.mkdir(parents=True, exist_ok=True)
+        supervisor = sup.Supervisor(
+            host.WorkloadIdentity(uid=1000, gid=1000), "poc-supervisor.service"
+        )
+        supervisor.workload_cgroup = directory
+        original_events = sup.cgroup_events
+        original_procs = sup.cgroup_procs
+        try:
+            if events_broken:
+                sup.cgroup_events = broken  # type: ignore[assignment]
+            if procs_broken:
+                sup.cgroup_procs = broken  # type: ignore[assignment]
+            report = supervisor.cleanup()
+        finally:
+            sup.cgroup_events = original_events
+            sup.cgroup_procs = original_procs
+        assert report["proven"] is False, report
+        assert report["errors"], report
+        assert report["facts"]["evidence_complete"] is False, report
+        # The cgroup is NOT removed on evidence that is not complete:
+        # a removal on a guess is a removal of a cgroup that may
+        # still hold a workload.
+        assert directory.is_dir(), report
+        assert "not proven" in report["reason"], report
+
+
+def test_the_cleanup_says_which_part_of_it_was_not_proven(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The reason of a cleanup names the part that was not proven.
+
+    "The cleanup failed" is not a diagnosis.  A cgroup that was empty
+    and removed, with a child whose reap was not confirmed, has ONE
+    part that is not proven, and the reason names it.
+    """
+
+    directory = tmp_path / "empty"
+    directory.mkdir(parents=True, exist_ok=True)
+    supervisor = sup.Supervisor(host.WorkloadIdentity(uid=1000, gid=1000), "poc-supervisor.service")
+    supervisor.workload_cgroup = directory
+    original_events = sup.cgroup_events
+    original_procs = sup.cgroup_procs
+    original_stop = sup.Supervisor._stop_the_child
+    removed: list[str] = []
+    try:
+        # The removal of the cgroup is recorded and not performed: the
+        # question of this test is the REASON of the cleanup and not
+        # what the kernel does with a directory.
+        monkeypatch.setattr(sup.os, "rmdir", lambda path: removed.append(str(path)))
+        sup.cgroup_events = lambda directory: {"populated": "0"}  # type: ignore[assignment]
+        sup.cgroup_procs = lambda directory: []  # type: ignore[assignment]
+        sup.Supervisor._stop_the_child = lambda self: {  # type: ignore[assignment]
+            "alive": True,
+            "state": "alive",
+            "reaped": {"reaped": False, "reason": "the child did not become a corpse"},
+            "reason": "the child was not reaped",
+        }
+        report = supervisor.cleanup()
+    finally:
+        sup.cgroup_events = original_events
+        sup.cgroup_procs = original_procs
+        sup.Supervisor._stop_the_child = original_stop  # type: ignore[assignment]
+    assert report["proven"] is False, report
+    assert report["facts"]["workload_empty"] is True, report
+    assert report["facts"]["cgroup_removed"] is True, report
+    assert report["facts"]["bootstrap_child_reaped"] is False, report
+    assert "child" in report["reason"], report
+    assert removed == [str(directory)], report
+
+
+def test_a_descriptor_that_could_not_be_read_is_not_a_descriptor_that_is_not_there(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The identification of the pipes of the protocol fails closed.
+
+    An empty target is a claim about a descriptor, and a claim that
+    could not be made is not a claim.  A pipe of the protocol whose
+    inode could not be read is a pipe that cannot be recognized in the
+    descriptor list of the program later on, and a leak that cannot
+    be recognized is a leak that is not detected.
+    """
+
+    def broken(path: str) -> str:
+        raise OSError(f"the reading of {path} failed")
+
+    monkeypatch.setattr(sup.os, "readlink", broken)
+    with pytest.raises(OSError):
+        sup._fd_target(3)
+    with pytest.raises(OSError):
+        sup.protocol_inodes((3, 4))
+
+
+def test_the_pipes_of_the_protocol_are_two_pipes_or_a_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both pipes of the protocol are identified, or the launch is refused.
+
+    A descriptor that does not name a pipe is a descriptor the
+    supervisor did not expect, and two ends of the SAME pipe are not
+    two pipes: the launch is refused rather than measured in halves.
+    """
+
+    monkeypatch.setattr(sup, "_fd_target", lambda fd: "pipe:[7]")
+    assert sup.protocol_inodes((3, 4)) == {"7"}
+    monkeypatch.setattr(sup, "_fd_target", lambda fd: "")
+    with pytest.raises(OSError):
+        sup.protocol_inodes((3, 4))
+
+
+def test_a_pipe_of_the_protocol_that_is_not_there_is_not_a_pipe() -> None:
+    """A descriptor that is closed is a refusal and not an empty pipe.
+
+    The descriptor of a closed pipe names nothing, and a pipe whose
+    inode is unknown is a pipe that cannot be recognized in the
+    descriptor list of the program later on.
+    """
+
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    os.close(write_fd)
+    with pytest.raises(OSError):
+        sup.protocol_inodes((write_fd,))
+
+
+def test_a_leak_of_one_of_the_pipes_of_the_protocol_is_a_refusal() -> None:
+    """A pipe of the protocol in the program is a refusal.
+
+    The check is by INODE: the supervisor knows the inode of its own
+    end of the pipe, and the child's end of the same pipe carries
+    that inode.  A program that holds it can talk to the supervisor,
+    and that is a door out of the boundary.
+    """
+
+    read_fd, write_fd = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(write_fd)
+        time.sleep(30.0)
+        os._exit(0)
+    os.close(read_fd)
+    try:
+        inode = sup.pipe_inode(os.readlink(f"/proc/self/fd/{write_fd}"))
+        assert inode, "the pipe of the test has no inode"
+        supervisor = sup.Supervisor(
+            host.WorkloadIdentity(uid=1000, gid=1000), "poc-supervisor.service"
+        )
+        # BOTH pipes of the protocol are known here, so that the check
+        # is not refused for a reason of its own: the refusal this
+        # test wants is the refusal of the LEAK.
+        supervisor._protocol_inodes = {inode, "999999999"}
+        with pytest.raises(sup.Refused):
+            supervisor.verify_descriptors(pid)
+    finally:
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
+        with contextlib.suppress(OSError):
+            os.waitpid(pid, 0)
+        with contextlib.suppress(OSError):
+            os.close(write_fd)
+
+
+def test_the_bootstrap_refuses_to_run_the_program_with_an_open_door() -> None:
+    """The descriptors of the protocol are closed to the program, or the
+    program does not run.
+
+    A flag that could not be set is a descriptor the program may
+    inherit, and a program that inherits the pipe of the protocol can
+    talk to the supervisor.  The bootstrap does not run the program
+    in that case, and it says so to the parent.
+    """
+
+    ctrl_r, ctrl_w = os.pipe()
+    report_r, report_w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(ctrl_w)
+        os.close(report_r)
+        os.environ[bootstrap.CTRL_FD_ENV] = str(ctrl_r)
+        os.environ[bootstrap.REPORT_FD_ENV] = str(report_w)
+        os.environ[bootstrap.UID_ENV] = "1000"
+        os.environ[bootstrap.GID_ENV] = "1000"
+
+        def broken(fd: int, inheritable: bool) -> None:
+            raise OSError("the flag could not be set")
+
+        os.set_inheritable = broken  # type: ignore[assignment]
+        os._exit(bootstrap.main([]))
+    os.close(ctrl_r)
+    os.close(report_w)
+    _, status = os.waitpid(pid, 0)
+    answer = os.read(report_r, 4096)
+    os.close(report_r)
+    os.close(ctrl_w)
+    assert os.WIFEXITED(status), status
+    assert os.WEXITSTATUS(status) == bootstrap.CHILD_FAILED_EXIT, status
+    assert b"exec-failed" in answer, answer
+
+
+def test_the_scan_says_which_directories_it_walked() -> None:
+    """The coverage of the scan of the privileged programs is named.
+
+    The scan is NOT a scan of the whole host: it walks the listed
+    directories and it does not walk into the subdirectories of them.
+    A program of the host that lives somewhere else is not measured,
+    and the record says what was measured instead of leaving the
+    reader to guess.
+    """
+
+    scan = workload.scan_privileged_programs()
+    assert scan["directories"] == list(workload.BINARY_DIRECTORIES), scan
+    assert scan["recursive"] is False, scan
+    assert scan["directories_scanned"], scan
+    for directory in scan["directories_scanned"]:
+        assert directory.startswith("/"), directory
+
+
+def test_the_readme_does_not_claim_a_scan_of_the_whole_host() -> None:
+    """The README says what the scan covered.
+
+    A claim that is wider than the measurement is a claim nobody may
+    rely on: the scan walks six directories and it does not walk into
+    the subdirectories of them, and the README says so.
+    """
+
+    text = (HERE / "README.md").read_text()
+    assert "all the privileged programs of the host" not in text
+    for directory in workload.BINARY_DIRECTORIES:
+        assert directory in text, directory
+
+
+def _the_driver_without_systemd(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    start_code: int,
+    active_state: str,
+) -> list[list[str]]:
+    """A driver whose systemctl is a fake, and the calls it made."""
+
+    calls: list[list[str]] = []
+    invocations = {"count": 0}
+
+    def fake_run(argv: list[str], timeout: float = 60.0) -> tuple[int, str, str]:
+        calls.append(list(argv))
+        if "start" in argv:
+            return start_code, "", "the unit did not start"
+        if "stop" in argv:
+            return 0, "", ""
+        if "show" in argv and "InvocationID" in argv:
+            invocations["count"] += 1
+            return 0, f"InvocationID={invocations['count']}\n", ""
+        if "show" in argv:
+            return 0, f"ActiveState={active_state}\n", ""
+        return 0, "", ""
+
+    monkeypatch.setattr(driver, "_run", fake_run)
+    monkeypatch.setattr(driver, "RESULTS", tmp_path / "results.jsonl")
+    monkeypatch.setattr(driver, "ENV_FILE", tmp_path / "poc-supervisor.env")
+    monkeypatch.setattr(driver, "STOP_TIMEOUT", 0.2)
+    # The wait of the unit is a wait of the real manager, and the
+    # manager of this test is a fake: the wait is answered at once.
+    monkeypatch.setattr(
+        driver, "wait_for_the_unit", lambda timeout=120.0: {"ActiveState": active_state}
+    )
+    return calls
+
+
+def test_a_unit_that_did_not_start_is_stopped_before_the_next_scenario(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A start that failed leaves a unit that may still be running.
+
+    The state of the unit is asked and the unit is stopped and
+    verified, and only then does the driver go on.  A unit that is
+    still running when the next scenario begins is a scenario that
+    runs on top of a unit nobody measured.
+    """
+
+    calls = _the_driver_without_systemd(monkeypatch, tmp_path, 1, "inactive")
+    record = driver.run_scenario("credentials", 1000, 1000)
+    assert record["state"] == "FAILED", record
+    assert record["unit_recovery"]["stopped"] is True, record
+    assert "abort" not in record, record
+    assert any("stop" in call for call in calls), calls
+
+
+def test_a_unit_that_could_not_be_stopped_ends_the_experiment(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A unit that is still running stops the experiment there.
+
+    The next scenario would run on top of a unit that is still there,
+    and the summary of an experiment that went on would be a summary
+    of a host that nobody described.  The record says so, and the
+    experiment stops.
+    """
+
+    _the_driver_without_systemd(monkeypatch, tmp_path, 0, "active")
+    record = driver.run_scenario("credentials", 1000, 1000)
+    assert record["state"] == "FAILED", record
+    assert record.get("abort") is True, record
+    assert record["unit_recovery"]["stopped"] is False, record
+
+
+def test_the_experiment_does_not_go_on_after_an_aborted_scenario(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The scenarios after an aborted one do not run at all.
+
+    The summary of the experiment says where it stopped, and the
+    scenarios that did not run are not in it: a summary that looked
+    complete would be a claim about measurements that were not taken.
+    """
+
+    called: list[str] = []
+
+    def fake_run_scenario(scenario: str, uid: int, gid: int, fault: str = "") -> dict:
+        called.append(scenario)
+        if scenario == "host":
+            return {
+                "scenario": "host",
+                "state": "OK",
+                "facts": {},
+                "absent": [],
+                "broken": [],
+                "problems": [],
+            }
+        return {"scenario": scenario, "state": "FAILED", "abort": True}
+
+    monkeypatch.setattr(driver, "run_scenario", fake_run_scenario)
+    monkeypatch.setattr(
+        driver,
+        "crash_scenario",
+        lambda uid, gid: pytest.fail("the crash scenario ran after an aborted scenario"),
+    )
+    monkeypatch.setattr(driver, "_run", lambda argv, timeout=60.0: (0, "", ""))
+    monkeypatch.setattr(driver, "RESULTS", tmp_path / "results.jsonl")
+    monkeypatch.setattr(driver, "ENV_FILE", tmp_path / "poc-supervisor.env")
+    summary_path = tmp_path / "summary.json"
+    code = driver.main(["--uid", "1000", "--gid", "1000", "--summary", str(summary_path)])
+    assert code == 1, code
+    summary = json.loads(summary_path.read_text())
+    assert summary["aborted"], summary
+    assert called == ["host", "credentials"], called
 
 
 def test_an_elevation_is_read_out_of_the_numbers_and_not_out_of_a_name() -> None:
@@ -973,6 +1397,51 @@ def test_the_bootstrap_left_nothing_open_on_the_host(measured: dict) -> None:
     # The three standard ones and the two pipes of the protocol, and
     # nothing else at all.
     assert len(targets) == 5, targets
+
+
+def test_the_pipes_of_the_protocol_were_identified_before_the_bootstrap(
+    measured: dict,
+) -> None:
+    """Both pipes of the protocol are known before the child is started.
+
+    A pipe of the protocol whose inode could not be read is a pipe
+    that cannot be recognized in the descriptor list of the program
+    later on, and a leak that cannot be recognized is a leak that is
+    not detected.  The launch refuses when the two pipes are not
+    identified, and this test reads the record of a launch that
+    happened: the two inodes are there, and they are two.
+    """
+
+    record = measured["scenarios"]["credentials"]
+    bootstrap = record["launch"]["bootstrap_descriptors"]
+    inodes = set(bootstrap["protocol_inodes"])
+    assert len(inodes) == 2, bootstrap
+    assert bootstrap["protocol_descriptors"] == [], bootstrap
+
+
+def test_the_manual_drop_and_setpriv_agree_on_this_host(measured: dict) -> None:
+    """The manual drop and setpriv leave the same credentials behind.
+
+    The manual drop is the mechanism of this experiment, and it is
+    NOT replaced by setpriv: the question is whether the two agree,
+    and the record says where they do not.  A host that has no
+    setpriv says so, and the measurement is not taken.
+    """
+
+    record = measured["scenarios"]["privilege"]
+    parity = record.get("setpriv_parity") or {}
+    if not parity.get("available"):
+        # The measurement could not be taken, and the record says
+        # why: an unknown is not a parity.
+        assert parity.get("reason"), parity
+        return
+    assert parity.get("parity") is True, parity
+    assert parity["differences"] == [], parity
+    # And the two of them agree on EVERY credential the boundary is
+    # made of, and not only on the effective uid.
+    for manual_name, kernel_name in sup.CREDENTIAL_FIELDS:
+        assert manual_name in parity["manual"], parity
+        assert kernel_name in parity["setpriv"], parity
 
 
 def test_the_child_is_reaped_and_not_only_dead(measured: dict) -> None:

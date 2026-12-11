@@ -31,8 +31,10 @@ import errno
 import json
 import os
 import select
+import shutil
 import signal
 import stat
+import subprocess
 import sys
 import time
 from dataclasses import dataclass, field, replace
@@ -47,7 +49,6 @@ import workload  # noqa: E402
 from bootstrap import (  # noqa: E402
     ATTACH_MESSAGE,
     EXEC_MESSAGE,
-    LENGTH,
 )
 
 BOOTSTRAP = str(HERE / "bootstrap.py")
@@ -97,65 +98,22 @@ class Launch:
     bootstrap_descriptors: dict[str, object] = field(default_factory=dict)
 
 
-def _read_exactly(fd: int, count: int, timeout: float) -> bytes | None:
-    """Read exactly count bytes, or None when the pipe ends or waits too long."""
-
-    data = b""
-    deadline = time.monotonic() + timeout
-    while len(data) < count:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return None
-        ready, _, _ = select.select([fd], [], [], remaining)
-        if not ready:
-            continue
-        try:
-            chunk = os.read(fd, count - len(data))
-        except InterruptedError:
-            continue
-        except OSError:
-            return None
-        if not chunk:
-            return None
-        data += chunk
-    return data
-
-
 def _read_message(fd: int, timeout: float) -> bytes | None:
-    """One framed message, or None when there is none."""
+    """One framed message, or None when there is none.
 
-    header = _read_exactly(fd, LENGTH.size, timeout)
-    if header is None:
-        return None
-    (length,) = LENGTH.unpack(header)
-    if length == 0:
-        return b""
-    return _read_exactly(fd, length, timeout)
+    The framing has ONE implementation, and it is the one of the
+    bootstrap: the two ends of the protocol must agree on the bytes
+    of the wire, and a second implementation is a second thing that
+    may drift away from the first.
+    """
+
+    return bootstrap.read_message(fd, timeout)
 
 
 def _write_message(fd: int, payload: bytes) -> None:
-    """One framed message, whole."""
+    """One framed message, whole.  The framing is the bootstrap's."""
 
-    frame = LENGTH.pack(len(payload)) + payload
-    while frame:
-        try:
-            written = os.write(fd, frame)
-        except InterruptedError:
-            continue
-        if written <= 0:
-            raise OSError("the pipe wrote nothing at all")
-        frame = frame[written:]
-
-
-def _write_all(fd: int, data: bytes) -> None:
-    while data:
-        try:
-            written = os.write(fd, data)
-        except InterruptedError:
-            continue
-        if written <= 0:
-            raise OSError("the write wrote nothing at all")
-        data = data[written:]
+    bootstrap.write_message(fd, payload)
 
 
 def kernel_path(directory: Path) -> str:
@@ -270,12 +228,19 @@ def open_fd_targets(pid: int) -> dict[str, str]:
 
 
 def _fd_target(fd: int) -> str:
-    """What a descriptor of THIS process points at, as the kernel names it."""
+    """What a descriptor of THIS process points at, as the kernel names it.
+
+    A reading that FAILED is not a reading: an empty target is a
+    claim about the descriptor, and a claim that could not be made is
+    not a claim.  The error is raised, and the caller refuses: a
+    descriptor that could not be looked at is a descriptor that is
+    UNKNOWN, and an unknown is never a descriptor that is not there.
+    """
 
     try:
         return os.readlink(f"/proc/self/fd/{fd}")
-    except OSError:
-        return ""
+    except OSError as exc:
+        raise OSError(f"the target of the descriptor {fd} could not be read: {exc}") from exc
 
 
 def pipe_inode(target: str) -> str:
@@ -290,6 +255,29 @@ def pipe_inode(target: str) -> str:
     if target.startswith("pipe:[") and target.endswith("]"):
         return target[len("pipe:[") : -1]
     return ""
+
+
+def protocol_inodes(fds: tuple[int, ...]) -> set[str]:
+    """The inodes of the pipes of the protocol, and nothing else.
+
+    Every descriptor must name a pipe, and every pipe must name an
+    inode: a descriptor that names something else is a descriptor the
+    supervisor did not expect, and a descriptor that could not be
+    read is not a descriptor that is not there.  Both are refusals.
+
+    The inodes are what the protocol is recognized by later on: a
+    pipe of the protocol that was not identified here cannot be
+    recognized in the descriptor list of the program, and a leak
+    that cannot be recognized is a leak that is not detected.
+    """
+
+    found: set[str] = set()
+    for fd in fds:
+        inode = pipe_inode(_fd_target(fd))
+        if not inode:
+            raise OSError(f"the descriptor {fd} does not name a pipe of the protocol")
+        found.add(inode)
+    return found
 
 
 def process_environ(pid: int) -> dict[str, str]:
@@ -367,6 +355,171 @@ def cgroup_is_populated(directory: Path) -> bool:
     """Whether the kernel says the cgroup holds anything."""
 
     return cgroup_events(directory).get("populated") == "1"
+
+
+def cleanup_evidence(directory: Path) -> dict[str, object]:
+    """The evidence that a workload cgroup is empty, and what is missing.
+
+    EVERY reading is attempted, and a reading that FAILED is an error
+    and not an absence: an unknown is never an empty cgroup.  The
+    errors carry the path that could not be read, because "the cleanup
+    was not proven" is not a diagnosis and the path is.
+    """
+
+    events: dict[str, str] | None = None
+    members: list[int] | None = None
+    errors: list[str] = []
+    events_error = ""
+    members_error = ""
+    try:
+        events = cgroup_events(directory)
+    except OSError as exc:
+        events_error = f"the events of {directory} could not be read: {exc}"
+        errors.append(events_error)
+    try:
+        members = cgroup_procs(directory)
+    except OSError as exc:
+        members_error = f"the members of {directory} could not be read: {exc}"
+        errors.append(members_error)
+    return {
+        "events": events,
+        "members": members,
+        "errors": errors,
+        "events_error": events_error,
+        "members_error": members_error,
+    }
+
+
+def cleanup_reason(facts: dict[str, object], errors: list[str]) -> str:
+    """The reason of a cleanup, out of the facts that were measured.
+
+    A cleanup that was not proven says WHICH part of it was not
+    proven: "the cleanup failed" is not a diagnosis, and a reader
+    that knows the parts can tell what happened.
+    """
+
+    parts: list[str] = []
+    if not facts.get("evidence_complete"):
+        parts.append("the evidence of the cleanup was not complete")
+    if not facts.get("workload_empty"):
+        parts.append("the workload cgroup was not proven empty")
+    if not facts.get("bootstrap_child_gone"):
+        parts.append("the bootstrap child was not proven gone")
+    if not facts.get("bootstrap_child_reaped"):
+        parts.append("the bootstrap child was not proven reaped")
+    if not facts.get("cgroup_removed"):
+        parts.append("the workload cgroup was not removed")
+    if errors:
+        parts.append("the errors are: " + "; ".join(errors))
+    if not parts:
+        return "the cleanup was proven: the cgroup was empty and removed, and the child was gone"
+    return "the cleanup was NOT proven: " + "; ".join(parts)
+
+
+CREDENTIAL_FIELDS = (
+    ("uid", "Uid"),
+    ("gid", "Gid"),
+    ("groups", "Groups"),
+    ("cap_inheritable", "CapInh"),
+    ("cap_permitted", "CapPrm"),
+    ("cap_effective", "CapEff"),
+    ("cap_bounding", "CapBnd"),
+    ("cap_ambient", "CapAmb"),
+    ("no_new_privs", "NoNewPrivs"),
+)
+"""The credentials of the workload, and the fields of the kernel."""
+
+
+def setpriv_parity(
+    manual: dict[str, object],
+    uid: int,
+    gid: int,
+    timeout: float = 30.0,
+) -> dict[str, object]:
+    """The manual drop and setpriv, on this host, and where they differ.
+
+    The manual drop is the mechanism of this experiment, and this
+    measurement does NOT replace it: the question is whether the two
+    agree, and the record says where they do not.  A setpriv that is
+    not on this host is a measurement that could not be taken, and it
+    says so instead of pretending to be a parity.
+
+    The comparison is over EVERY credential the boundary is made of:
+    the four uids and the four gids, the supplementary groups, the
+    five sets of capabilities and the flag that forbids the
+    acquisition of new privileges.
+    """
+
+    program = shutil.which("setpriv")
+    if program is None:
+        return {
+            "available": False,
+            "reason": "there is no setpriv on this host",
+            "differences": [],
+            "parity": None,
+        }
+    wanted = tuple(name for _, name in CREDENTIAL_FIELDS)
+    code = (
+        "import json,pathlib;"
+        "s={};"
+        "[s.__setitem__(k,v.strip()) for line in pathlib.Path('/proc/self/status')"
+        ".read_text().splitlines() for k,_,v in [line.partition(':')] if k];"
+        f"print(json.dumps({{k:s.get(k,'') for k in {wanted!r}}}))"
+    )
+    argv = [
+        program,
+        "--reuid",
+        str(uid),
+        "--regid",
+        str(gid),
+        "--clear-groups",
+        "--inh-caps=-all",
+        "--ambient-caps=-all",
+        "--bounding-set=-all",
+        "--no-new-privs",
+        sys.executable,
+        "-I",
+        "-c",
+        code,
+    ]
+    try:
+        done = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {
+            "available": True,
+            "reason": f"setpriv could not be run: {exc}",
+            "differences": [],
+            "parity": None,
+        }
+    if done.returncode != 0:
+        return {
+            "available": True,
+            "reason": f"setpriv exited with the code {done.returncode}: {done.stderr.strip()}",
+            "differences": [],
+            "parity": None,
+        }
+    try:
+        found = json.loads(done.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError) as exc:
+        return {
+            "available": True,
+            "reason": f"the answer of setpriv could not be read: {exc}",
+            "differences": [],
+            "parity": None,
+        }
+    differences = []
+    for manual_name, kernel_name in CREDENTIAL_FIELDS:
+        left = str(manual.get(manual_name, "")).split()
+        right = str(found.get(kernel_name, "")).split()
+        if left != right:
+            differences.append({"field": manual_name, "manual": left, "setpriv": right})
+    return {
+        "available": True,
+        "manual": {name: str(manual.get(name, "")) for name, _ in CREDENTIAL_FIELDS},
+        "setpriv": found,
+        "differences": differences,
+        "parity": not differences,
+    }
 
 
 class Supervisor:
@@ -489,14 +642,28 @@ class Supervisor:
         # pipes are open: the descriptor of a closed pipe names
         # nothing, and the inode is what tells the child's end of a
         # pipe apart from any other pipe in the world.
-        self._protocol_inodes = {
-            inode
-            for inode in (
-                pipe_inode(_fd_target(ctrl_w)),
-                pipe_inode(_fd_target(report_w)),
+        #
+        # Both of them, or NEITHER: a pipe of the protocol whose inode
+        # could not be read is a pipe that cannot be recognized in
+        # the descriptor list of the program later on, and a leak
+        # that cannot be recognized is a leak that is not detected.
+        # The launch is refused here rather than measured in halves.
+        try:
+            self._protocol_inodes = protocol_inodes((ctrl_w, report_w))
+        except OSError as exc:
+            os.close(ctrl_r)
+            os.close(ctrl_w)
+            os.close(report_r)
+            os.close(report_w)
+            raise Refused(f"the pipes of the protocol could not be identified: {exc}") from exc
+        if len(self._protocol_inodes) != 2:
+            os.close(ctrl_r)
+            os.close(ctrl_w)
+            os.close(report_r)
+            os.close(report_w)
+            raise Refused(
+                f"the pipes of the protocol are not two pipes: {sorted(self._protocol_inodes)}"
             )
-            if inode
-        }
         pid = -1
         try:
             pid = os.fork()
@@ -814,6 +981,11 @@ class Supervisor:
         except OSError as exc:
             raise Refused(f"the descriptors of {pid} could not be read: {exc}") from exc
         protocol = self.protocol_pipe_inodes()
+        if len(protocol) != 2:
+            # The pipes of the protocol were not identified, and a
+            # pipe that cannot be recognized is a leak that cannot be
+            # detected: the claim is refused rather than made.
+            raise Refused(f"the pipes of the protocol were not identified: {sorted(protocol)}")
         mount = str(host.mount_point())
         cgroup = sorted(t for t in targets.values() if t == mount or t.startswith(f"{mount}/"))
         pipes = sorted(t for t in targets.values() if pipe_inode(t) in protocol)
@@ -1271,7 +1443,7 @@ class Supervisor:
             time.sleep(0.02)
         return {"reaped": False, "reason": "the child did not become a corpse in time"}
 
-    def cleanup(self) -> dict[str, object]:
+    def _cleanup(self) -> dict[str, object]:
         """Clean up after a failure, and prove that it happened.
 
         A cleanup that cannot be proven is a cleanup that did not
@@ -1281,6 +1453,16 @@ class Supervisor:
         Three things may be left behind, and all three are handled: the
         workload in the cgroup, the bootstrap child that may not have
         been attached yet, and the cgroup itself.
+
+        EVERY READING of the cleanup is collected, and a reading that
+        FAILED is an error and not an absence: an unknown is never an
+        empty cgroup.  The cgroup is removed only on COMPLETE
+        evidence, and the reason of the cleanup is built out of the
+        independent facts, so that a reader knows WHICH part of the
+        cleanup was not proven.
+
+        The cleanup does not raise: an error of the cleanup must not
+        destroy the reason of the failure that asked for it.
         """
 
         report: dict[str, object] = {"performed": False, "proven": False}
@@ -1295,6 +1477,17 @@ class Supervisor:
             report["child"] = self._stop_the_child()
             gone = _child_is_gone(report["child"])
             report["proven"] = gone
+            report["facts"] = {
+                "workload_empty": True,
+                "bootstrap_child_gone": gone,
+                "bootstrap_child_reaped": bool(
+                    (report["child"].get("reaped") or {}).get("reaped")
+                    if isinstance(report["child"].get("reaped"), dict)
+                    else True
+                ),
+                "cgroup_removed": True,
+                "evidence_complete": True,
+            }
             report["reason"] = (
                 "there was no workload cgroup to clean up: it was never created, "
                 "or it is already gone"
@@ -1324,35 +1517,81 @@ class Supervisor:
         # cgroup first would call that "the workload is still there",
         # and it would be a lie about what is running.
         report["child"] = self._stop_the_child()
-        # The events are read, and a reading that FAILS is an error
-        # of the cleanup and not an empty cgroup: the cleanup says so
-        # and does not claim that it proved anything.
-        events: dict[str, str] = {}
-        events_error = ""
-        try:
-            events = cgroup_events(directory)
-        except OSError as exc:
-            events_error = repr(exc)
-        members = cgroup_procs(directory)
+        # The evidence is collected in ONE place, and every reading of
+        # it is attempted: the events and the members of the cgroup.
+        # A reading that failed is an error and not an empty cgroup,
+        # and the cgroup is NOT removed on evidence that is not
+        # complete.
+        evidence = cleanup_evidence(directory)
+        events = evidence["events"]
+        members = evidence["members"]
+        errors = list(evidence["errors"])
         report["events"] = events
-        report["events_error"] = events_error
         report["members"] = members
-        empty = events.get("populated") == "0" and not members and not events_error
+        report["errors"] = errors
+        report["events_error"] = str(evidence["events_error"])
+        report["members_error"] = str(evidence["members_error"])
+        complete = not errors and events is not None and members is not None
+        empty = complete and events.get("populated") == "0" and not members
         # The child has to be GONE and not merely DEAD: a corpse that
         # was not reaped is still a child of this process, and a
         # cleanup that leaves one behind has not cleaned up.
-        report["proven"] = empty and _child_is_gone(report["child"])
+        child_gone = _child_is_gone(report["child"])
+        child_reaped = bool(
+            (report["child"].get("reaped") or {}).get("reaped")
+            if isinstance(report["child"].get("reaped"), dict)
+            else True
+        )
+        removed = False
         if empty:
             try:
                 os.rmdir(directory)
             except OSError as exc:
-                report["reason"] = f"the empty cgroup {directory} could not be removed: {exc}"
-                report["proven"] = False
-        elif events_error:
-            report["reason"] = f"the events of the cgroup could not be read: {events_error}"
-        else:
-            report["reason"] = "the workload cgroup is still populated: it was NOT removed"
+                errors.append(f"the empty cgroup {directory} could not be removed: {exc}")
+                report["errors"] = errors
+            else:
+                removed = True
+        # The cleanup is proven only when EVERY part of it is proven:
+        # the evidence was complete, the cgroup was empty, the child
+        # was gone AND reaped, and the cgroup was removed.
+        report["proven"] = empty and not errors and child_gone and removed
+        report["facts"] = {
+            "workload_empty": bool(empty),
+            "bootstrap_child_gone": child_gone,
+            "bootstrap_child_reaped": child_reaped,
+            "cgroup_removed": removed,
+            "evidence_complete": complete,
+        }
+        report["reason"] = cleanup_reason(report["facts"], errors)
         return report
+
+    def cleanup(self) -> dict[str, object]:
+        """Clean up after a failure, and never raise while doing it.
+
+        The cleanup is what a failure record is built around, and an
+        error of the cleanup that RAISED would take the record of the
+        failure with it: the experiment would lose the very thing it
+        was measuring.  An error here is an error of the cleanup, and
+        it is in the record as one.
+        """
+
+        try:
+            return self._cleanup()
+        except Exception as exc:
+            return {
+                "performed": True,
+                "proven": False,
+                "error": repr(exc),
+                "errors": [f"the cleanup could not be carried out: {exc}"],
+                "facts": {
+                    "workload_empty": False,
+                    "bootstrap_child_gone": False,
+                    "bootstrap_child_reaped": False,
+                    "cgroup_removed": False,
+                    "evidence_complete": False,
+                },
+                "reason": f"the cleanup could not be carried out: {exc}",
+            }
 
     def _stop_the_child(self) -> dict[str, object]:
         """Stop the bootstrap child, if there is one, and say what happened.
