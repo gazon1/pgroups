@@ -1,0 +1,33 @@
+[Unit]
+# Installed by the host-root experiment of issue #14: the driver refuses
+# to overwrite a unit that does not carry this marker.
+Description=The host-root Supervisor containment proof (experiment, issue #14)
+Documentation=https://github.com/gazon1/pgroups/issues/14
+After=local-fs.target
+
+[Service]
+# The unit owns the SERVICE boundary and delegates its subtree to the
+# supervisor.  The supervisor is the only manager below that boundary.
+#
+# Delegate=yes is what hands the subtree over: without it the unit's
+# cgroup belongs to systemd alone and the supervisor may not create a
+# cgroup in it.
+Delegate=yes
+
+# The policy that answers "who cleans up when the supervisor dies":
+# the whole control group of the unit, and the cgroups under it, are
+# stopped together with the unit.  It is written down here so that the
+# measurement of the crash is a measurement of THIS policy.
+KillMode=control-group
+
+# No User= on purpose: systemd chowns a delegated subtree to the user
+# of the unit, and a subtree that belongs to the workload identity is
+# a subtree the workload may write to.
+User=root
+
+Type=exec
+EnvironmentFile=-/run/poc-supervisor.env
+ExecStart=@PYTHON@ -I @ROOT@/experiments/host_root/scenarios.py $POC_SCENARIO
+
+[Install]
+WantedBy=multi-user.target

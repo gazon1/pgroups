@@ -36,5 +36,7 @@ jobs:
         run: uv run pytest
       - name: The cgroup v2 experiment, where the host allows it
         run: uv run pytest experiments/cgroup_v2
+      - name: The host-root experiment, where the host allows it
+        run: uv run pytest experiments/host_root
       - name: The wheel and the sdist install and run a real child
         run: bash scripts/smoke-wheel.sh

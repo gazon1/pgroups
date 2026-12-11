@@ -32,6 +32,118 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   measurements, the limits and the bugs the experiment found in itself are
   in `experiments/cgroup_v2/README.md`.
 
+- THE HOST-ROOT EXPERIMENT: A ROOT SUPERVISOR IN A DELEGATED UNIT. The
+  directory `experiments/host_root` measures the containment of a root
+  supervisor that runs inside a systemd SYSTEM unit with `Delegate=yes`
+  over a workload that runs under a dedicated unprivileged host uid and gid:
+  the workload cannot migrate itself out of its cgroup (the kernel refuses
+  the write with `EACCES`, corroborated from the host side), its descendants
+  stay in the cgroup through `setsid(2)`, a change of process group, the
+  reparenting to init and the exit of the leader, one write to `cgroup.kill`
+  stops the whole workload and the empty state is observed INDEPENDENTLY
+  (`cgroup.events: populated 0` and an empty `cgroup.procs`), and a second
+  stop is safe. The workload cannot get root back: the setuid-root programs
+  of the host are SCANNED and not written down in the source, the FILE
+  CAPABILITIES that the issue names next to the set-user-ID bit are read out
+  of the xattr of the kernel and measured the same way, and none of them
+  raised the effective uid or the effective capability set of the workload.
+  The experiment MEASURED the control itself: the same programs, executed
+  from the same identity WITHOUT `no_new_privs=1`, DID raise the effective
+  uid to `0` and DID give the capabilities of their xattr.  The control is
+  what makes the negative result mean something. When the supervisor is
+  SIGKILLed, the measurement names the cleanup owner: the manager of the
+  unit, systemd, under the `KillMode=control-group` of the unit. Eight
+  injected partial failures all failed CLOSED with nothing left behind.
+  A SECOND REVIEW ROUND tightened the proof further, and the changes are
+  part of the measurement: every scenario now REQUIRES the evidence of the
+  workload (a scenario without the report of the workload is FAILED, not OK),
+  the INHERITABLE set of capabilities is checked along with the other four,
+  the writes to `cgroup.kill` are counted (one write stopped a populated
+  cgroup), the injected faults NAME themselves so that a test can tell one
+  fault from another, the installer refuses a workload account that is
+  shared instead of dedicated, and the test suite refuses the summary of an
+  earlier run instead of believing it.
+  A THIRD REVIEW ROUND turned three more claims into measurements, and the
+  changes are part of the measurement: the identity of the child is now
+  checked by the HOST out of `/proc/<pid>/status` and the check happens
+  BEFORE the gate that releases the program is opened (the report of the
+  child is a claim, and the kernel has its own word about the same
+  process); the cleanup proves that the child is gone AND reaped, because a
+  corpse that was not reaped is still a child and still a duty; the state
+  of a process is read in THREE states - alive, gone and unknown - so that
+  an unreadable `/proc` can no longer pass for a corpse; the MEMBERSHIP of
+  every child cgroup is read out of `cgroup.procs`, so that "the manager
+  did not touch the subtree" is a claim about the processes and not about
+  the names; `cgroup.subtree_control` is READ and asked to be empty, as the
+  issue says; the descriptors of the bootstrap child are measured on the
+  host instead of being claimed in prose; and the `--unit` argument -
+  parsed and then ignored - is gone, because the unit is part of the
+  experiment.
+  A FOURTH REVIEW ROUND found ten more, and they were fixed the same way:
+  the readings that FAIL now fail closed (the members of a cgroup, the
+  target of a descriptor, the state of a process), a close that failed is
+  fatal for the bootstrap except for `EBADF`, the state of a process is
+  read in four states - alive, zombie, gone and unknown - so that neither a
+  zombie nor an unreadable `/proc` passes for a corpse, the crash waits
+  until the entry of the workload is GONE from `/proc`, the driver asks
+  systemd whether its own unit is still running and fails when it is, the
+  EFFECTIVE `KillMode` of the unit is checked and a unit that does not say
+  `control-group` is refused, and the count of the tests in the README is
+  the count of the suite.
+  A FIFTH ROUND found the same kind of number drifting again: the README
+  named eighteen tests that need a root host, and the suite had twenty of
+  them.  A number in a prose is a number that nobody checks, so the count
+  is now COUNTED OUT of the suite itself by a test - the tests that ask for
+  the `measured` fixture are the tests that need a root host - and the
+  README names them.
+  A SIXTH ROUND found eight more, and they were fixed the same way: the
+  verdict of the crash asks the state of the UNIT and fails closed on a
+  timeout, it compares the two readings of the MEMBERSHIP of the subtree
+  instead of writing both down and comparing neither, and it asks EVERY
+  process of the workload and not only its leader; the cleanup of the
+  bootstrap child says "gone" only when the reap of the direct child was
+  CONFIRMED; the readings of the events of a cgroup and of the cgroup of a
+  process fail closed instead of answering "nothing"; the driver refuses
+  to overwrite a unit of somebody else in `/etc/systemd/system`; and the
+  number of the setuid-root binaries of the README is read out of the
+  README and compared with the list that the run measured.
+  A SEVENTH ROUND found nine more, and they were fixed the same way: the
+  workload cgroup and the sibling cgroup are REGISTERED before they are
+  created, so that a failure of the `mkdir` is a failure the cleanup can
+  account for; the removal of the cgroups tells the three answers apart -
+  removed, already gone, and LEFT; the cleanup of the child says whether the
+  kill was written or what error stopped it; the driver recognizes its own
+  unit by its marker OR by the line that declares it, and it writes the unit
+  ATOMICALLY and refuses a target that is a symlink; the setuid programs of
+  the host are no longer nine NAMES in the source of the workload but a SCAN
+  of the directories of the programs, and the FILE CAPABILITIES are read out
+  of the xattr of the kernel and executed and measured the same way; and the
+  reading of the descriptors of the workload fails closed instead of
+  answering "no descriptors" when it could not read them.  The credentials
+  of a child are read where they survive the exit - the zombie of the child
+  holds the credentials of the process that exited - so that a program that
+  is gone within a millisecond cannot be missed by a sampler that sleeps
+  between its samples.
+  And the refusal of the workload is told apart from a BROKEN PROBE: the
+  errno of an exec that did not happen is written down in a form that a
+  reader cannot misparse and is read back, a REFUSAL of the kernel is a
+  MEASURED answer (the kernel does not execute a program whose file
+  capabilities the bounding set does not hold, so nothing was gained and
+  not even the run of the program), and a probe that measured NOTHING says
+  so in the record instead of passing for a refusal. The control of the
+  file capabilities is a MATRIX of three variants - the identity, which
+  must elevate; the identity with `no_new_privs`, which must not; and the
+  identity with an EMPTY bounding set, which the kernel must refuse - and
+  the control drops the bounding set in the order of the bootstrap of the
+  workload, because the drop empties the capability sets on its way: a
+  `setgroups(2)` after it failed with `EPERM`, the child died while it
+  was still root, and the record read that dead child as a privilege that
+  was GAINED.
+  Nothing in `src/process_kit` changed, and the experiment does NOT claim
+  that a cgroup isolates two workloads from one another: it is a membership
+  and a termination boundary. The measurements, the host matrix, the
+  attack surface and the limits are in `experiments/host_root/README.md`.
+
 ## [0.3.0] - 2026-12-11
 
 The lifecycle is split out of the runner, the answer about the group is one
