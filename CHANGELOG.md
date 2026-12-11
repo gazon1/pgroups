@@ -16,6 +16,22 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- THE CGROUP V2 EXPERIMENT, AND IT IS OUTSIDE THE PACKAGE. The directory
+  `experiments/cgroup_v2` measures what a supervisor can do with a cgroup
+  v2 subtree: the ownership of a workload that leaves its session and its
+  process group, the window of the attach path and the barrier that closes
+  it, the `clone3(CLONE_INTO_CGROUP)` that this kernel ACCEPTS and does not
+  do, the whole-workload stop with one write, the boundary that is a
+  permission boundary and not a kinship one - a workload of the same uid
+  walks out of the subtree and a workload of another uid is refused by
+  the kernel - and the subtree that outlives the supervisor. Nothing in
+  `src/process_kit` changed: the contract of the package says it knows
+  nothing about cgroups, and it still knows nothing about them. The
+  measurements, the limits and the bugs the experiment found in itself are
+  in `experiments/cgroup_v2/README.md`.
+
 ## [0.3.0] - 2026-12-11
 
 The lifecycle is split out of the runner, the answer about the group is one
