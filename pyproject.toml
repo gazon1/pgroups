@@ -47,6 +47,9 @@ select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "S"]
 # The tests build subprocess arguments and temporary paths; the findings there
 # are the fixture, not a defect.
 "tests/*" = ["S", "S101", "S603", "S607", "S108"]
+# The experiment starts real processes on purpose and asserts what they did;
+# the findings there are the fixture, not a defect.
+"experiments/*" = ["S"]
 
 [tool.ty.src]
 include = ["src", "tests"]
