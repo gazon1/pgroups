@@ -90,6 +90,14 @@ def _run(profile: Profile, setup: dict | None = None, scratch: _Scratch | None =
             spec["seccomp"] = profile.seccomp
         pid = layers.spawn(profile, spec, scratch.directory)
         answer = layers.reap(pid)
+        if answer == "TIMED OUT":
+            # The runner did not end even after the kill: a report it may have
+            # written is not a measurement from a runner that is gone, and the
+            # guarantee of this function - the child is always reaped - is not
+            # met.  It is an error, and the pid is in it.
+            raise LayerBroken(
+                f"the runner {pid} was not reaped (TIMED OUT): its report is not trusted"
+            )
         if not report_path.exists():
             raise LayerBroken(
                 f"the runner wrote no report (child {answer}): the profile was not measured"
