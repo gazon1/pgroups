@@ -809,6 +809,35 @@ mechanics, and the consumer keeps the policy. A port that changes a
 consumer's promise is not a port, and each adapter gets a parity test
 before the old implementation is removed.
 
+## The experiments
+
+Two directories measure things the package deliberately does NOT do. They
+are not part of `process-kit`, nothing in `src/process_kit` imports them or
+knows they exist, and they are excluded from the lint rules that the package
+itself is held to.
+
+- `experiments/cgroup_v2` measures what a supervisor can do with a cgroup
+  v2 subtree: the ownership of a workload that leaves its session and its
+  process group, the window of the attach path and the barrier that closes
+  it, the `clone3(CLONE_INTO_CGROUP)` this kernel accepts and does not do,
+  the whole-workload stop with one write, and the boundary that is a
+  permission boundary and not a kinship one.
+- `experiments/host_root` measures the containment of a ROOT supervisor
+  inside a systemd system unit with `Delegate=yes`, over a workload that
+  runs under a dedicated unprivileged host uid and gid: that the workload
+  cannot migrate itself out of its cgroup, that its descendants stay in the
+  cgroup through `setsid(2)`, reparenting and the exit of the leader, that
+  one write to `cgroup.kill` stops the whole workload and the empty state is
+  observed independently, who cleans up when the supervisor is SIGKILLed
+  under `KillMode=control-group`, and that every partial failure fails
+  closed.
+
+Both were measured on a real booted host - an Ubuntu 24.04 guest under KVM
+- and both say what they do NOT prove. The second one does not claim that a
+cgroup isolates two workloads from one another: it is a membership and a
+termination boundary, and the filesystem, the signals, the network and the
+kernel are outside it.
+
 ## Development
 
 The package is developed HERE, with its own lock, its own pinned tools and

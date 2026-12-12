@@ -32,6 +32,47 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   measurements, the limits and the bugs the experiment found in itself are
   in `experiments/cgroup_v2/README.md`.
 
+- THE HOST-ROOT EXPERIMENT: A ROOT SUPERVISOR IN A DELEGATED UNIT. The
+  directory `experiments/host_root` measures the containment of a root
+  supervisor that runs inside a systemd SYSTEM unit with `Delegate=yes`
+  over a workload that runs under a dedicated unprivileged host uid and gid:
+  the workload cannot migrate itself out of its cgroup (the kernel refuses
+  the write with `EACCES`, corroborated from the host side), its descendants
+  stay in the cgroup through `setsid(2)`, a change of process group, the
+  reparenting to init and the exit of the leader, one write to `cgroup.kill`
+  stops the whole workload and the empty state is observed INDEPENDENTLY
+  (`cgroup.events: populated 0` and an empty `cgroup.procs`), and a second
+  stop is safe. The workload cannot get root back: the setuid-root programs
+  of the host are SCANNED and not written down in the source, the FILE
+  CAPABILITIES that the issue names next to the set-user-ID bit are read out
+  of the xattr of the kernel and measured the same way, and none of them
+  raised the effective uid or the effective capability set of the workload.
+  The experiment MEASURED the control itself: the same programs, executed
+  from the same identity WITHOUT `no_new_privs=1`, DID raise the effective
+  uid to `0` and DID give the capabilities of their xattr.  The control is
+  what makes the negative result mean something. When the supervisor is
+  SIGKILLed, the measurement names the cleanup owner: the manager of the
+  unit, systemd, under the `KillMode=control-group` of the unit. Eight
+  injected partial failures all failed CLOSED with nothing left behind.
+  Every scenario REQUIRES the evidence of the workload: a scenario
+  without the report of the workload is FAILED, not OK.  Every reading
+  that fails fails CLOSED, and an unknown is never read as an absence.
+  The unit of the experiment is a TRANSACTION - it is started, it is
+  measured, it is stopped, and the stop is VERIFIED - and a unit whose
+  state cannot be confirmed ends the experiment there instead of
+  letting the next scenario run on top of it.  The probe of a program
+  is bounded by ONE deadline that covers the child and its pipes
+  together, and a probe that could not read its evidence whole is not
+  a measurement.  The manual drop of the credentials and `setpriv` are
+  MEASURED against each other on the host of the run, field by field,
+  and the manual drop stays.
+  Nothing in `src/process_kit` changed, and the experiment does NOT claim
+  that a cgroup isolates two workloads from one another: it is a membership
+  and a termination boundary.  The measurements, the host matrix, the
+  attack surface and the limits are in `experiments/host_root/README.md`,
+  and the history of the review rounds that shaped the experiment is in
+  `experiments/host_root/DEVELOPMENT.md`.
+
 ## [0.3.0] - 2026-12-11
 
 The lifecycle is split out of the runner, the answer about the group is one
