@@ -374,3 +374,10 @@ across the repositories is the work of `chatgpt-use` #85 and
 `agent-isolation` #86. Those two are the necessary NEXT steps and not a
 guarantee this map already gives: this map is the inventory they are built
 on, and it keeps every promise, every proof and every gap from going stale.
+
+The compatibility of the two consumers with the proposed workload
+Supervisor is a SEPARATE map, and it is not here: `docs/compatibility-matrix.md`
+maps every contract of the table above onto that model, with a verdict and
+with the measurement each verdict rests on. Its own gate is
+`tests/test_compatibility_matrix.py`, and it holds the SAME names of the
+consumers against the SAME pinned commits.

@@ -172,6 +172,28 @@ def mode_setsid(manifest: str) -> None:
     sleep_forever()
 
 
+def mode_invocation(manifest: str) -> None:
+    """An invocation that leads a group, and a daemon that leaves it.
+
+    This is the shape of a consumer's reusable helper: the invocation
+    leads a session and a process group of its own, the daemon it starts
+    leaves both with setsid(2), and the invocation itself is over.  The
+    daemon keeps running, and the question the experiment asks is which
+    of the two stops reaches it: the stop of the group the invocation
+    owned, or the stop of the cgroup the invocation was born in.
+    """
+
+    os.setsid()
+    pid = os.fork()
+    if pid == 0:
+        time.sleep(0.05)
+        os.setsid()
+        note(Path(manifest), role="daemon", pid=os.getpid())
+        sleep_forever()
+    note(Path(manifest), role="invocation", pid=os.getpid(), daemon=pid)
+    os._exit(0)
+
+
 def mode_marker(marker: str) -> None:
     """Run user code at once, and say where it ran.
 
@@ -239,6 +261,7 @@ def mode_sleep(seconds: str) -> None:
 MODES = {
     "leader": mode_leader,
     "setsid": mode_setsid,
+    "invocation": mode_invocation,
     "marker": mode_marker,
     "escape": mode_escape,
     "ignore-term": mode_ignore_term,

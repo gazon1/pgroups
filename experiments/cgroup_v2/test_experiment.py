@@ -600,6 +600,45 @@ def test_the_stop_reaches_the_whole_workload(host, mode):
     assert record["cleanup"] == "", f"the subtree was left behind: {record['cleanup']}"
 
 
+def test_the_daemon_that_left_the_group_is_reached_by_the_cgroup_and_not_by_the_group(host, mode):
+    """The two stops are two sets of processes, and the daemon is in the second.
+
+    The invocation leads a process group of its own, the daemon it started
+    leaves that group with setsid(2), and the invocation is over.  The
+    group the invocation owned has NO member left - the daemon is not in
+    it - and the daemon keeps running.  The cgroup the invocation was
+    born in still holds it, and the stop of that cgroup reaches it.
+
+    This is the measurement a consumer's promise about a reusable helper
+    rests on: a stop that owns a group cannot stop a helper that left the
+    group, and a stop that owns a cgroup can.
+    """
+
+    record = run("daemon", mode)
+    assert record["the_invocation_was_reaped"] == "REAPED"
+    assert record["daemon"], "the invocation started no daemon"
+    assert record["the_daemon_is_a_member_of_the_workload"] is True, (
+        "the daemon left the cgroup of the invocation"
+    )
+    assert record["the_daemon_leads_a_group_of_its_own"] is True, (
+        "the daemon did not leave the group of the invocation"
+    )
+    assert record["the_members_of_the_group_of_the_invocation"] == [], (
+        "the group of the invocation still holds somebody"
+    )
+    assert record["the_daemon_is_alive_after_the_invocation"] is True
+    assert record["the_state_of_the_daemon_before_the_stop"] in ("S", "R"), (
+        "the daemon was not running before the stop"
+    )
+    assert record["the_cgroup_stop_reached_the_daemon"] is True, (
+        "the stop of the cgroup did not reach the daemon"
+    )
+    assert record["the_state_of_the_daemon_after_the_cgroup_stop"] in ("Z", "gone")
+    assert record["state_after_the_stop"] == "EMPTY"
+    assert record["the_pid_of_the_daemon_is_the_host_pid"] is True
+    assert record["cleanup"] == "", f"the subtree was left behind: {record['cleanup']}"
+
+
 def test_the_boundary_is_a_permission_boundary_and_not_a_kinship_boundary(host, mode):
     """The honest answer about leaving.
 
