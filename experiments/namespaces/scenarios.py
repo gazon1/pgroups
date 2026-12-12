@@ -178,10 +178,12 @@ def scenario_host() -> dict:
 def _profile(*names: str) -> Profile:
     """A profile of the given layers, in the privilege model of this host.
 
-    The user namespace is asked for only when the host gives it: on a
-    privileged host that can create the namespaces directly, asking for a
-    user namespace it does not permit would turn a measurement the host
-    supports into a failure.
+    The user namespace is asked for only when a requested layer NEEDS it - a
+    layer that this host can create directly is measured directly, and one
+    that it cannot is measured inside a user namespace when the host gives
+    one.  On a privileged host that can create the namespaces directly,
+    asking for a user namespace it does not need would measure a different
+    privilege model than the one the host actually offers.
 
     Every requested layer is checked, and a layer the host refuses is a
     REFUSAL with its reason - not a child that dies entering the profile.
@@ -194,7 +196,8 @@ def _profile(*names: str) -> Profile:
         ok, why = host.layers[name]
         if not ok:
             raise LayerUnavailable(f"this host gives no {name} namespace: {why}")
-    wanted = ["user"] if host.layers["user"][0] else []
+    needs_user = any(not host.direct[name][0] for name in names)
+    wanted = ["user"] if needs_user and host.layers["user"][0] else []
     wanted += [name for name in names if name not in wanted]
     return Profile(layers=tuple(wanted))
 
@@ -245,7 +248,10 @@ def _file_ownership() -> dict:
 
     directory = Path(tempfile.mkdtemp(prefix="poc-ns-owner-"))
     try:
-        directory.chmod(0o777)
+        # The directory stays PRIVATE: the workload writes as namespace uid 0,
+        # which is the caller's own uid on the host, so it needs no permission
+        # from anybody else - and a world-writable directory holding a script
+        # that is then executed is a script another local user could replace.
         target = directory / "owned"
         profile = Profile(layers=("user",))
         script_path = directory / "make.py"

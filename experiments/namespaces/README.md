@@ -143,14 +143,16 @@ refuses both.
 
 ### 2. On this host the other namespaces need a user namespace
 
-Measured: `unshare(CLONE_NEWNS)`, `CLONE_NEWPID`, `CLONE_NEWNET`,
-`CLONE_NEWIPC` and `CLONE_NEWUTS` are each REFUSED with `EPERM` outside a
-user namespace, and each SUCCEEDS right after `CLONE_NEWUSER`.  This is a
-fact about an UNPRIVILEGED host.  A root Supervisor (the model of #14)
-does not need a user namespace to create them, and this experiment does
-NOT claim it does: the question of whether the selected backend needs one
-is answered by the backend decision of #6, and here the answer is only
-"on this host, for this privilege model, yes".
+Measured, BOTH ways: `unshare(CLONE_NEWNS)`, `CLONE_NEWPID`, `CLONE_NEWNET`,
+`CLONE_NEWIPC` and `CLONE_NEWUTS` are each REFUSED with `EPERM` when they are
+tried DIRECTLY, and each SUCCEEDS right after `CLONE_NEWUSER`.  The two
+answers are kept apart in the record (`layers` and `layers_direct`), so a
+host that can create them directly is not described as one that needs a
+user namespace.  This is a fact about an UNPRIVILEGED host.  A root
+Supervisor (the model of #14) does not need a user namespace to create
+them, and this experiment does NOT claim it does: the question of whether
+the selected backend needs one is answered by the backend decision of #6,
+and here the answer is only "on this host, for this privilege model, yes".
 
 ### 3. The PID namespace: two numbers, and the host uses its own
 
