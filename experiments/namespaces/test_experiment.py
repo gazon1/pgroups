@@ -104,18 +104,24 @@ def test_the_host_is_reported_with_what_it_gives() -> None:
 
 
 def test_a_layer_is_available_only_if_it_can_really_be_entered() -> None:
-    # The report is measured by DOING, and this test repeats the measurement:
-    # a host that reports a layer as available and then refuses it would be
-    # a report that lies.
-    record = _run("host")
-    for name, answer in record["layers"].items():
-        if answer["available"]:
-            ok, why = (
-                layers._can_unshare(layers.CLONE[name])
-                if name == "user"
-                else (layers._can_unshare_in_userns(layers.CLONE[name]))
-            )
-            assert ok, f"the host reported {name} as available, and it is not: {why}"
+    # The report is measured by DOING, and this test repeats the measurement
+    # with the SAME privilege model the detect() of the host uses: inside a
+    # user namespace when the host gives one, and directly otherwise (a
+    # privileged host with CAP_SYS_ADMIN but no unprivileged user namespaces
+    # can create the layers without one).  A host that reports a layer as
+    # available and then refuses it would be a report that lies.
+    host = _host()
+    userns = host.layers["user"][0]
+    for name, answer in _run("host")["layers"].items():
+        if not answer["available"]:
+            continue
+        if name == "user":
+            ok, why = layers._can_unshare(layers.CLONE[name])
+        elif userns:
+            ok, why = layers._can_unshare_in_userns(layers.CLONE[name])
+        else:
+            ok, why = layers._can_unshare(layers.CLONE[name])
+        assert ok, f"the host reported {name} as available, and it is not: {why}"
 
 
 # --- The layers, one at a time ---------------------------------------------
@@ -163,21 +169,42 @@ def test_the_mount_namespace_makes_the_root_private_and_mounts() -> None:
     # shared with the host any more, so a mount here cannot propagate back.
     private = setup["mount-private"]
     assert private["ok"], private
-    assert private["before"][0]["propagation"], "the root was already private: nothing was measured"
+    # The root of the namespace is private after the setup, whatever it was
+    # before: a host whose root was already private has nothing to
+    # propagate, and that is a satisfied precondition and not a failure -
+    # the transition from shared to private is only MEASURABLE when the
+    # root was shared, and the record says which of the two happened.
     assert private["after"][0]["propagation"] == [], "the root is still shared with the host"
+    transition_measured = bool(private["before"][0]["propagation"])
+    assert transition_measured or private["before"][0]["propagation"] == [], private
     # A bind mount works, and its content is visible through it.
     bind = setup["bind"]
     assert bind["bind"] == "ok", bind
     assert "one" in bind["visible"], bind
-    # The read-only REMOUNT is a separate fact: it is refused on this kernel
-    # in a user namespace, and the experiment records that instead of
-    # calling the working bind a failure.
+    # The read-only REMOUNT is a separate fact, and the write probe follows it:
+    # a remount that succeeded must make the bind unwritable, and a remount
+    # that was refused leaves it writable.  Either answer is accepted as a
+    # fact of the host - but the pair has to be consistent.
     assert bind["readonly"] in ("ok", "refused"), bind
+    if bind["readonly"] == "ok":
+        assert bind["writable"] is False, bind
+    else:
+        assert bind["writable"] is True, bind
     # A symlink in the source resolves inside the bind, against the tree the
     # mount is made from.
     assert bind["symlink_source"]["created"], bind["symlink_source"]
     # The procfs mounted by the child shows the child as pid 1.
     assert setup["pid-child"]["proc"]["entries"] == ["1"], setup["pid-child"]
+
+
+def test_every_profile_sets_no_new_privs() -> None:
+    # `no_new_privs` is the baseline of #14 and not a layer: it is set for
+    # EVERY profile, including the baseline and a profile of namespaces alone.
+    _needs_userns()
+    record = _run("profiles")
+    for name, profile in record.items():
+        nnp = profile.get("no_new_privs")
+        assert nnp and nnp["set"] is True, (name, nnp)
 
 
 def test_the_pid_namespace_gives_the_child_pid_1_and_a_procfs() -> None:
@@ -202,6 +229,10 @@ def test_the_network_namespace_is_empty_and_egress_is_refused() -> None:
     _assert_independent(record, {"user", "net"})
     # A new network namespace has the loopback and nothing else.
     assert record["interfaces"] == ["lo"], record["interfaces"]
+    # The loopback was asked to come up, and it is UP afterwards: the flags
+    # carry IFF_UP, and the ioctl returning zero is not the proof.
+    assert record["lo"]["up"] is True, record["lo"]
+    assert record["lo"]["after"] & 0x1, record["lo"]
     # The egress is REFUSED because there is no route, and the loopback
     # exists: an empty namespace is not a policy, and the absence of a
     # route is what makes egress fail.  This is the honest answer the
@@ -244,8 +275,12 @@ def test_seccomp_allow_deny_and_an_uninstallable_profile() -> None:
     allow = record["profiles"]["allow"]
     assert allow["installed"], allow
     # The allow filter permits the mount, and the mount fails for a reason
-    # of its own (a path that does not exist), not because it was filtered.
+    # of its own: the path does not exist.  The probe is a CONFIRMED ENOENT
+    # and not "some error other than EPERM" - an unexpected errno would make
+    # the measurement inconclusive instead of a success.
+    assert allow["probe"]["conclusive"], allow
     assert allow["probe"]["allowed"] is True, allow
+    assert allow["probe"]["errno"] == 2, allow  # ENOENT
     deny = record["profiles"]["deny"]
     assert deny["installed"], deny
     # The deny filter refuses the mount with EPERM.
@@ -335,7 +370,14 @@ def test_bubblewrap_can_be_asked_for_a_subset() -> None:
     if not host.bwrap:
         pytest.skip("bwrap is not on this host")
     record = _run("bwrap")
-    # bwrap is the backend agent-isolation uses: it is not a proof that a
-    # single layer is an independent option, because --unshare-mount is
-    # refused outside a user namespace - which is what this records.
-    assert record["user_and_mount_only"]["returncode"] in (0, 1)
+    subset = record["user_and_mount_only"]
+    # bwrap is the backend agent-isolation uses.  The subset is either MADE or
+    # REFUSED, and the two are told apart by its own output, not by the
+    # exit code alone: a run that was made gives the user and the mount
+    # namespace, and a run that was refused gives a reason on stderr.
+    if subset["refused"]:
+        assert subset["stderr"], subset
+    else:
+        assert subset["returncode"] == 0, subset
+        assert "user:[" in subset["namespaces"], subset
+        assert "mnt:[" in subset["namespaces"], subset

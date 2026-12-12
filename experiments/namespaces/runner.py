@@ -18,6 +18,7 @@ The runner is not part of `process-kit` and imports nothing of it.
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
 import socket
@@ -274,25 +275,26 @@ def _pid_child(proc_target: str, linger: bool = False) -> dict:
 
 
 def _seccomp(profile: str) -> dict:
+    # The probe is a mount in a directory that does not exist: a permitted
+    # mount fails with ENOENT (the path is missing, not the permission) and
+    # a denied one with EPERM.  Any OTHER errno is not read as "allowed": the
+    # filter was supposed to permit exactly this call, and an unexpected
+    # answer is an inconclusive measurement and not a success.
     try:
-        answer = layers.install_seccomp(profile)
+        layers.install_seccomp(profile)
+    except layers.SeccompRefused as exc:
+        return {"installed": False, "profile": profile, "errno": exc.errno, "error": str(exc)}
     except ValueError as exc:
         return {"installed": False, "profile": profile, "error": str(exc)}
-    if answer != 0:
-        return {
-            "installed": False,
-            "profile": profile,
-            "errno": layers.ctypes.get_errno(),
-            "error": os.strerror(layers.ctypes.get_errno()),
-        }
-    # What the filter does to a call it names: the probe is a mount in a
-    # directory that does not exist, so a permitted call fails with ENOENT
-    # and a denied one with EPERM.
     try:
         layers.mount("none", "/poc-seccomp-probe", "tmpfs", 0)
-        probe = {"errno": None, "allowed": True}
+        probe = {"errno": None, "allowed": True, "conclusive": False, "why": "the mount succeeded"}
     except OSError as exc:
-        probe = {"errno": exc.errno, "allowed": exc.errno != 1}
+        probe = {
+            "errno": exc.errno,
+            "allowed": exc.errno == errno.ENOENT,
+            "conclusive": exc.errno in (errno.ENOENT, errno.EPERM),
+        }
     return {"installed": True, "profile": profile, "probe": probe, "status": _status()}
 
 
@@ -335,6 +337,18 @@ def main(argv: list[str]) -> int:
         report["setup"]["pid-child"] = child
     if spec.get("seccomp"):
         report["seccomp"] = _seccomp(spec["seccomp"])
+
+    # The baseline of #14 is mandatory for EVERY profile and not a layer:
+    # `no_new_privs` is set after the layers are entered, so that a setuid
+    # program or a file capability cannot give the workload a privilege back.
+    # It is set LAST, and the seccomp install (which needs it as well) sets
+    # it too - setting it twice is setting it once.
+    handle = layers.libc()
+    if handle.prctl(layers.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+        err = layers.ctypes.get_errno()
+        report["no_new_privs"] = {"set": False, "errno": err, "error": os.strerror(err)}
+    else:
+        report["no_new_privs"] = {"set": True}
 
     report["ns_after"] = layers.ns_inodes()
     report["status_after"] = _status()

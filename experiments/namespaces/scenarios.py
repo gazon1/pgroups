@@ -152,6 +152,7 @@ def _profile_record(profile: Profile, record: dict) -> dict:
         "pid": record.get("pid"),
         "reaped": record.get("reaped"),
         "layers": _layers_of(record, profile),
+        "no_new_privs": record.get("no_new_privs"),
     }
 
 
@@ -360,7 +361,10 @@ def scenario_seccomp() -> dict:
         raise LayerUnavailable(host.seccomp_reason or "this host gives no seccomp")
     result: dict = {"profiles": {}}
     for name in ("allow", "deny", "invalid"):
-        profile = Profile(layers=("user",), seccomp=name)
+        # No layer is asked for: seccomp is a filter and not a namespace, and
+        # the install sets `no_new_privs` itself.  A host that gives seccomp
+        # but no user namespace still measures it.
+        profile = Profile(layers=(), seccomp=name)
         record = _run(profile)
         result["profiles"][name] = record.get("seccomp")
     return result
@@ -451,10 +455,19 @@ def scenario_bwrap() -> dict:
         "readlink /proc/self/ns/*",
     ]
     done = subprocess.run(command, capture_output=True, text=True, timeout=30)
+    namespaces = {}
+    for line in done.stdout.splitlines():
+        name, _, rest = line.partition(":")
+        if rest:
+            namespaces[name] = rest
     result["user_and_mount_only"] = {
         "returncode": done.returncode,
         "stdout": done.stdout,
         "stderr": done.stderr.strip(),
+        # The namespaces the run really made, read from its own output: the
+        # exit code alone cannot tell a subset from a refusal.
+        "namespaces": namespaces,
+        "refused": done.returncode != 0,
     }
     return result
 
