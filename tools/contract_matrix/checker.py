@@ -30,10 +30,11 @@ from contract_matrix.config import BUDGET, ROOT
 from contract_matrix.discovery import (
     MatrixError,
     MissingReference,
-    all_references,
+    Reference,
     check_shape,
     declared_tests,
-    split,
+    document_references,
+    library_references,
 )
 from contract_matrix.transport import (
     HttpStatusError,
@@ -48,14 +49,8 @@ from contract_matrix.transport import (
 )
 
 
-def consumer_references(rows: list[list[str]]) -> dict[str, list[str]]:
-    """The consumer references of the matrix, per consumer."""
-    _library, consumers = all_references(rows)
-    return consumers
-
-
 def verify_consumers(
-    references: dict[str, list[str]],
+    references: dict[str, list[Reference]],
     fetch=fetch,
     sleep=time.sleep,
     now=time.monotonic,
@@ -68,10 +63,14 @@ def verify_consumers(
     here and given to every consumer, so the second one does not get a
     fresh budget after the first one has spent it.
 
-    Only the files the matrix NAMES are asked for, at the pinned commit:
-    a file nobody named is not a file of this check, and a name of the
-    matrix is a declaration in the file it names - and not a promise
+    Only the files the document NAMES are asked for, at the pinned
+    commit: a file nobody named is not a file of this check, and a name
+    of the map is a declaration in the file it names - and not a promise
     that pytest collects it.
+
+    Every file is asked for ONCE, even when the document names it in
+    two places or names many tests in it: a file is a file, and asking
+    for it twice is one more way to fail.
     """
     deadline = now() + BUDGET
     for repo, found in references.items():
@@ -80,10 +79,9 @@ def verify_consumers(
         # The shape of every reference is checked BEFORE anything is
         # asked of a server: a path that may not be fetched is refused
         # without a request.
-        for reference in sorted(set(found)):
-            _named, path, name = split(reference)
-            check_shape(reference, path, name)
-        paths = {split(reference)[1] for reference in found}
+        for reference in found:
+            check_shape(reference.text, reference.path, reference.name)
+        paths = {reference.path for reference in found}
         sources = consumer_sources(
             repo,
             paths,
@@ -93,17 +91,17 @@ def verify_consumers(
             deadline=deadline,
             wall=wall,
         )
-        for reference in sorted(set(found)):
-            _repo, path, name = split(reference)
-            source = sources[path]
-            if name not in declared_tests(source):
+        for reference in found:
+            source = sources[reference.path]
+            if reference.name not in declared_tests(source):
                 raise MissingReference(
-                    f"{repo}: {path}: there is no declaration named {name} in the file"
+                    f"{reference.place}: {repo}: {reference.path}: there is no "
+                    f"declaration named {reference.name} in the file"
                 )
 
 
 def consumer_check(
-    references: dict[str, list[str]],
+    text: str,
     fetch=fetch,
     ci=None,
     sleep=time.sleep,
@@ -120,10 +118,14 @@ def consumer_check(
     ONLY a network that is not there - a name that does not resolve, a
     refused connection, a timeout - is a skip LOCALLY, and a failure in
     CI, where a gate that cannot check is not a gate.
+
+    The document is ONE document: the names of the table and the names
+    of the prose around it are ONE set of names, and they are checked
+    the one way.
     """
     is_ci = in_ci() if ci is None else ci
     try:
-        verify_consumers(references, fetch=fetch, sleep=sleep, now=now, wall=wall)
+        verify_consumers(document_references(text), fetch=fetch, sleep=sleep, now=now, wall=wall)
     except HttpStatusError as error:
         pytest.fail(f"the consumer sources are NOT there: {error}")
     except (TlsError, UnknownSourceError) as error:
@@ -144,8 +146,7 @@ def check_library_tests(rows: list[list[str]]) -> None:
     """Every library name of the matrix is a declaration in a file of
     THIS repository, under the naming convention of the two
     repositories."""
-    library, _consumers = all_references(rows)
-    for reference in library:
+    for reference in library_references(rows):
         path, _, name = reference.partition("::")
         source = (ROOT / path).read_text(encoding="utf-8")
         if name not in declared_tests(source):

@@ -26,6 +26,7 @@ from __future__ import annotations
 import ast
 import re
 from pathlib import PurePosixPath
+from typing import NamedTuple
 
 from contract_matrix.config import (
     CONTRACT_TESTS,
@@ -43,6 +44,32 @@ class MatrixError(Exception):
 
 class MissingReference(Exception):
     """A named test is not there."""
+
+
+class Reference(NamedTuple):
+    """One reference of a consumer: the file it names, the declaration
+    it names in that file, and the place of the document it stands in.
+
+    The PLACE is what the error names when the declaration is not there:
+    a reader of the error must see WHERE in the document the reference
+    stands, and not only that some reference somewhere is wrong. A name
+    that stands in two places has TWO places, and the error names both.
+    """
+
+    repo: str
+    path: str
+    name: str
+    places: tuple[str, ...]
+
+    @property
+    def text(self) -> str:
+        """The reference as the document writes it."""
+        return f"{self.repo}:{self.path}::{self.name}"
+
+    @property
+    def place(self) -> str:
+        """Where the reference stands, and every place of it."""
+        return ", ".join(self.places)
 
 
 # The characters a path of a reference may NOT hold. A backslash is a
@@ -146,6 +173,17 @@ def split(reference: str) -> tuple[str | None, str, str | None]:
     return (repo or None), path, name or None
 
 
+def reference(text: str, place: str = "The document") -> Reference:
+    """A reference as the document writes it, read into its parts.
+
+    The reference of the document and the reference of a test are the
+    SAME thing: the name, the file and the consumer, and the place
+    where it stands.
+    """
+    repo, path, name = split(text)
+    return Reference(repo or "", path, name or "", (place,))
+
+
 def check_path(reference: str, path: str) -> PurePosixPath:
     """The path of a reference, and the proof that it names a file of
     the tests and nothing else.
@@ -231,28 +269,158 @@ def cell_references(cell: str, repo: str | None, number: int | None = None) -> l
 
 def row_references(
     row: list[str], number: int | None = None
-) -> tuple[list[str], dict[str, list[str]]]:
-    """The library's references of a row and the consumers' ones."""
+) -> tuple[list[str], dict[str, list[Reference]]]:
+    """The library's references of a row and the consumers' ones.
+
+    A consumer reference of the table carries the PLACE it stands in, so
+    that an error about it may name the line of the table and not only
+    the repository, the path and the name.
+    """
     _contract, proof, chatgpt_use, agent_isolation = row
     library = cell_references(proof, None, number)
-    consumers: dict[str, list[str]] = {}
+    consumers: dict[str, list[Reference]] = {}
     for repo, cell in (("chatgpt-use", chatgpt_use), ("agent-isolation", agent_isolation)):
         if cell == "-":
             continue
-        consumers[repo] = cell_references(cell, repo, number)
+        place = f"The matrix, line {number}" if number is not None else "The matrix"
+        consumers[repo] = [
+            Reference(repo, path, name or "", (place,))
+            for reference in cell_references(cell, repo, number)
+            for _repo, path, name in [split(reference)]
+        ]
     return library, consumers
 
 
-def all_references(rows: list[list[str]]) -> tuple[list[str], dict[str, list[str]]]:
-    """Every reference of the matrix: the library's and the consumers'."""
+def library_references(rows: list[list[str]]) -> list[str]:
+    """The references of the matrix to the tests of THIS repository."""
     library: list[str] = []
-    consumers: dict[str, list[str]] = {repo: [] for repo in PINS}
     for row in rows:
-        row_library, row_consumers = row_references(row)
+        row_library, _row_consumers = row_references(row)
         library.extend(row_library)
-        for repo, found in row_consumers.items():
-            consumers[repo].extend(found)
-    return library, consumers
+    return library
+
+
+def table_references(text: str) -> dict[str, list[Reference]]:
+    """The consumer references of the TABLE, and the line of every row.
+
+    The table is read by the rules of the table: a cell is a list of
+    references in backticks and nothing else, and a cell that is not
+    that is refused. A reference of the table carries the line of its
+    row, so that an error about it may name where in the document it
+    stands.
+    """
+    found: dict[str, list[Reference]] = {repo: [] for repo in PINS}
+    for number, row in rows_with_numbers(text):
+        _library, consumers = row_references(row, number)
+        for repo, references in consumers.items():
+            found[repo].extend(references)
+    return found
+
+
+def prose_references(text: str) -> dict[str, list[Reference]]:
+    """The consumer references of the PROSE around the table.
+
+    A reference in the prose is a reference too, and it is read the same
+    way and checked the same way: the shape of a reference is the shape
+    of a reference, wherever it stands, and a reference that may not be
+    fetched is refused BEFORE a server is asked.
+
+    The prose is read as TEXT and not as a line at a time: a reference is
+    found wherever it stands, and a reference that is not seen is a
+    reference that is not checked, and a checker that does not see a
+    stale name may not say that it is fresh.
+    """
+    found: dict[str, list[Reference]] = {repo: [] for repo in PINS}
+    lines = text.splitlines()
+    headings = _headings(lines)
+    matrix_first, matrix_last = _matrix_lines(lines)
+    for match in re.finditer(r"`([^`]+)`", text):
+        # The span between the backticks is ONE thing, however the writer
+        # wrapped it over two lines: the white space around a separator
+        # is not a part of a path.
+        span = re.sub(r"\s*::\s*", "::", " ".join(match.group(1).split()))
+        repo, _colon, rest = span.partition(":")
+        if not rest:
+            continue
+        if repo not in found:
+            continue
+        number = text.count("\n", 0, match.start()) + 1
+        if matrix_first <= number <= matrix_last:
+            continue
+        place = f"{headings[number - 1]}, line {number}"
+        reference = f"{repo}:{rest}"
+        _named, path, name = split(reference)
+        try:
+            check_shape(reference, path, name)
+        except MatrixError as error:
+            raise MatrixError(f"{place}: {error}") from error
+        found[repo].append(Reference(repo, path, name or "", (place,)))
+    return found
+
+
+def document_references(text: str) -> dict[str, list[Reference]]:
+    """Every consumer reference of the WHOLE document: the table and the
+    prose around it, in one set and without a name twice.
+
+    The check of the document is ONE check: a name of the table and a
+    name of the prose are the same kind of name, they are read the same
+    way, and they are asked for of the server the same way. A name that
+    stands in two places is ONE name: the file is asked for once and the
+    declaration is looked for once.
+    """
+    merged: dict[tuple[str, str, str], Reference] = {}
+    order: list[tuple[str, str, str]] = []
+    for source in (table_references(text), prose_references(text)):
+        for references in source.values():
+            for reference in references:
+                key = (reference.repo, reference.path, reference.name)
+                known = merged.get(key)
+                if known is not None:
+                    if reference.place not in known.places:
+                        merged[key] = known._replace(places=(*known.places, reference.place))
+                    continue
+                merged[key] = reference
+                order.append(key)
+    found: dict[str, list[Reference]] = {repo: [] for repo in PINS}
+    for key in order:
+        reference = merged[key]
+        found[reference.repo].append(reference)
+    return found
+
+
+def _headings(lines: list[str]) -> list[str]:
+    """The heading every line of the document stands under."""
+    headings: list[str] = []
+    current = "The document"
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("## "):
+            current = stripped[3:].strip()
+        headings.append(current)
+    return headings
+
+
+def _matrix_lines(lines: list[str]) -> tuple[int, int]:
+    """The first and the last line of the TABLE of the matrix, numbered
+    from ONE.
+
+    The table is not prose, and the references of the table are read by
+    the rules of the table: a reference of a row is not a reference of
+    the prose, and the prose must not read it a second time.
+    """
+    starts = [index for index, line in enumerate(lines) if line.strip() == "## The matrix"]
+    if len(starts) != 1:
+        return (0, -1)
+    start = starts[0]
+    end = len(lines)
+    for index in range(start + 1, len(lines)):
+        if lines[index].startswith("## "):
+            end = index
+            break
+    # The body of the section starts at the line AFTER the heading, and
+    # ends at the line BEFORE the next heading. The lines are numbered
+    # from ONE, and the heading is not a line of the table.
+    return (start + 2, end)
 
 
 def declared_tests(source: str) -> set[str]:
@@ -377,24 +545,3 @@ def check_contract_tests(text: str) -> None:
                     f"line {number}: the row of {contract} does not name the contract test "
                     f"{reference}"
                 )
-
-
-def document_references(text: str) -> dict[str, list[str]]:
-    """The consumer references of the WHOLE document: the table and the
-    prose around it. A reference in the prose is a reference too, and it
-    is checked the same way: the shape of a reference is the shape of a
-    reference, wherever it stands, and a reference that may not be
-    fetched is refused BEFORE a server is asked."""
-    found: dict[str, list[str]] = {repo: [] for repo in PINS}
-    for number, line in enumerate(text.splitlines(), start=1):
-        for repo, rest in re.findall(r"`([a-z0-9-]+):([^`]+)`", line):
-            if repo not in found:
-                continue
-            reference = f"{repo}:{rest}"
-            _named, path, name = split(reference)
-            try:
-                check_shape(reference, path, name)
-            except MatrixError as error:
-                raise MatrixError(f"line {number}: {error}") from error
-            found[repo].append(reference)
-    return found

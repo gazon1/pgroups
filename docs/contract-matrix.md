@@ -151,16 +151,16 @@ server is a gate that answers wrongly.
   know is a failure too, because a gate that does not know what happened
   may not skip. An HTTP answer is never a skip either.
 - A file that is NOT THERE - a 404, a 410 - is a FAILURE, at once. The
-  matrix names the file and the commit, and a file that is not there at
+  document names the file and the commit, and a file that is not there at
   that commit is a name of the map that points at nothing. There is no
-  file that MAY be missing: only the files the matrix NAMES are asked
+  file that MAY be missing: only the files the document NAMES are asked
   for, and every one of them must be there.
 - The whole check is bounded: the requests, the timeout of one request, the
   number of the tries and ONE budget for the whole check - the two
   consumers share that budget, and the second one does not get a fresh one
   after the first has spent it. A wait may not carry the work past the
   budget, and no request starts after the budget is spent. The budget is a
-  MINUTE, and the check asks for the files the matrix NAMES and for no
+  MINUTE, and the check asks for the files the document NAMES and for no
   other file at all.
 - WHAT THE BUDGET IS, PRECISELY: it bounds the WAITING - the timeouts of
   the requests and the waits between them. It is not an absolute deadline
@@ -315,7 +315,7 @@ them.
    all bounded, and the two consumers share that budget. A transient answer
    is tried again, and the wait may not carry the work past the budget. The
    budget bounds the waiting, and not the clock of the machine. Every file
-   the matrix NAMES is asked for with that one budget, and none of them
+   the document NAMES is asked for with that one budget, and none of them
    starts a request after the budget is spent.
 5. MATRIX COMPLETENESS. Every row of the matrix is a row of four cells with
    a contract and a proof in it, a broken row is refused and not dropped,

@@ -82,6 +82,19 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   contract that was not chosen and a contract that is missing are all
   failures, and the error names the lines and the contract.
 
+- THE REFERENCES OF THE PROSE ARE CHECKED TOO. The differences section
+  named the tests of the consumers, and the checker read the names of the
+  TABLE only: a name of the prose that was renamed or removed left the CI
+  green, and a document that promises its references are fresh did not
+  keep the promise. The document is ONE document now: the names of the
+  table and the names of the prose are ONE set of names, they are read the
+  same way, they are refused the same way before anything is asked of a
+  server, and they are asked for of the server the same way. A file that
+  is named in two places is asked for ONCE, and every name of it is looked
+  for in what came back. The error about a name that is not there says
+  WHERE the name stands: the section and the line of the document, the
+  consumer, the path and the name.
+
 ### Added
 
 - THE CGROUP V2 EXPERIMENT, AND IT IS OUTSIDE THE PACKAGE. The directory

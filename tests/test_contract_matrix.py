@@ -24,8 +24,10 @@ THE RULES OF THIS GATE, in one place:
    carry the work past the budget. The budget bounds the WAITING, and not
    the clock of the machine: a request that is already running is not cut
    short, and the budget stops the next one.
-   Only the files the matrix NAMES are asked for, with that one budget,
-   and none of them starts a request after the budget is spent.
+   Only the files the document NAMES are asked for, with that one
+   budget, and none of them starts a request after the budget is spent.
+   The names of the table and the names of the prose are ONE set of
+   names, and a file that is named in two places is asked for ONCE.
 5. MATRIX COMPLETENESS. Every row of the matrix is a valid row of four
    cells, every contract area of the library is named, and every contract
    test that was chosen is named in the row of its contract.
@@ -137,6 +139,12 @@ def _document_with(rows: list[list[str]], gaps: dict[str, list[str]] | None = No
     return NL.join(lines)
 
 
+def _document_with_prose(rows: list[list[str]], prose: list[str]) -> str:
+    """A document whose differences section names the tests of the
+    consumers, in the prose and not in the table."""
+    return _document_with(rows).replace("- THE TREE.", NL.join(prose))
+
+
 def _fake_fetch(body: str):
     """A fetch that answers the same body for every file it is asked
     for: the checker asks for the files the matrix names, and for nothing
@@ -179,6 +187,12 @@ class _Clock:
 
 def _library_reference(name: str = "test_a_contract_is_proved") -> str:
     return "`tests/test_command.py::" + name + "`"
+
+
+def _key(reference: discovery.Reference) -> tuple[str, str, str]:
+    """What makes a reference the SAME reference: the consumer, the
+    file and the declaration - and not the place it stands in."""
+    return (reference.repo, reference.path, reference.name)
 
 
 def _consumer_reference(repo: str, name: str) -> str:
@@ -489,49 +503,45 @@ def test_a_wrong_separator_in_a_cell_is_refused() -> None:
 
 
 def test_a_reference_to_a_test_that_is_not_there_is_refused() -> None:
-    rows = discovery.rows(
-        _document_with(
+    text = _document_with(
+        [
             [
-                [
-                    "A contract",
-                    _library_reference(),
-                    "`chatgpt-use:tests/python/test_process_kit.py::test_a_thing`",
-                    "-",
-                ]
+                "A contract",
+                _library_reference(),
+                "`chatgpt-use:tests/python/test_process_kit.py::test_a_thing`",
+                "-",
             ]
-        )
+        ]
     )
 
     with pytest.raises(MissingReference):
         checker.verify_consumers(
-            checker.consumer_references(rows),
+            discovery.document_references(text),
             fetch=_fake_fetch("def another_test():\n    pass\n"),
         )
 
 
 def test_a_consumer_reference_that_is_there_is_accepted() -> None:
-    rows = discovery.rows(
-        _document_with(
+    text = _document_with(
+        [
             [
-                [
-                    "A contract",
-                    _library_reference(),
-                    "`chatgpt-use:tests/python/test_process_kit.py::test_a_thing`",
-                    "`agent-isolation:tests/test_proc.py::test_another_thing`",
-                ]
+                "A contract",
+                _library_reference(),
+                "`chatgpt-use:tests/python/test_process_kit.py::test_a_thing`",
+                "`agent-isolation:tests/test_proc.py::test_another_thing`",
             ]
-        )
+        ]
     )
 
     checker.verify_consumers(
-        checker.consumer_references(rows),
+        discovery.document_references(text),
         fetch=_fake_fetch("def test_a_thing():\n    pass\n\ndef test_another_thing():\n    pass\n"),
     )
 
 
 def test_every_library_name_in_the_matrix_exists_here() -> None:
     rows = discovery.rows(_document())
-    library, _consumers = discovery.all_references(rows)
+    library = discovery.library_references(rows)
 
     assert library, "the matrix names no library test at all"
     checker.check_library_tests(rows)
@@ -544,7 +554,7 @@ def test_every_contract_area_of_the_library_is_in_the_matrix() -> None:
     The FILE is named and not every test in it: a file holds the contract
     tests and the auxiliary ones, and the matrix names the contract.
     """
-    library, _consumers = discovery.all_references(discovery.rows(_document()))
+    library = discovery.library_references(discovery.rows(_document()))
     named = {reference.partition("::")[0] for reference in library}
 
     for path in sorted((ROOT / "tests").glob("test_*.py")):
@@ -635,17 +645,159 @@ def test_a_missing_consumer_file_is_not_fetched_from_another_commit() -> None:
 
 
 def test_every_consumer_name_in_the_matrix_exists_at_the_pinned_commit() -> None:
-    checker.consumer_check(checker.consumer_references(discovery.rows(_document())))
+    checker.consumer_check(_document())
 
 
 def test_every_consumer_reference_of_the_document_exists_at_the_pinned_commit() -> None:
     """A reference in the prose is a reference too: the differences
-    section names tests, and those names are checked the same way."""
+    section names tests, and those names are IN the check of the
+    document - not in a check of their own."""
     references = discovery.document_references(_document())
 
     assert references["chatgpt-use"], "the document names no consumer test at all"
     assert references["agent-isolation"], "the document names no consumer test at all"
-    checker.consumer_check(references)
+
+
+def test_the_references_of_the_prose_are_in_the_check_of_the_document() -> None:
+    """The prose of the document names tests of the consumers, and
+    those names are checked the one way the table is checked: the union
+    of the table and the prose is what the check walks."""
+    prose = discovery.prose_references(_document())
+    everything = discovery.document_references(_document())
+
+    for repo, found in prose.items():
+        assert found, repo
+        for reference in found:
+            assert _key(reference) in {_key(one) for one in everything[repo]}, reference
+
+
+def test_the_table_of_the_matrix_is_in_the_check_of_the_document() -> None:
+    table = discovery.table_references(_document())
+    everything = discovery.document_references(_document())
+
+    for repo, found in table.items():
+        for reference in found:
+            assert _key(reference) in {_key(one) for one in everything[repo]}, reference
+
+
+def test_a_reference_of_the_prose_is_checked_the_way_a_reference_of_the_table_is() -> None:
+    """A name of the prose is a name: it is asked for of the server and
+    the declaration is looked for in the file it names."""
+    text = _document_with_prose(
+        [["A contract", _library_reference(), "-", "-"]],
+        ["- The tree is `chatgpt-use:tests/python/test_process_kit.py::test_a_thing`."],
+    )
+
+    checker.verify_consumers(
+        discovery.document_references(text),
+        fetch=_fake_fetch("def test_a_thing():\n    pass\n"),
+    )
+
+
+def test_a_prose_reference_to_a_name_that_is_not_there_is_a_failure() -> None:
+    """A name of the prose that is not at the pinned commit is a
+    failure, and the error says WHERE the name stands."""
+    text = _document_with_prose(
+        [["A contract", _library_reference(), "-", "-"]],
+        ["- The tree is `chatgpt-use:tests/python/test_process_kit.py::test_a_thing`."],
+    )
+
+    with pytest.raises(MissingReference) as failure:
+        checker.verify_consumers(
+            discovery.document_references(text),
+            fetch=_fake_fetch("def another_thing():\n    pass\n"),
+        )
+
+    message = str(failure.value)
+    assert "The differences" in message, message
+    assert "line" in message, message
+    assert "chatgpt-use" in message, message
+    assert "tests/python/test_process_kit.py" in message, message
+    assert "test_a_thing" in message, message
+
+
+def test_a_prose_reference_to_a_file_that_is_not_there_is_a_failure() -> None:
+    """A file of the prose that is not at the pinned commit is a
+    failure, and not a skip: the server answered."""
+    text = _document_with_prose(
+        [["A contract", _library_reference(), "-", "-"]],
+        ["- The tree is `chatgpt-use:tests/python/test_process_kit.py::test_a_thing`."],
+    )
+
+    with pytest.raises(pytest.fail.Exception):
+        checker.consumer_check(text, fetch=_failing_fetch(_http_error(404)), ci=False)
+
+
+def test_a_file_that_is_named_twice_is_asked_for_once() -> None:
+    """The table and the prose name one file: the file is asked for
+    once, and every name of it is looked for in what came back."""
+    asked: list[str] = []
+
+    def fetch(url: str, timeout: float) -> str:
+        asked.append(url)
+        return "def test_a_thing():\n    pass\n\ndef test_another_thing():\n    pass\n"
+
+    text = _document_with_prose(
+        [
+            [
+                "A contract",
+                _library_reference(),
+                "`chatgpt-use:tests/python/test_process_kit.py::test_a_thing`",
+                "-",
+            ]
+        ],
+        ["- The tree is `chatgpt-use:tests/python/test_process_kit.py::test_another_thing`."],
+    )
+
+    checker.verify_consumers(discovery.document_references(text), fetch=fetch)
+
+    assert len(asked) == 1, asked
+    names = {reference.name for reference in discovery.document_references(text)["chatgpt-use"]}
+    assert names == {"test_a_thing", "test_another_thing"}, names
+
+
+def test_a_prose_reference_that_may_leave_the_tests_is_refused_before_a_request() -> None:
+    """A name of the prose is refused the way a name of the table is
+    refused: before anything is asked of a server."""
+    asked: list[str] = []
+
+    def fetch(url: str, timeout: float) -> str:
+        asked.append(url)
+        return "def test_a_thing():\n    pass\n"
+
+    text = _document_with_prose(
+        [["A contract", _library_reference(), "-", "-"]],
+        ["- The tree is `chatgpt-use:tests/../src/test_x.py::test_a_thing`."],
+    )
+
+    with pytest.raises(MatrixError):
+        checker.verify_consumers(discovery.document_references(text), fetch=fetch)
+
+    assert not asked, asked
+
+
+def test_a_reference_of_the_table_is_still_checked() -> None:
+    """The table is checked as it was: a name of a row that is not at
+    the pinned commit is a failure, and the error says the line of the
+    row."""
+    text = _document_with(
+        [
+            [
+                "A contract",
+                _library_reference(),
+                "`chatgpt-use:tests/python/test_process_kit.py::test_a_thing`",
+                "-",
+            ]
+        ]
+    )
+
+    with pytest.raises(MissingReference) as failure:
+        checker.verify_consumers(
+            discovery.document_references(text),
+            fetch=_fake_fetch("def another_thing():\n    pass\n"),
+        )
+
+    assert "The matrix, line" in str(failure.value), failure.value
 
 
 def test_the_gaps_are_the_contracts_no_consumer_checks() -> None:
@@ -719,19 +871,18 @@ def test_a_gaps_section_that_is_not_there_is_refused() -> None:
         discovery.gaps(text)
 
 
-def _one_row(references: str = "chatgpt-use:tests/test_x.py::test_a_thing") -> list[list[str]]:
-    """A matrix of one row, with the consumer reference given."""
-    return discovery.rows(
-        _document_with(
+def _one_document(references: str = "chatgpt-use:tests/test_x.py::test_a_thing") -> str:
+    """A document with a matrix of one row, with the consumer reference
+    given."""
+    return _document_with(
+        [
             [
-                [
-                    "A contract",
-                    _library_reference(),
-                    f"`{references}`",
-                    "-",
-                ]
+                "A contract",
+                _library_reference(),
+                f"`{references}`",
+                "-",
             ]
-        )
+        ]
     )
 
 
@@ -937,11 +1088,9 @@ def test_the_real_fetch_answers_a_network_that_is_not_there_as_one(
 
 
 def test_a_network_that_is_not_there_is_a_skip_on_a_developers_machine() -> None:
-    references = checker.consumer_references(_one_row())
-
     with pytest.raises(pytest.skip.Exception):
         checker.consumer_check(
-            references,
+            _one_document(),
             fetch=_failing_fetch(
                 urllib.error.URLError(ConnectionRefusedError("connection refused"))
             ),
@@ -951,11 +1100,9 @@ def test_a_network_that_is_not_there_is_a_skip_on_a_developers_machine() -> None
 
 
 def test_a_network_that_is_not_there_is_a_failure_in_ci() -> None:
-    references = checker.consumer_references(_one_row())
-
     with pytest.raises(pytest.fail.Exception):
         checker.consumer_check(
-            references,
+            _one_document(),
             fetch=_failing_fetch(
                 urllib.error.URLError(ConnectionRefusedError("connection refused"))
             ),
@@ -965,11 +1112,9 @@ def test_a_network_that_is_not_there_is_a_failure_in_ci() -> None:
 
 
 def test_a_service_that_stays_down_is_a_failure_in_ci() -> None:
-    references = checker.consumer_references(_one_row())
-
     with pytest.raises(pytest.fail.Exception):
         checker.consumer_check(
-            references,
+            _one_document(),
             fetch=_failing_fetch(_http_error(503)),
             ci=True,
             sleep=lambda s: None,
@@ -981,11 +1126,9 @@ def test_a_service_that_stays_down_is_a_failure_on_a_developers_machine() -> Non
     is not there: the server was there and said no. A local skip would
     hide a GitHub that is unwell, and the offline skip is for a network
     and for nothing else."""
-    references = checker.consumer_references(_one_row())
-
     with pytest.raises(pytest.fail.Exception):
         checker.consumer_check(
-            references,
+            _one_document(),
             fetch=_failing_fetch(_http_error(503)),
             ci=False,
             sleep=lambda s: None,
@@ -994,11 +1137,9 @@ def test_a_service_that_stays_down_is_a_failure_on_a_developers_machine() -> Non
 
 def test_an_http_answer_that_says_no_is_a_failure_in_ci_and_out_of_it() -> None:
     for ci in (True, False):
-        references = checker.consumer_references(_one_row())
-
         with pytest.raises(pytest.fail.Exception):
             checker.consumer_check(
-                references,
+                _one_document(),
                 fetch=_failing_fetch(_http_error(404)),
                 ci=ci,
                 sleep=lambda s: None,
@@ -1007,11 +1148,9 @@ def test_an_http_answer_that_says_no_is_a_failure_in_ci_and_out_of_it() -> None:
 
 def test_a_consumer_test_that_is_not_there_is_a_failure_in_ci_and_out_of_it() -> None:
     for ci in (True, False):
-        references = checker.consumer_references(_one_row())
-
         with pytest.raises(pytest.fail.Exception):
             checker.consumer_check(
-                references,
+                _one_document(),
                 fetch=_fake_fetch("def another_test():\n    pass\n"),
                 ci=ci,
                 sleep=lambda s: None,
@@ -1080,11 +1219,11 @@ def test_a_file_that_is_not_python_is_a_refusal_and_not_an_empty_list() -> None:
 
 
 def test_a_consumer_reference_to_a_nested_function_is_refused() -> None:
-    rows = _one_row("chatgpt-use:tests/test_x.py::test_inner")
+    text = _one_document("chatgpt-use:tests/test_x.py::test_inner")
 
     with pytest.raises(MissingReference):
         checker.verify_consumers(
-            checker.consumer_references(rows),
+            discovery.document_references(text),
             fetch=_fake_fetch("def outer():\n    def test_inner():\n        pass\n"),
         )
 
@@ -1122,11 +1261,11 @@ def test_a_consumer_reference_to_a_function_without_the_prefix_is_refused() -> N
 
 
 def test_the_error_of_a_missing_consumer_test_names_the_repository_the_path_and_the_test() -> None:
-    rows = _one_row("chatgpt-use:tests/test_x.py::test_a_thing")
+    text = _one_document("chatgpt-use:tests/test_x.py::test_a_thing")
 
     with pytest.raises(MissingReference) as failure:
         checker.verify_consumers(
-            checker.consumer_references(rows),
+            discovery.document_references(text),
             fetch=_fake_fetch("def another_test():\n    pass\n"),
         )
 
@@ -1229,11 +1368,9 @@ def test_a_tls_failure_inside_a_url_error_is_a_tls_failure() -> None:
 
 def test_a_tls_failure_is_a_failure_in_ci_and_out_of_it() -> None:
     for ci in (True, False):
-        references = checker.consumer_references(_one_row())
-
         with pytest.raises(pytest.fail.Exception):
             checker.consumer_check(
-                references,
+                _one_document(),
                 fetch=_failing_fetch(ssl.SSLCertVerificationError("certificate verify failed")),
                 ci=ci,
                 sleep=lambda s: None,
@@ -1242,11 +1379,9 @@ def test_a_tls_failure_is_a_failure_in_ci_and_out_of_it() -> None:
 
 def test_an_error_the_checker_does_not_know_is_not_a_skip() -> None:
     for ci in (True, False):
-        references = checker.consumer_references(_one_row())
-
         with pytest.raises(pytest.fail.Exception):
             checker.consumer_check(
-                references,
+                _one_document(),
                 fetch=_failing_fetch(urllib.error.URLError("something else entirely")),
                 ci=ci,
                 sleep=lambda s: None,
@@ -1335,19 +1470,20 @@ def _budgeted_fetch(clock: _Clock, timeouts: list[float], names: list[str], step
     return fetch
 
 
-def _both_consumers() -> dict[str, list[str]]:
+def _both_consumers() -> dict[str, list[discovery.Reference]]:
+    """The references of four files of each of the two consumers."""
     return {
         "chatgpt-use": [
-            "chatgpt-use:tests/test_x.py::test_a_thing",
-            "chatgpt-use:tests/test_y.py::test_another_thing",
-            "chatgpt-use:tests/test_z.py::test_a_third_thing",
-            "chatgpt-use:tests/test_w.py::test_a_fourth_thing",
+            discovery.reference("chatgpt-use:tests/test_x.py::test_a_thing"),
+            discovery.reference("chatgpt-use:tests/test_y.py::test_another_thing"),
+            discovery.reference("chatgpt-use:tests/test_z.py::test_a_third_thing"),
+            discovery.reference("chatgpt-use:tests/test_w.py::test_a_fourth_thing"),
         ],
         "agent-isolation": [
-            "agent-isolation:tests/test_x.py::test_a_thing",
-            "agent-isolation:tests/test_y.py::test_another_thing",
-            "agent-isolation:tests/test_z.py::test_a_third_thing",
-            "agent-isolation:tests/test_w.py::test_a_fourth_thing",
+            discovery.reference("agent-isolation:tests/test_x.py::test_a_thing"),
+            discovery.reference("agent-isolation:tests/test_y.py::test_another_thing"),
+            discovery.reference("agent-isolation:tests/test_z.py::test_a_third_thing"),
+            discovery.reference("agent-isolation:tests/test_w.py::test_a_fourth_thing"),
         ],
     }
 
@@ -1384,7 +1520,7 @@ def test_only_the_files_the_matrix_names_are_asked_for() -> None:
         return "def test_a_thing():\n    pass\n"
 
     checker.verify_consumers(
-        checker.consumer_references(_one_row()),
+        discovery.document_references(_one_document()),
         fetch=fetch,
         sleep=lambda seconds: None,
     )
@@ -1429,11 +1565,9 @@ def test_a_server_that_answers_503_and_stays_down_is_a_failure_and_not_a_skip() 
     and a 503 that hides under a skip is a GitHub that is unwell that
     nobody sees."""
     for ci in (True, False):
-        references = checker.consumer_references(_one_row())
-
         with pytest.raises(pytest.fail.Exception):
             checker.consumer_check(
-                references,
+                _one_document(),
                 fetch=_failing_fetch(_http_error(503)),
                 ci=ci,
                 sleep=lambda s: None,
@@ -1442,11 +1576,9 @@ def test_a_server_that_answers_503_and_stays_down_is_a_failure_and_not_a_skip() 
 
 def test_a_server_that_answers_503_and_stays_down_is_tried_a_bounded_number_of_times() -> None:
     asked: list[str] = []
-    references = checker.consumer_references(_one_row())
-
     with pytest.raises(pytest.fail.Exception):
         checker.consumer_check(
-            references,
+            _one_document(),
             fetch=_fetch_that_counts(asked, _http_error(503)),
             ci=False,
             sleep=lambda s: None,
@@ -1459,18 +1591,16 @@ def test_a_name_that_does_not_resolve_is_a_skip_locally_and_a_failure_in_ci() ->
     """There IS no network to ask: the name does not resolve. That is the
     one case a local run may skip, and in CI it is a failure."""
     error = urllib.error.URLError(socket.gaierror("the name does not resolve"))
-    references = checker.consumer_references(_one_row())
-
     with pytest.raises(pytest.skip.Exception):
         checker.consumer_check(
-            references,
+            _one_document(),
             fetch=_failing_fetch(error),
             ci=False,
             sleep=lambda s: None,
         )
     with pytest.raises(pytest.fail.Exception):
         checker.consumer_check(
-            references,
+            _one_document(),
             fetch=_failing_fetch(error),
             ci=True,
             sleep=lambda s: None,
@@ -1481,11 +1611,9 @@ def test_an_http_answer_that_says_no_is_a_failure_at_once_and_is_not_tried_again
     """A 404 is the answer: the file is not there at the pinned commit,
     and no second try and no other commit is asked about it."""
     asked: list[str] = []
-    references = checker.consumer_references(_one_row())
-
     with pytest.raises(pytest.fail.Exception):
         checker.consumer_check(
-            references,
+            _one_document(),
             fetch=_fetch_that_counts(asked, _http_error(404)),
             ci=False,
             sleep=lambda s: None,
@@ -1534,7 +1662,7 @@ def test_a_reference_that_may_leave_the_tests_is_not_asked_of_a_server(path: str
 
     with pytest.raises(MatrixError):
         checker.verify_consumers(
-            {"chatgpt-use": [f"chatgpt-use:{path}::test_a_thing"]},
+            {"chatgpt-use": [discovery.reference(f"chatgpt-use:{path}::test_a_thing")]},
             fetch=_fetch_that_counts(asked, AssertionError("a server was asked")),
             sleep=lambda s: None,
         )
@@ -1581,8 +1709,7 @@ def test_the_references_of_the_document_are_the_shape_the_table_accepts() -> Non
 
     for found in references.values():
         for reference in found:
-            _named, path, name = discovery.split(reference)
-            discovery.check_shape(reference, path, name)
+            discovery.check_shape(reference.text, reference.path, reference.name)
 
 
 # THE MATRIX IS THE SET OF CONTRACTS THAT WAS CHOSEN
