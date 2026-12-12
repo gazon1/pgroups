@@ -142,8 +142,13 @@ def _setup_bind(source: str, target: str, readonly: bool) -> dict:
         probe.write_text("x")
         result["writable"] = True
         probe.unlink()
-    except OSError:
+    except OSError as exc:
+        # The ERRNO matters: a write that failed with EROFS is a read-only
+        # mount, and a write that failed with EACCES or EIO is not proof of
+        # one.  The test requires EROFS when the remount succeeded.
         result["writable"] = False
+        result["write_errno"] = exc.errno
+        result["write_error"] = exc.strerror
     result["visible"] = sorted(os.listdir(target))
     result["symlink_source"] = _symlink_probe(source, target)
     return result

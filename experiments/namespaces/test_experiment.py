@@ -188,7 +188,11 @@ def test_the_mount_namespace_makes_the_root_private_and_mounts() -> None:
     # fact of the host - but the pair has to be consistent.
     assert bind["readonly"] in ("ok", "refused"), bind
     if bind["readonly"] == "ok":
+        # A successful remount makes the bind unwritable, and the WRITE has to
+        # say why: EROFS is the read-only mount, and any other error is not a
+        # proof of it.
         assert bind["writable"] is False, bind
+        assert bind["write_errno"] == errno.EROFS, bind
     else:
         assert bind["writable"] is True, bind
     # A symlink in the source is SEEN through the bind and RESOLVES inside it,
