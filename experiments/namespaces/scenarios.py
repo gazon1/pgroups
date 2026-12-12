@@ -296,6 +296,7 @@ def scenario_pid() -> dict:
         result["pid_in_namespace"] = child.get("pid_in_namespace")
         result["ppid_in_namespace"] = child.get("ppid_in_namespace")
         result["proc_entries"] = child.get("proc", {}).get("entries")
+        result["workload_no_new_privs"] = child.get("no_new_privs")
         result["report"] = record
         return result
     finally:

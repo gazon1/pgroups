@@ -236,6 +236,10 @@ def _pid_child(proc_target: str, linger: bool = False) -> dict:
         report: dict = {"host_pid": os.getpid()}
         status = _status()
         report["nspid"] = status.get("NSpid", "")
+        # The workload's OWN no_new_privs, not the runner's: the flag is
+        # inherited at the fork, and a test that only read the runner would
+        # not see a workload that was forked before the flag was set.
+        report["no_new_privs"] = status.get("NoNewPrivs")
         report["pid_in_namespace"] = os.getpid()
         report["ppid_in_namespace"] = os.getppid()
         report["proc"] = _setup_mount_proc(proc_target)
@@ -315,6 +319,19 @@ def main(argv: list[str]) -> int:
         "setup": {},
     }
 
+    # The baseline of #14 is mandatory for EVERY profile and not a layer:
+    # `no_new_privs` is set after the layers are entered and BEFORE any child
+    # is forked, so that every workload of the profile inherits it - the flag
+    # is per-process and inherited, not applied retroactively to a child that
+    # already exists.  The seccomp install (which needs it as well) sets it
+    # too: setting it twice is setting it once.
+    handle = layers.libc()
+    if handle.prctl(layers.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+        err = layers.ctypes.get_errno()
+        report["no_new_privs"] = {"set": False, "errno": err, "error": os.strerror(err)}
+    else:
+        report["no_new_privs"] = {"set": True}
+
     if "mount-private" in setup:
         report["setup"]["mount-private"] = _setup_mount_private()
     if "bind" in setup:
@@ -337,18 +354,6 @@ def main(argv: list[str]) -> int:
         report["setup"]["pid-child"] = child
     if spec.get("seccomp"):
         report["seccomp"] = _seccomp(spec["seccomp"])
-
-    # The baseline of #14 is mandatory for EVERY profile and not a layer:
-    # `no_new_privs` is set after the layers are entered, so that a setuid
-    # program or a file capability cannot give the workload a privilege back.
-    # It is set LAST, and the seccomp install (which needs it as well) sets
-    # it too - setting it twice is setting it once.
-    handle = layers.libc()
-    if handle.prctl(layers.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
-        err = layers.ctypes.get_errno()
-        report["no_new_privs"] = {"set": False, "errno": err, "error": os.strerror(err)}
-    else:
-        report["no_new_privs"] = {"set": True}
 
     report["ns_after"] = layers.ns_inodes()
     report["status_after"] = _status()
