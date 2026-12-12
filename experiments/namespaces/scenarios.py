@@ -570,6 +570,8 @@ def scenario_pid_paths() -> dict:
 
     scratch = _Scratch()
     proc_target = scratch.directory / "proc"
+    pid = 0
+    result: dict = {}
     try:
         profile = _profile("pid", "mount")
         report_path = scratch.report("pid-paths")
@@ -621,8 +623,20 @@ def scenario_pid_paths() -> dict:
             except OSError as exc:
                 result["stop"] = f"refused {exc.errno}: {exc.strerror}"
         result["runner_reaped"] = layers.reap(pid)
+        pid = 0  # reaped: the finally has nothing left to do
         return result
     finally:
+        # The runner is a child of this process and it is reaped on EVERY
+        # path out - an exception while the report was read must not leave it
+        # (and its workload) alive.
+        if pid:
+            with_scratch = layers.reap(pid)
+            if result:
+                result["runner_reaped_on_the_way_out"] = with_scratch
+            else:
+                print(
+                    f"the runner {pid} was reaped on the way out: {with_scratch}", file=sys.stderr
+                )
         result_scratch = scratch.close()
         if result_scratch:
             print(result_scratch, file=sys.stderr)
