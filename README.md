@@ -864,6 +864,31 @@ of this check, and every request that is not asked for is one more way to
 fail. A file that is not there at the pinned commit is a FAILURE, and no
 other commit and no branch is asked about it.
 
+## The compatibility matrix
+
+`docs/compatibility-matrix.md` is the MAP of the proposed workload
+Supervisor against the two consumers: every contract of the table above is
+mapped to a verdict out of six - supported as-is, supported by an adapter,
+needs a separate capability or profile, incompatible (it stays where it
+is), not yet proven, or answered elsewhere - and every row that is not
+supported is a BLOCKER or an explicit non-goal of the ADR of #18, and not
+a remark.
+
+The two consumers have SEPARATE results, and they are not the same answer:
+the session daemon of `chatgpt-use` is a descendant of the CLI that started
+it, so a cgroup stop reaches it, and the scope of `agent-isolation` stays
+with the agent's own user manager. The map says which measurement each of
+those verdicts rests on, and the measurement is in `experiments/`.
+
+It is a MEASUREMENT and a JUDGEMENT about a model that is not written yet:
+it changes no runtime, no consumer and no unit. It is checked by
+`tests/test_compatibility_matrix.py`, which proves that the map is well
+formed, that it drops no contract, that a verdict which is not supported
+names a blocker, and that every consumer test the map names is a
+DECLARATION at the pinned commit. The check runs no code of a consumer, and
+it is not a cross-repository compatibility gate: it does not run a
+consumer's test against this branch.
+
 ## The experiments
 
 Two directories measure things the package deliberately does NOT do. They

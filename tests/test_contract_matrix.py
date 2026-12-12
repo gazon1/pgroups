@@ -104,6 +104,16 @@ from contract_matrix.discovery import MatrixError, MissingReference
 
 NL = "\n"
 
+# The gates over the DOCUMENTS are not contract areas of the library: they
+# check a map of contracts, and not a promise of the package, so the map
+# of the contracts does not name them.  The list is here and not a
+# wildcard: a file that is added to it has to say why it is a gate over a
+# document and not a contract of the library.
+GATES_OVER_DOCUMENTS = (
+    "test_contract_matrix.py",
+    "test_compatibility_matrix.py",
+)
+
 
 def _document() -> str:
     return MATRIX.read_text(encoding="utf-8")
@@ -558,7 +568,7 @@ def test_every_contract_area_of_the_library_is_in_the_matrix() -> None:
     named = {reference.partition("::")[0] for reference in library}
 
     for path in sorted((ROOT / "tests").glob("test_*.py")):
-        if path.name == Path(__file__).name:
+        if path.name in GATES_OVER_DOCUMENTS:
             continue
         assert f"tests/{path.name}" in named, path.name
 

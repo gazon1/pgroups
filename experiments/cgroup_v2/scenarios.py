@@ -394,6 +394,90 @@ def scenario_spawn_race() -> dict:
     return record
 
 
+def _the_members_of_the_group(pgid: int) -> list[int]:
+    """The pids in a process group, read out of /proc.
+
+    The group is asked about and not signalled: a group whose leader is
+    gone may name another group's processes by now, and a measurement
+    that signals a number it does not own is not a measurement.
+    """
+
+    members: list[int] = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            stat = _proc_stat(pid)
+        except (FileNotFoundError, ProcessLookupError, ValueError):
+            continue
+        if stat["pgrp"] == pgid:
+            members.append(pid)
+    return sorted(members)
+
+
+def scenario_daemon() -> dict:
+    """The daemon that leaves the group: the two stops are not the same stop.
+
+    An invocation leads a process group of its own, a daemon it started
+    leaves that group with setsid(2), and the invocation is over.  The
+    daemon keeps running, and the two stops are measured on it: the stop
+    of the GROUP the invocation owned, and the stop of the CGROUP the
+    invocation was born in.  The first one has no member left; the second
+    one reaches the daemon.
+    """
+
+    root = cgroup_root()
+    workload = None
+    scratch = None
+    invocation = 0
+    record: dict = {}
+    try:
+        workload = Workload.create(root, _name("daemon"))
+        scratch = _Scratch()
+        manifest = scratch.manifest()
+        invocation = workload.spawn_attached([sys.executable, CHILD, "invocation", str(manifest)])
+        notes = _manifest(manifest, expect=2)
+        daemon = next((note["pid"] for note in notes if note.get("role") == "daemon"), 0)
+        # The invocation is over: it is reaped, and its group is asked about.
+        reaped = _reap_bounded(invocation)
+        members = list(workload.members())
+        stat = _proc_stat(daemon) if daemon else {}
+        record = {
+            "invocation": invocation,
+            "the_invocation_was_reaped": reaped,
+            "daemon": daemon,
+            "the_daemon_is_a_member_of_the_workload": daemon in members,
+            "the_members_of_the_workload": members,
+            "the_daemon_leads_a_group_of_its_own": stat.get("pgrp") == daemon,
+            "the_group_of_the_invocation_has_no_members": _the_members_of_the_group(invocation)
+            == [],
+            "the_members_of_the_group_of_the_invocation": _the_members_of_the_group(invocation),
+            "the_daemon_is_alive_after_the_invocation": _alive(daemon),
+            "the_state_of_the_daemon_before_the_stop": _state(daemon),
+            "the_pid_of_the_daemon_is_the_host_pid": Path(f"/proc/{daemon}").exists(),
+        }
+        # The stop of the cgroup: the daemon is a member of it, and the
+        # daemon is in a group of its own - so this is the stop that has to
+        # reach it.
+        workload.kill()
+        record["the_state_of_the_daemon_after_the_cgroup_stop"] = _wait_dead(daemon)
+        record["the_cgroup_stop_reached_the_daemon"] = _the_stop_reached_the_process(
+            record["the_state_of_the_daemon_before_the_stop"],
+            record["the_state_of_the_daemon_after_the_cgroup_stop"],
+        )
+        record["state_after_the_stop"] = workload.membership().state
+        return record
+    finally:
+        if workload is not None:
+            try:
+                record["cleanup"] = _cleanup(workload, (invocation,))
+            except Exception as exc:
+                record["cleanup"] = f"the cleanup of the workload failed: {exc}"
+        if scratch is not None:
+            record["scratch"] = scratch.close()
+
+
 def _spawn_race(root: Path, scratch: _Scratch) -> dict:
     """The three ways in, and the cleanup of each of them."""
 
@@ -987,6 +1071,7 @@ def _reap(pid: int, timeout: float = 1.0) -> str:
 SCENARIOS = {
     "host": scenario_host,
     "ownership": scenario_ownership,
+    "daemon": scenario_daemon,
     "spawn-race": scenario_spawn_race,
     "kill": scenario_kill,
     "migration": scenario_migration,
