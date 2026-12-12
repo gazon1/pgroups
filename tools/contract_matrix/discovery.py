@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import ast
 import re
-from pathlib import Path
+from pathlib import PurePosixPath
 
 from contract_matrix.config import (
     CONTRACT_TESTS,
@@ -43,6 +43,13 @@ class MatrixError(Exception):
 
 class MissingReference(Exception):
     """A named test is not there."""
+
+
+# The characters a path of a reference may NOT hold. A backslash is a
+# path of another system, a question mark and a hash are a query and a
+# fragment, and a percent sign is an escape - and an escape is a way to
+# write a path that is not the path the reader sees.
+FORBIDDEN_IN_PATH = ("\\", "?", "#", "%")
 
 
 def section_lines(text: str, heading: str) -> tuple[list[str], int]:
@@ -108,6 +115,15 @@ def rows_with_numbers(text: str) -> list[tuple[int, list[str]]]:
         if not row[1]:
             raise MatrixError(f"line {number}: a matrix row names no proof")
         rows.append((number, row))
+    seen: dict[str, int] = {}
+    for number, row in rows:
+        contract = row[0]
+        if contract in seen:
+            raise MatrixError(
+                f"line {number}: the contract {contract} is twice: "
+                f"line {seen[contract]} and line {number}"
+            )
+        seen[contract] = number
     for number, row in rows:
         row_references(row, number)
     return rows
@@ -130,6 +146,35 @@ def split(reference: str) -> tuple[str | None, str, str | None]:
     return (repo or None), path, name or None
 
 
+def check_path(reference: str, path: str) -> PurePosixPath:
+    """The path of a reference, and the proof that it names a file of
+    the tests and nothing else.
+
+    The path is a POSIX path and not a string that begins with a
+    prefix: the only way to know that a path stays inside the
+    directory of the tests is to look at its SEGMENTS and not at its
+    first characters. A `..` in the path, an absolute path, a
+    backslash, an empty segment and a character that says "this is a
+    URL and not a path" are all refusals, and a refusal is made
+    BEFORE anything is asked of a server.
+    """
+    if not path:
+        raise MatrixError(f"a reference names no path: {reference}")
+    if path.startswith("/"):
+        raise MatrixError(f"a reference names an absolute path: {reference}")
+    for character in FORBIDDEN_IN_PATH:
+        if character in path:
+            raise MatrixError(f"a reference names a path with {character!r}: {reference}")
+    if any(segment in ("", ".", "..") for segment in path.split("/")):
+        raise MatrixError(
+            f"a reference names a path with an empty or a relative segment: {reference}"
+        )
+    pure = PurePosixPath(path)
+    if pure.is_absolute() or len(pure.parts) < 2 or pure.parts[0] != "tests":
+        raise MatrixError(f"a reference does not name a file of the tests: {reference}")
+    return pure
+
+
 def check_shape(reference: str, path: str, name: str | None) -> None:
     """A reference names a test file and ONE declaration in it.
 
@@ -138,9 +183,8 @@ def check_shape(reference: str, path: str, name: str | None) -> None:
     contract. The name of a test is the name of a function, or the name
     of a method of a class and then the name of the class.
     """
-    if not path.startswith("tests/") or not path.endswith(".py"):
-        raise MatrixError(f"a reference does not name a test file: {reference}")
-    if not Path(path).name.startswith("test_"):
+    pure = check_path(reference, path)
+    if not pure.name.startswith("test_") or not pure.name.endswith(".py"):
         raise MatrixError(f"a reference does not name a test file: {reference}")
     if not name:
         raise MatrixError(f"a reference names a file and not a test: {reference}")
@@ -308,13 +352,23 @@ def check_gaps(text: str, rows: list[list[str]]) -> None:
 
 
 def check_contract_tests(text: str) -> None:
-    """Every contract test that was chosen is named in the row of its
-    contract, and the error says which one and where."""
+    """The contracts of the matrix ARE the contracts that were chosen.
+
+    Every contract test that was chosen is named in the row of its
+    contract, and the error says which one and where. The matrix has
+    no contract that was NOT chosen and no contract that is missing: a
+    map of thirty-one contracts is not the map of thirty, and a row
+    that was added by hand is a row nobody watches.
+    """
     rows = rows_with_numbers(text)
     by_contract = {row[0]: (number, row) for number, row in rows}
+    unknown = sorted(set(by_contract) - set(CONTRACT_TESTS))
+    if unknown:
+        raise MatrixError(f"the matrix has contracts that were not chosen: {unknown}")
+    missing = sorted(set(CONTRACT_TESTS) - set(by_contract))
+    if missing:
+        raise MatrixError(f"the matrix has no row for the contracts: {missing}")
     for contract, wanted in CONTRACT_TESTS.items():
-        if contract not in by_contract:
-            raise MatrixError(f"the matrix has no row for the contract {contract}")
         number, row = by_contract[contract]
         named = set(cell_references(row[1], None, number))
         for reference in wanted:
@@ -327,9 +381,20 @@ def check_contract_tests(text: str) -> None:
 
 def document_references(text: str) -> dict[str, list[str]]:
     """The consumer references of the WHOLE document: the table and the
-    prose around it. A reference in the prose is a reference too."""
+    prose around it. A reference in the prose is a reference too, and it
+    is checked the same way: the shape of a reference is the shape of a
+    reference, wherever it stands, and a reference that may not be
+    fetched is refused BEFORE a server is asked."""
     found: dict[str, list[str]] = {repo: [] for repo in PINS}
-    for repo, rest in re.findall(r"`([a-z0-9-]+):([^`]+)`", text):
-        if repo in found:
-            found[repo].append(f"{repo}:{rest}")
+    for number, line in enumerate(text.splitlines(), start=1):
+        for repo, rest in re.findall(r"`([a-z0-9-]+):([^`]+)`", line):
+            if repo not in found:
+                continue
+            reference = f"{repo}:{rest}"
+            _named, path, name = split(reference)
+            try:
+                check_shape(reference, path, name)
+            except MatrixError as error:
+                raise MatrixError(f"line {number}: {error}") from error
+            found[repo].append(reference)
     return found

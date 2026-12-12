@@ -3,7 +3,9 @@
 THE CHECKER IS A STATIC INVENTORY, and it says exactly what it proves:
 the row of the matrix is well formed, the reference names a file and ONE
 name in it, and a DECLARATION with that name is in that file at the
-pinned commit, under the naming convention of the two repositories.
+pinned commit, under the naming convention of the two repositories. The
+path of a reference names a file OF THE TESTS and stays inside it, and a
+path that may not be fetched is refused before a server is asked.
 
 IT IS NOT A SIMULATOR OF PYTEST, and it does not claim to be one. It
 imports no code of a consumer and runs none, it reads no configuration of
@@ -29,6 +31,7 @@ from contract_matrix.discovery import (
     MatrixError,
     MissingReference,
     all_references,
+    check_shape,
     declared_tests,
     split,
 )
@@ -74,6 +77,12 @@ def verify_consumers(
     for repo, found in references.items():
         if not found:
             continue
+        # The shape of every reference is checked BEFORE anything is
+        # asked of a server: a path that may not be fetched is refused
+        # without a request.
+        for reference in sorted(set(found)):
+            _named, path, name = split(reference)
+            check_shape(reference, path, name)
         paths = {split(reference)[1] for reference in found}
         sources = consumer_sources(
             repo,
@@ -103,11 +112,14 @@ def consumer_check(
 ) -> None:
     """The consumer check, and what it does with each failure.
 
-    A failure is a failure. A network that is not there, and a service
-    that stayed down, are a skip LOCALLY and a failure in CI, where a
-    gate that cannot check is not a gate. An HTTP answer that says NO, a
-    TLS failure, an error this checker does not know and a budget that
-    ran out are failures in both.
+    A failure is a failure. An HTTP answer that says NO, a service that
+    stayed down, a TLS failure, an error this checker does not know and a
+    budget that ran out are failures in both, locally and in CI: the
+    server ANSWERED, and an answer is never an absence of a network.
+
+    ONLY a network that is not there - a name that does not resolve, a
+    refused connection, a timeout - is a skip LOCALLY, and a failure in
+    CI, where a gate that cannot check is not a gate.
     """
     is_ci = in_ci() if ci is None else ci
     try:
@@ -116,7 +128,9 @@ def consumer_check(
         pytest.fail(f"the consumer sources are NOT there: {error}")
     except (TlsError, UnknownSourceError) as error:
         pytest.fail(f"the consumer sources could not be fetched: {error}")
-    except (ServiceUnavailable, NetworkUnavailable) as error:
+    except ServiceUnavailable as error:
+        pytest.fail(f"the consumer sources are not available and the server answered: {error}")
+    except NetworkUnavailable as error:
         if is_ci:
             pytest.fail(f"the consumer sources are not there and this is CI: {error}")
         pytest.skip(f"the consumer sources are not available: {error}")

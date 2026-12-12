@@ -839,11 +839,12 @@ every proof and every gap from going stale.
 
 The gate has nine rules - the pinned commit and nothing else, fail closed in
 CI, an explicit offline skip for a developer and never for a wrong answer,
-a TLS failure or an error the checker does not know, bounded network work
-under ONE budget for the two consumers, a complete matrix, a reference that
-names ONE file and ONE declaration in it under the naming convention of the
-two repositories, exact gaps, no claim of semantic equivalence and no
-runtime coupling - and they are written out one by one in
+a server that answered and stayed down, a TLS failure or an error the
+checker does not know, bounded network work under ONE budget for the two
+consumers, a complete matrix, a reference that names ONE file of the tests
+and ONE declaration in it under the naming convention of the two
+repositories, exact gaps, no claim of semantic equivalence and no runtime
+coupling - and they are written out one by one in
 `docs/contract-matrix.md` under "The invariants".
 
 THE CHECKER IS A STATIC INVENTORY, AND NOT A SIMULATOR OF PYTEST. It

@@ -976,10 +976,14 @@ def test_a_service_that_stays_down_is_a_failure_in_ci() -> None:
         )
 
 
-def test_a_service_that_stays_down_is_a_skip_on_a_developers_machine() -> None:
+def test_a_service_that_stays_down_is_a_failure_on_a_developers_machine() -> None:
+    """A server that answered 503 and stayed down is NOT a network that
+    is not there: the server was there and said no. A local skip would
+    hide a GitHub that is unwell, and the offline skip is for a network
+    and for nothing else."""
     references = checker.consumer_references(_one_row())
 
-    with pytest.raises(pytest.skip.Exception):
+    with pytest.raises(pytest.fail.Exception):
         checker.consumer_check(
             references,
             fetch=_failing_fetch(_http_error(503)),
@@ -1405,9 +1409,225 @@ def test_no_request_starts_after_the_budget_is_spent() -> None:
     assert timeouts[-1] < PER_REQUEST, timeouts
 
 
+# THE SERVER THAT ANSWERED, AND THE SERVER THAT IS NOT THERE
+
+
+def _fetch_that_counts(asked: list[str], error: Exception):
+    """A fetch that records every request it was given and answers the
+    same error to each of them."""
+
+    def fetch(url: str, timeout: float) -> str:
+        asked.append(url)
+        raise error
+
+    return fetch
+
+
+def test_a_server_that_answers_503_and_stays_down_is_a_failure_and_not_a_skip() -> None:
+    """A server that answered and stayed down is NOT a network that is
+    not there. The offline skip is for a network and for nothing else,
+    and a 503 that hides under a skip is a GitHub that is unwell that
+    nobody sees."""
+    for ci in (True, False):
+        references = checker.consumer_references(_one_row())
+
+        with pytest.raises(pytest.fail.Exception):
+            checker.consumer_check(
+                references,
+                fetch=_failing_fetch(_http_error(503)),
+                ci=ci,
+                sleep=lambda s: None,
+            )
+
+
+def test_a_server_that_answers_503_and_stays_down_is_tried_a_bounded_number_of_times() -> None:
+    asked: list[str] = []
+    references = checker.consumer_references(_one_row())
+
+    with pytest.raises(pytest.fail.Exception):
+        checker.consumer_check(
+            references,
+            fetch=_fetch_that_counts(asked, _http_error(503)),
+            ci=False,
+            sleep=lambda s: None,
+        )
+
+    assert len(asked) == ATTEMPTS, asked
+
+
+def test_a_name_that_does_not_resolve_is_a_skip_locally_and_a_failure_in_ci() -> None:
+    """There IS no network to ask: the name does not resolve. That is the
+    one case a local run may skip, and in CI it is a failure."""
+    error = urllib.error.URLError(socket.gaierror("the name does not resolve"))
+    references = checker.consumer_references(_one_row())
+
+    with pytest.raises(pytest.skip.Exception):
+        checker.consumer_check(
+            references,
+            fetch=_failing_fetch(error),
+            ci=False,
+            sleep=lambda s: None,
+        )
+    with pytest.raises(pytest.fail.Exception):
+        checker.consumer_check(
+            references,
+            fetch=_failing_fetch(error),
+            ci=True,
+            sleep=lambda s: None,
+        )
+
+
+def test_an_http_answer_that_says_no_is_a_failure_at_once_and_is_not_tried_again() -> None:
+    """A 404 is the answer: the file is not there at the pinned commit,
+    and no second try and no other commit is asked about it."""
+    asked: list[str] = []
+    references = checker.consumer_references(_one_row())
+
+    with pytest.raises(pytest.fail.Exception):
+        checker.consumer_check(
+            references,
+            fetch=_fetch_that_counts(asked, _http_error(404)),
+            ci=False,
+            sleep=lambda s: None,
+        )
+
+    assert len(asked) == 1, asked
+
+
+# THE PATH OF A REFERENCE STAYS INSIDE THE TESTS
+
+
+PATHS_OUTSIDE_THE_TESTS = (
+    "tests/../src/test_fake.py",
+    "tests/../../test_fake.py",
+    "tests/./test_fake.py",
+    "tests/python/../test_fake.py",
+    "/etc/test_fake.py",
+    "//tests/test_fake.py",
+    "tests\\test_fake.py",
+    "tests/test_fake.py?answer=1",
+    "tests/test_fake.py#answer",
+    "tests/%2e%2e/src/test_fake.py",
+    "tests/test%2efake.py",
+    "tests//test_fake.py",
+    "tests/test_fake.py/",
+    "src/test_fake.py",
+)
+
+
+@pytest.mark.parametrize("path", PATHS_OUTSIDE_THE_TESTS)
+def test_a_reference_that_may_leave_the_tests_is_refused(path: str) -> None:
+    """A reference names a file OF THE TESTS, and the path is looked at
+    by its SEGMENTS and not by its first characters: a path that may
+    leave the directory of the tests is refused."""
+    reference = f"chatgpt-use:{path}::test_a_thing"
+
+    with pytest.raises(MatrixError):
+        discovery.check_shape(reference, path, "test_a_thing")
+
+
+@pytest.mark.parametrize("path", PATHS_OUTSIDE_THE_TESTS)
+def test_a_reference_that_may_leave_the_tests_is_not_asked_of_a_server(path: str) -> None:
+    """The refusal comes BEFORE the network: a path that may not be
+    fetched is not a request."""
+    asked: list[str] = []
+
+    with pytest.raises(MatrixError):
+        checker.verify_consumers(
+            {"chatgpt-use": [f"chatgpt-use:{path}::test_a_thing"]},
+            fetch=_fetch_that_counts(asked, AssertionError("a server was asked")),
+            sleep=lambda s: None,
+        )
+
+    assert asked == [], asked
+
+
+def test_a_library_reference_that_may_leave_the_tests_is_refused() -> None:
+    text = _document_with([["A contract", "`tests/../src/test_fake.py::test_a_thing`", "-", "-"]])
+
+    with pytest.raises(MatrixError):
+        discovery.rows(text)
+
+
+def test_a_consumer_reference_that_may_leave_the_tests_is_refused() -> None:
+    text = _document_with(
+        [
+            [
+                "A contract",
+                _library_reference(),
+                "`chatgpt-use:tests/../src/test_fake.py::test_a_thing`",
+                "-",
+            ]
+        ]
+    )
+
+    with pytest.raises(MatrixError):
+        discovery.rows(text)
+
+
+def test_a_reference_of_the_differences_that_may_leave_the_tests_is_refused() -> None:
+    """A reference in the prose is a reference, and it is checked the
+    same way as a reference of the table."""
+    text = _document() + "\n- A BAD ONE: `chatgpt-use:tests/../src/test_fake.py::test_a_thing`.\n"
+
+    with pytest.raises(MatrixError):
+        discovery.document_references(text)
+
+
+def test_the_references_of_the_document_are_the_shape_the_table_accepts() -> None:
+    """The references of the prose are the references of the table: the
+    same check, and the same names."""
+    references = discovery.document_references(_document())
+
+    for found in references.values():
+        for reference in found:
+            _named, path, name = discovery.split(reference)
+            discovery.check_shape(reference, path, name)
+
+
+# THE MATRIX IS THE SET OF CONTRACTS THAT WAS CHOSEN
+
+
+def test_a_contract_that_is_twice_is_refused() -> None:
+    """Two rows with the same contract are not two contracts: the second
+    one would overwrite the first, and the error names both lines."""
+    text = _document_with(
+        [
+            ["A contract", _library_reference(), "-", "-"],
+            ["A contract", _library_reference(), "-", "-"],
+        ]
+    )
+
+    with pytest.raises(MatrixError) as failure:
+        discovery.rows(text)
+
+    assert "twice" in str(failure.value), failure.value
+
+
+def test_a_contract_that_was_not_chosen_is_refused() -> None:
+    """A row that was added by hand is a contract nobody watches."""
+    text = _document_with([["A contract nobody chose", _library_reference(), "-", "-"]])
+
+    with pytest.raises(MatrixError) as failure:
+        discovery.check_contract_tests(text)
+
+    assert "not chosen" in str(failure.value), failure.value
+
+
+def test_a_contract_that_is_missing_is_refused() -> None:
+    """A contract that was chosen and is not in the table is a contract
+    nobody watches."""
+    contract = next(iter(CONTRACT_TESTS))
+    lines = [line for line in _document().splitlines() if not line.startswith(f"| {contract} |")]
+
+    with pytest.raises(MatrixError) as failure:
+        discovery.check_contract_tests("\n".join(lines))
+
+    assert "no row for the contracts" in str(failure.value), failure.value
+    assert contract in str(failure.value), failure.value
+
+
 # THE NINE RULES OF THE GATE
-
-
 def test_the_nine_rules_of_the_gate_are_written_down() -> None:
     """The nine rules of the gate are the rules of the gate, and they are
     written down where a reader of the check will find them: in the

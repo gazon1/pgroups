@@ -52,9 +52,35 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   are the same: the pinned SHA and no other, a permanent answer without a
   second try, a transient answer with a bounded number of tries and the
   `Retry-After` in both of its forms, a network that is not there a skip
-  on a developer's machine and a failure in CI, a TLS failure and an error
-  the checker does not know always failures, and ONE budget that the two
-  consumers share and that no request starts after.
+  on a developer's machine and a failure in CI, a server that answered and
+  stayed down a failure in both, a TLS failure and an error the checker
+  does not know always failures, and ONE budget that the two consumers
+  share and that no request starts after.
+
+- A SERVER THAT ANSWERED IS NOT A NETWORK THAT IS NOT THERE. The checker
+  of the contract matrix turned a 503 that stayed down into a local SKIP,
+  next to a network that is not there: the server WAS there and said no,
+  and a skip hid an unwell GitHub behind an offline run. A service that
+  stayed down is a FAILURE now, locally and in CI, and the offline skip
+  is for a network and for nothing else - a name that does not resolve, a
+  refused connection, a timeout.
+
+- THE PATH OF A REFERENCE STAYS INSIDE THE TESTS. The path of a reference
+  was checked with a prefix, so `tests/../../src/test_fake.py` was a path
+  of the tests: the checker proved that a declaration was there and named
+  a file that is not one. The path is now read by its SEGMENTS: a `..`,
+  an absolute path, a backslash, an empty segment and a character that
+  says "this is a URL and not a path" are all refusals, and they are
+  refused BEFORE anything is asked of a server. The references of the
+  library, of the consumers and of the prose of the document go through
+  the same check.
+
+- THE MATRIX IS THE SET OF CONTRACTS THAT WAS CHOSEN. A contract that was
+  twice in the table overwrote the first one silently, and a row that was
+  added by hand was a contract nobody watches. The contracts of the table
+  ARE now the contracts that were chosen: a contract that is twice, a
+  contract that was not chosen and a contract that is missing are all
+  failures, and the error names the lines and the contract.
 
 ### Added
 

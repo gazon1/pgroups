@@ -60,6 +60,11 @@ of today, and the answer of a commit is the answer of that commit.
   class - in a consumer's one. A reference to a file and not to a test is
   refused: a file holds many tests, and the map says WHICH one checks the
   contract.
+- The path of a reference names a file OF THE TESTS, and it is read by its
+  SEGMENTS and not by its first characters: a path that may leave the
+  directory of the tests - a `..` in it, an absolute path, a backslash, an
+  empty segment or a character that says "this is a URL and not a path" -
+  is refused, and it is refused BEFORE anything is asked of a server.
 - A cell is a list of references in backticks, separated by a comma and a
   space, or a single dash in a consumer's cell. Nothing else is in a cell:
   text before, after or between the references, an unclosed backtick and an
@@ -134,7 +139,9 @@ server is a gate that answers wrongly.
   and the wait is cut to what is left of the budget. The `Retry-After`
   header is read in BOTH of its forms - a number of seconds and a date - and
   a date that has passed is a wait of zero. A value that is neither a number
-  nor a date is no hint at all, and the ordinary backoff is used instead.
+  nor a date is no hint at all, and the ordinary backoff is used instead. A
+  server that stays down is a FAILURE in both, locally and in CI: the
+  server ANSWERED, and an answer is never an absence of a network.
 - A network that is NOT THERE - no route, a refused connection, a timeout -
   is tried again too, and when it stays that way it is an explicit SKIP on a
   developer's own machine and a FAILURE in CI.
@@ -298,10 +305,11 @@ them.
    gate.
 3. OFFLINE DEVELOPER WORKFLOW. A developer without a network may run the
    suite with an explicit SKIP of the consumer half of the check. The skip
-   may not cover an HTTP answer that says NO, a wrong SHA or a file that is
-   not there: those are failures here and there. Nor may it cover a TLS
-   that is not right or an error the checker does not know: a skip says
-   that there is no network to ask, and nothing else.
+   may not cover an HTTP answer of any kind - a permanent one, a transient
+   one that stayed down, a wrong SHA or a file that is not there: those are
+   failures here and there. Nor may it cover a TLS that is not right or an
+   error the checker does not know: a skip says that there is no network to
+   ask, and nothing else.
 4. BOUNDED NETWORK WORK. The number of the requests, the timeout of one
    request, the number of the tries and ONE budget for the whole check are
    all bounded, and the two consumers share that budget. A transient answer
@@ -312,13 +320,20 @@ them.
 5. MATRIX COMPLETENESS. Every row of the matrix is a row of four cells with
    a contract and a proof in it, a broken row is refused and not dropped,
    every contract area of the library is named, and every contract test that
-   was chosen is named in the row of its contract.
+   was chosen is named in the row of its contract. The contracts of the
+   table ARE the contracts that were chosen: a contract that is twice, a
+   contract that was not chosen and a contract that is missing are all
+   failures, and the error says which line and which contract.
 6. REFERENCE IDENTITY. A reference names ONE file and ONE declaration in
    it, under the naming convention of the two repositories: a function of
    the module whose name starts with `test_`, or a method of a class whose
    name starts with `Test` - and not a file, and not a nested function.
-   The names are read with the parser of Python and no code of a consumer
-   is run. The checker proves that the DECLARATION EXISTS, under the
+   The path of the reference names a file OF THE TESTS and stays inside
+   it: the path is read by its segments, and a `..`, an absolute path, a
+   backslash, an empty segment and a character that says "this is a URL"
+   are all refusals, made before any request. The names are read with the
+   parser of Python and no code of a consumer is run. The checker proves
+   that the DECLARATION EXISTS, under the
    naming convention of the repository, and it does not prove that pytest
    COLLECTS it: the configuration of pytest, the `conftest.py` of a
    consumer, its plugins, its hooks, its `testpaths` and its
