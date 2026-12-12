@@ -241,20 +241,50 @@ def wait_for_the_unit(timeout: float = 120.0) -> dict[str, str]:
     return last
 
 
-def unit_state() -> dict[str, str]:
-    """The state of the unit, as the manager of the unit has it."""
+def unit_active_state() -> dict[str, object]:
+    """The ActiveState of the unit, and what the manager said about it.
 
-    code, out, _ = _run(
-        ["systemctl", "show", UNIT, "-pActiveState", "-pSubState", "-pResult", "-pControlGroup"]
-    )
-    found: dict[str, str] = {}
-    if code != 0:
-        return found
+    The answer of the manager is an ANSWER or it is NOTHING: a
+    systemctl that failed, that said nothing, or that said a state
+    this driver does not know, is NOT a unit that is stopped.  It is a
+    unit whose state could not be established, and the experiment
+    refuses to call that a clean shutdown.
+
+    The exit code of the command and the text of its error are part of
+    the answer: a reader that wants to know WHY the state is unknown
+    finds it here.
+    """
+
+    code, out, err = _run(["systemctl", "show", UNIT, "-p", "ActiveState", "-p", "SubState"])
+    values: dict[str, str] = {}
     for line in out.splitlines():
         name, _, value = line.partition("=")
-        if name:
-            found[name] = value
-    return found
+        if name.strip():
+            values[name.strip()] = value.strip()
+    state = values.get("ActiveState", "")
+    sub = values.get("SubState", "")
+    if code != 0 or not state:
+        # The manager could not be asked, or it said nothing: the
+        # state is UNKNOWN, and an unknown is never a unit that is
+        # stopped.
+        verdict = "unknown"
+    elif state in ("active", "activating", "deactivating", "reloading"):
+        verdict = "running"
+    elif state == "inactive":
+        verdict = "stopped"
+    elif state == "failed":
+        # A unit that failed is not running, and the substate says
+        # whether something of it is still there.
+        verdict = "running" if sub in ("running", "auto-restart") else "stopped"
+    else:
+        verdict = "unknown"
+    return {
+        "exit_code": code,
+        "stderr": err.strip(),
+        "active_state": state,
+        "sub_state": sub,
+        "verdict": verdict,
+    }
 
 
 def stop_the_unit(timeout: float | None = None) -> dict[str, object]:
@@ -271,10 +301,14 @@ def stop_the_unit(timeout: float | None = None) -> dict[str, object]:
     timeout = STOP_TIMEOUT if timeout is None else timeout
     code, _, err = _run(["systemctl", "stop", UNIT])
     deadline = time.monotonic() + timeout
-    state: dict[str, str] = {}
+    state: dict[str, object] = {}
     while time.monotonic() < deadline:
-        state = unit_state()
-        if state.get("ActiveState") in ("inactive", "failed"):
+        # The state is READ, and the reading is the one implementation
+        # that knows the difference between a unit that is stopped and
+        # a unit whose state could not be established: an unknown is
+        # not a stopped unit, and the stop is not proven without it.
+        state = unit_active_state()
+        if state["verdict"] == "stopped":
             return {
                 "stopped": True,
                 "stop_exit_code": code,
@@ -287,7 +321,10 @@ def stop_the_unit(timeout: float | None = None) -> dict[str, object]:
         "stop_exit_code": code,
         "stop_error": err.strip(),
         "unit": state,
-        "reason": "the unit did not stop in time",
+        "reason": (
+            "the unit did not stop in time, or its state could not be established: "
+            f"{state.get('verdict')}"
+        ),
     }
 
 
@@ -841,13 +878,21 @@ def main(argv: list[str]) -> int:
     # even for a unit that is installed and loaded, so its answer is
     # not read as a failure of the experiment.
     _run(["systemctl", "reset-failed", UNIT])
-    _, active, _ = _run(["systemctl", "is-active", UNIT])
-    unit_running = active.strip() == "active"
+    # The state of the unit is asked of the manager, and the answer is
+    # READ: a manager that could not be asked, or that said nothing,
+    # has NOT said that the unit is stopped.  An unknown state is a
+    # failed shutdown and not a clean one.
+    shutdown = unit_active_state()
+    shutdown_proven = shutdown["verdict"] == "stopped"
     summary["unit_shutdown"] = {
         "stop_exit": stop_code,
         "stop_error": stop_error.strip(),
-        "is_active": active.strip(),
-        "running": unit_running,
+        "active_state": shutdown["active_state"],
+        "sub_state": shutdown["sub_state"],
+        "exit_code": shutdown["exit_code"],
+        "stderr": shutdown["stderr"],
+        "verdict": shutdown["verdict"],
+        "proven": shutdown_proven,
     }
 
     # The state of the WHOLE experiment is the state of its parts: a
@@ -860,7 +905,7 @@ def main(argv: list[str]) -> int:
     # The shutdown of the unit is a part of the experiment as well: a
     # unit that is still running when the experiment is over is a unit
     # the experiment left behind.
-    states["shutdown"] = "FAILED" if unit_running else "OK"
+    states["shutdown"] = "OK" if shutdown_proven else "FAILED"
     summary["states"] = states
     failed = sorted(name for name, state in states.items() if state != "OK")
 

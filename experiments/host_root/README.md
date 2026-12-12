@@ -84,7 +84,7 @@ the kernel cannot be made by a process that may not touch the kernel.
 
 The same suite runs anywhere: as an unprivileged user it SKIPS the 26
 acceptance tests with the reason "the host-root experiment needs root:
-this session is uid 1000", and the 32 tests that need no root still
+this session is uid 1000", and the 53 tests that need no root still
 run.  Those two numbers are not written by hand: a test in the suite
 counts the tests of the suite and fails when this README names another
 number.
@@ -1233,6 +1233,41 @@ experiment that the host produced, and what they were:
     file - and the scan is what it is: an extra piece of evidence
     and not the mechanism that forbids the elevation.
 
+65. **A read of a pipe that had no deadline.**  The observation of a
+    child was bounded, and the read of the pipe of the child was not:
+    `read_pipe_text()` read to the end of the pipe, and a child that
+    hung and held its end open would hold the reader for ever.  The
+    probe of a program has ONE deadline now, and it covers the child
+    and its pipes together: the pipes are read to their end or until
+    the deadline passes, and a probe whose evidence was not read
+    whole is not a measurement.
+
+66. **A scenario that did not judge the result of `setuid(0)`.**  The
+    privilege scenario judged the workload by the programs it had
+    executed, and the result of the syscall itself was judged by the
+    test alone: a `setuid(0)` that had SUCCEEDED would have left the
+    scenario saying OK.  The scenario forms that verdict itself now -
+    a success fails the scenario, a refusal that is not `EPERM` is a
+    refusal that was not measured, a missing result is not a refusal -
+    and it checks that the workload is still the identity it was
+    given.
+
+67. **An error of systemd that was read as a stopped unit.**  The
+    shutdown of the experiment asked `systemctl is-active` whether the
+    unit was running, and the EMPTY ANSWER of a command that failed -
+    a manager that could not be asked, a D-Bus that was not there -
+    was read as a unit that was not running.  The state of the unit
+    is READ now, the exit code and the error of the command are in the
+    record, and a state that is unknown is a failed shutdown and not a
+    clean one.
+
+## The history of this experiment
+
+The rounds of review that shaped this experiment, and what each of them
+found, are in `DEVELOPMENT.md`.  This file says what the experiment
+measures and what it does not claim; the development note says how it
+got to be the way it is.
+
 ## The question of `setpriv`
 
 The drop of the bootstrap is written by hand: `prctl(2)`,
@@ -1330,7 +1365,8 @@ so is this file.
 | `driver.py` | the side of the experiment that is NOT in the unit: the host matrix, the crash, the faults |
 | `poc-supervisor.service.in` | the unit, with the two policies that are measured |
 | `install.sh` | the workload identity and the unit |
-| `test_experiment.py` | 32 tests that need no root, 26 that need a root host |
+| `test_experiment.py` | 53 tests that need no root, 26 that need a root host |
+| `DEVELOPMENT.md` | the history of the review rounds that shaped this experiment |
 
 The scripts of this experiment put their own directory on `sys.path`,
 so that the modules of the experiment import each other, and they are

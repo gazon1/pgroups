@@ -17,6 +17,7 @@ import errno
 import json
 import os
 import re
+import select
 import signal
 import stat
 import sys
@@ -607,6 +608,20 @@ class ChildObservation:
     ran.  An observation that could not confirm the exit is not a
     measurement, and it says so instead of being read as one.
     """
+    kill_error: str = ""
+    """The error of the kill that was NOT sent, or an empty string.
+
+    A kill that could not be sent is not a kill that was sent: a
+    child that is still there because the signal did not go out is
+    still there, and the observation says that the kill failed
+    instead of saying that the child was killed.
+    """
+    pipes_complete: bool = True
+    """The pipes of the probe were read to their end.
+
+    A pipe that was not read to its end may hold more, and a probe
+    whose evidence is half-read is not a measurement of the program.
+    """
 
 
 def observe_child(pid: int, deadline: float = 1.0, kill: bool = True) -> ChildObservation:
@@ -637,6 +652,7 @@ def observe_child(pid: int, deadline: float = 1.0, kill: bool = True) -> ChildOb
     seen: list[list[str]] = []
     end = time.monotonic() + deadline
     killed = False
+    kill_error = ""
     alive = True
     while time.monotonic() < end:
         try:
@@ -662,12 +678,16 @@ def observe_child(pid: int, deadline: float = 1.0, kill: bool = True) -> ChildOb
         time.sleep(0.002)
     if alive and kill:
         # The child is still there at the deadline: it is killed, and
-        # the kill is recorded.  A kill that could not be sent is not
-        # hidden, and the observation below says that the exit was
-        # not confirmed.
-        killed = True
-        with contextlib.suppress(OSError):
+        # the kill is recorded.  A kill that could not be sent is NOT
+        # a kill that was sent: the error is kept, and the record
+        # says that the child was not killed instead of saying that
+        # it was.
+        try:
             os.kill(pid, signal.SIGKILL)
+        except OSError as exc:
+            kill_error = repr(exc)
+        else:
+            killed = True
     exit_status: int | None = None
     exit_code: int | None = None
     # The child is waited for WITHOUT reaping it: the zombie holds
@@ -718,6 +738,7 @@ def observe_child(pid: int, deadline: float = 1.0, kill: bool = True) -> ChildOb
         exec_failed=exit_code == CLD_EXITED and exit_status == EXEC_FAILED,
         status_read=bool(status),
         did_not_exit=did_not_exit,
+        kill_error=kill_error,
     )
 
 
@@ -793,6 +814,13 @@ def elevation(baseline: dict[str, int], observed: ChildObservation) -> dict[str,
         # was not observed to happen is not an answer of the kernel.
         measured = False
         reason = "process-did-not-exit"
+    elif not observed.pipes_complete:
+        # The evidence of the probe was not read to its end: the pipe
+        # of the child may hold more, and a probe that did not read
+        # everything is a probe that measured HALF of what it was
+        # asked to measure.  A half-measurement is not a measurement.
+        measured = False
+        reason = "the evidence of the probe was not read to its end"
     elif refused:
         reason = "the kernel refused to execute the program"
     elif not observed.status_read:
@@ -852,23 +880,175 @@ def errno_of(error: str) -> int:
     return 0
 
 
-def read_pipe_text(fd: int) -> str:
-    """Whatever a child wrote to a pipe, as text.
+def probe_deadline(seconds: float) -> float:
+    """The moment a probe of that length is over.
 
-    The pipe is read to its end: the child is dead by then, and the
-    end of the pipe is what says that nothing more is coming.
+    Every step of a probe - the pipes and the child - is measured
+    against the SAME moment, so that the WHOLE probe is bounded and
+    not each of its steps: a pipe that is given a second and a child
+    that is given a second are a probe of TWO seconds, and the
+    experiment waits for the probe and not for its parts.
+    """
+
+    return time.monotonic() + seconds
+
+
+def read_pipe_text(fd: int, deadline: float) -> tuple[str, bool]:
+    """Whatever a child wrote to a pipe, as text, and whether it was all.
+
+    The read of a pipe is BOUNDED: a child that holds its end open
+    after it was killed would hold the reader for ever, and a reader
+    that waits for ever is a reader that hangs the measurement.
+    The deadline is an absolute moment, and the read gives up when
+    it passes.
+
+    The second value says whether the pipe was read TO ITS END.  A
+    pipe that was not read to its end may still hold more, and a
+    probe whose evidence is half-read is not a measurement: the
+    caller is told which of the two it got.
     """
 
     chunks = []
     while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            # The deadline passed: what was read is what there was,
+            # and the pipe was NOT read to its end.
+            return b"".join(chunks).decode("utf-8", "replace").strip(), False
+        try:
+            ready, _, _ = select.select([fd], [], [], remaining)
+        except (OSError, ValueError):
+            # The descriptor could not be looked at: a pipe that
+            # could not be read is not a pipe that said nothing, and
+            # it is not a pipe that was read to its end either.
+            return b"".join(chunks).decode("utf-8", "replace").strip(), False
+        if not ready:
+            # The deadline passed without a word: the pipe was not
+            # read to its end.
+            return b"".join(chunks).decode("utf-8", "replace").strip(), False
         try:
             chunk = os.read(fd, 4096)
         except OSError:
-            break
+            # The reading failed: the pipe may hold more, and the
+            # evidence of the probe is not complete.
+            return b"".join(chunks).decode("utf-8", "replace").strip(), False
         if not chunk:
+            # The end of the pipe: nothing more is coming, and the
+            # pipe was read to its end.
             break
         chunks.append(chunk)
-    return b"".join(chunks).decode("utf-8", "replace").strip()
+    return b"".join(chunks).decode("utf-8", "replace").strip(), True
+
+
+def read_baseline(fd: int, deadline: float) -> tuple[dict[str, int], bool]:
+    """The state the child had BEFORE its exec, and whether it was read.
+
+    The child writes the state down and closes the pipe before it
+    execs, and the parent reads it afterwards: the data is in the
+    pipe whether it is read early or late.  The read is bounded like
+    every other read of this experiment, and the second value says
+    whether the state was really read.
+    """
+
+    empty = {
+        "effective_uid": -1,
+        "cap_effective": 0,
+        "cap_permitted": 0,
+        "cap_bounding": 0,
+        "no_new_privs": 0,
+    }
+    text, complete = read_pipe_text(fd, deadline)
+    if not complete:
+        return empty, False
+    try:
+        baseline = json.loads(text)
+    except ValueError:
+        return empty, False
+    return {
+        "effective_uid": int(baseline.get("effective_uid", -1)),
+        "cap_effective": int(baseline.get("cap_effective", 0)),
+        "cap_permitted": int(baseline.get("cap_permitted", 0)),
+        "cap_bounding": int(baseline.get("cap_bounding", 0)),
+        "no_new_privs": int(baseline.get("no_new_privs", 0)),
+    }, True
+
+
+@dataclass
+class ProbeOutcome:
+    """What a probe of one program found, and whether it found all of it.
+
+    A probe of a program is three things: the state of the child when
+    it exited, the text the child wrote when the exec failed, and the
+    state the child had BEFORE the exec.  They are read within ONE
+    deadline, and what was not read is said.
+    """
+
+    observed: ChildObservation
+    error_text: str
+    baseline: dict[str, int]
+    pipes_complete: bool
+    """The pipes of the probe were read to their end."""
+    baseline_complete: bool
+    """The state before the exec was really read."""
+
+    @property
+    def complete(self) -> bool:
+        """Whether everything the probe was supposed to find was found.
+
+        A probe that could not read everything is not a measurement,
+        and it says so instead of being read as an answer.
+        """
+
+        return (
+            self.pipes_complete
+            and self.baseline_complete
+            and self.observed.status_read
+            and not self.observed.did_not_exit
+        )
+
+
+def observe_probe(
+    pid: int,
+    error_fd: int,
+    baseline_fd: int | None,
+    deadline: float,
+) -> ProbeOutcome:
+    """The whole of a probe of one program, within ONE deadline.
+
+    The deadline is an ABSOLUTE moment, and every step of the probe
+    is measured against it - the pipes and the child.  A child that
+    does not exit and a pipe that is not closed are the same failure,
+    a probe that hangs, and both of them are answered by the deadline
+    instead of by a wait for ever.
+
+    The pipes are read FIRST, and the reason is that they are the
+    cheap ones: the pipe of a child that execs is at its end at once,
+    because the exec closes it, and the state before the exec is in
+    the pipe whether it is read early or late.  The child is waited
+    for after that, within whatever is left of the deadline: when the
+    deadline arrives the child is killed, the kill is CHECKED, and
+    the exit status is looked for without blocking.
+
+    The descriptors of the parent are NOT closed here: the caller
+    closes them when the evidence has been collected, and a caller
+    that closes them early throws away the evidence.
+    """
+
+    error_text, pipes_complete = read_pipe_text(error_fd, deadline)
+    if baseline_fd is None:
+        baseline: dict[str, int] = {}
+        baseline_complete = True
+    else:
+        baseline, baseline_complete = read_baseline(baseline_fd, deadline)
+    remaining = max(0.0, deadline - time.monotonic())
+    observed = observe_child(pid, remaining)
+    return ProbeOutcome(
+        observed=replace(observed, pipes_complete=pipes_complete and baseline_complete),
+        error_text=error_text,
+        baseline=baseline,
+        pipes_complete=pipes_complete,
+        baseline_complete=baseline_complete,
+    )
 
 
 def _exec_probe(binary: str, deadline: float = 1.0) -> dict[str, object]:
@@ -884,6 +1064,8 @@ def _exec_probe(binary: str, deadline: float = 1.0) -> dict[str, object]:
 
     baseline = baseline_of_self()
     err_r, err_w = os.pipe()
+    # ONE deadline for the WHOLE probe: the pipes and the child.
+    end = probe_deadline(deadline)
     pid = os.fork()
     if pid == 0:
         try:
@@ -905,8 +1087,9 @@ def _exec_probe(binary: str, deadline: float = 1.0) -> dict[str, object]:
             os._exit(EXEC_FAILED)
         os._exit(EXEC_FAILED)
     os.close(err_w)
-    observed = observe_child(pid, deadline)
-    error = read_pipe_text(err_r)
+    outcome = observe_probe(pid, err_r, None, end)
+    observed = outcome.observed
+    error = outcome.error_text
     os.close(err_r)
     observed = replace(observed, exec_errno=errno_of(error))
     effective = [int(columns[1]) for columns in observed.uid_columns_seen if len(columns) >= 2]
@@ -922,6 +1105,9 @@ def _exec_probe(binary: str, deadline: float = 1.0) -> dict[str, object]:
         "exit_status": observed.exit_status,
         "status_read": observed.status_read,
         "did_not_exit": observed.did_not_exit,
+        "kill_error": observed.kill_error,
+        "pipes_complete": outcome.pipes_complete,
+        "probe_complete": outcome.complete,
         **elevation(baseline, observed),
     }
 

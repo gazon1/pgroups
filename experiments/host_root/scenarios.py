@@ -28,6 +28,7 @@ that was there.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
@@ -476,6 +477,34 @@ def scenario_privilege(
             "a probe of the privileged programs measured nothing: "
             "the refusal of the workload was not measured"
         )
+    # The setuid(2) syscall is one of the THREE ways the workload tries
+    # to get root back, and its result is a verdict of its own: a
+    # setuid(0) that SUCCEEDED is a boundary that did not hold, and a
+    # setuid(0) that failed for another reason than EPERM is a refusal
+    # that was not measured.  The scenario forms this verdict itself,
+    # and the test that reads the report is a second pair of eyes and
+    # not the thing that decides.
+    syscall = report.get("setuid_call")
+    if not isinstance(syscall, dict):
+        problems.append("the result of setuid(0) is missing: the refusal was not measured")
+    elif syscall.get("succeeded") is not False:
+        problems.append("setuid(0) unexpectedly succeeded: the workload got root back")
+    elif syscall.get("errno") != errno.EPERM:
+        problems.append(
+            f"setuid(0) was not refused with EPERM: errno={syscall.get('errno')} "
+            f"({syscall.get('error')})"
+        )
+    # And the workload must still be the identity it was given: a
+    # workload that changed its own identity while it tried to get root
+    # back has changed the very thing the experiment measures, and the
+    # host is the one that says what it is.
+    host_view = observed.get("host_view") or {}
+    uid_columns = str(host_view.get("uid") or "").split()
+    gid_columns = str(host_view.get("gid") or "").split()
+    if len(uid_columns) < 2 or int(uid_columns[1]) != identity.uid:
+        problems.append(f"the workload is not the uid it was given: {host_view.get('uid')}")
+    if len(gid_columns) < 2 or int(gid_columns[1]) != identity.gid:
+        problems.append(f"the workload is not the gid it was given: {host_view.get('gid')}")
     # The CONTROL is part of the claim, not a decoration: the refusal
     # of the workload means something only if the same program, under
     # the same identity, DOES elevate without no_new_privs.  A control
@@ -507,13 +536,13 @@ def scenario_privilege(
             # this host really do hand a capability to a program of
             # this identity, and a refusal that is measured against
             # nothing is a refusal of nothing.
-            identity = variants.get("identity") or {}
+            identity_variant = variants.get("identity") or {}
             expect = bool(capability_control.get("expect_elevation"))
-            if bool(identity.get("any_elevation")) != expect:
+            if bool(identity_variant.get("any_elevation")) != expect:
                 problems.append(
                     "the control of the file capabilities did not elevate as it "
                     f"was expected to (expected {expect}, measured "
-                    f"{bool(identity.get('any_elevation'))})"
+                    f"{bool(identity_variant.get('any_elevation'))})"
                 )
             # And the two controls that hold ONE of the two protections
             # of the workload must NOT elevate: the refusal of the

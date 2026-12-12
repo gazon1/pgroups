@@ -54,122 +54,24 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   SIGKILLed, the measurement names the cleanup owner: the manager of the
   unit, systemd, under the `KillMode=control-group` of the unit. Eight
   injected partial failures all failed CLOSED with nothing left behind.
-  A SECOND REVIEW ROUND tightened the proof further, and the changes are
-  part of the measurement: every scenario now REQUIRES the evidence of the
-  workload (a scenario without the report of the workload is FAILED, not OK),
-  the INHERITABLE set of capabilities is checked along with the other four,
-  the writes to `cgroup.kill` are counted (one write stopped a populated
-  cgroup), the injected faults NAME themselves so that a test can tell one
-  fault from another, the installer refuses a workload account that is
-  shared instead of dedicated, and the test suite refuses the summary of an
-  earlier run instead of believing it.
-  A THIRD REVIEW ROUND turned three more claims into measurements, and the
-  changes are part of the measurement: the identity of the child is now
-  checked by the HOST out of `/proc/<pid>/status` and the check happens
-  BEFORE the gate that releases the program is opened (the report of the
-  child is a claim, and the kernel has its own word about the same
-  process); the cleanup proves that the child is gone AND reaped, because a
-  corpse that was not reaped is still a child and still a duty; the state
-  of a process is read in THREE states - alive, gone and unknown - so that
-  an unreadable `/proc` can no longer pass for a corpse; the MEMBERSHIP of
-  every child cgroup is read out of `cgroup.procs`, so that "the manager
-  did not touch the subtree" is a claim about the processes and not about
-  the names; `cgroup.subtree_control` is READ and asked to be empty, as the
-  issue says; the descriptors of the bootstrap child are measured on the
-  host instead of being claimed in prose; and the `--unit` argument -
-  parsed and then ignored - is gone, because the unit is part of the
-  experiment.
-  A FOURTH REVIEW ROUND found ten more, and they were fixed the same way:
-  the readings that FAIL now fail closed (the members of a cgroup, the
-  target of a descriptor, the state of a process), a close that failed is
-  fatal for the bootstrap except for `EBADF`, the state of a process is
-  read in four states - alive, zombie, gone and unknown - so that neither a
-  zombie nor an unreadable `/proc` passes for a corpse, the crash waits
-  until the entry of the workload is GONE from `/proc`, the driver asks
-  systemd whether its own unit is still running and fails when it is, the
-  EFFECTIVE `KillMode` of the unit is checked and a unit that does not say
-  `control-group` is refused, and the count of the tests in the README is
-  the count of the suite.
-  A FIFTH ROUND found the same kind of number drifting again: the README
-  named eighteen tests that need a root host, and the suite had twenty of
-  them.  A number in a prose is a number that nobody checks, so the count
-  is now COUNTED OUT of the suite itself by a test - the tests that ask for
-  the `measured` fixture are the tests that need a root host - and the
-  README names them.
-  A SIXTH ROUND found eight more, and they were fixed the same way: the
-  verdict of the crash asks the state of the UNIT and fails closed on a
-  timeout, it compares the two readings of the MEMBERSHIP of the subtree
-  instead of writing both down and comparing neither, and it asks EVERY
-  process of the workload and not only its leader; the cleanup of the
-  bootstrap child says "gone" only when the reap of the direct child was
-  CONFIRMED; the readings of the events of a cgroup and of the cgroup of a
-  process fail closed instead of answering "nothing"; the driver refuses
-  to overwrite a unit of somebody else in `/etc/systemd/system`; and the
-  number of the setuid-root binaries of the README is read out of the
-  README and compared with the list that the run measured.
-  A SEVENTH ROUND found nine more, and they were fixed the same way: the
-  workload cgroup and the sibling cgroup are REGISTERED before they are
-  created, so that a failure of the `mkdir` is a failure the cleanup can
-  account for; the removal of the cgroups tells the three answers apart -
-  removed, already gone, and LEFT; the cleanup of the child says whether the
-  kill was written or what error stopped it; the driver recognizes its own
-  unit by its marker OR by the line that declares it, and it writes the unit
-  ATOMICALLY and refuses a target that is a symlink; the setuid programs of
-  the host are no longer nine NAMES in the source of the workload but a SCAN
-  of the directories of the programs, and the FILE CAPABILITIES are read out
-  of the xattr of the kernel and executed and measured the same way; and the
-  reading of the descriptors of the workload fails closed instead of
-  answering "no descriptors" when it could not read them.  The credentials
-  of a child are read where they survive the exit - the zombie of the child
-  holds the credentials of the process that exited - so that a program that
-  is gone within a millisecond cannot be missed by a sampler that sleeps
-  between its samples.
-  An EIGHTH ROUND found eight more, and they were fixed the same way: the
-  observation of a child no longer WAITS FOR EVER (the wait for the exit
-  is a non-blocking wait with a deadline, and the reap is non-blocking as
-  well), and a child that did NOT exit is not an answer of the kernel any
-  more - it says `process-did-not-exit` and measures nothing; the
-  evidence of the cleanup is collected in ONE place, every reading of it
-  is attempted, a reading that failed is an error and not an empty cgroup,
-  the cgroup is removed only on COMPLETE evidence, and the cleanup does
-  not raise, so that an error of the cleanup cannot take the reason of the
-  failure with it; the reason of the cleanup is built out of the
-  independent facts - the workload was empty, the child was gone, the child
-  was reaped, the cgroup was removed, the evidence was complete - and it
-  names the part that is not proven; the flag that keeps the two
-  descriptors of the protocol out of the program is SET and CHECKED, and a
-  bootstrap that cannot guarantee it refuses to run the program; the
-  identification of the pipes of the protocol fails closed, and BOTH of
-  them have to be identified before the bootstrap is started at all; the
-  unit of the experiment is a TRANSACTION - it is started, it is measured,
-  it is stopped, and the stop is VERIFIED - and a unit whose state cannot
-  be confirmed ends the experiment there instead of letting the next
-  scenario run on top of it; and the scan of the privileged programs says
-  WHICH DIRECTORIES it walked, because six directories are not the whole
-  host and the scan is an extra piece of evidence and not the mechanism
-  that forbids the elevation.  The manual drop and `setpriv` are MEASURED
-  against each other on the host of the run, field by field, and the manual
-  drop stays: a replacement of a mechanism that works needs a measurement,
-  and the measurement is in the record of the privilege scenario.
-  And the refusal of the workload is told apart from a BROKEN PROBE: the
-  errno of an exec that did not happen is written down in a form that a
-  reader cannot misparse and is read back, a REFUSAL of the kernel is a
-  MEASURED answer (the kernel does not execute a program whose file
-  capabilities the bounding set does not hold, so nothing was gained and
-  not even the run of the program), and a probe that measured NOTHING says
-  so in the record instead of passing for a refusal. The control of the
-  file capabilities is a MATRIX of three variants - the identity, which
-  must elevate; the identity with `no_new_privs`, which must not; and the
-  identity with an EMPTY bounding set, which the kernel must refuse - and
-  the control drops the bounding set in the order of the bootstrap of the
-  workload, because the drop empties the capability sets on its way: a
-  `setgroups(2)` after it failed with `EPERM`, the child died while it
-  was still root, and the record read that dead child as a privilege that
-  was GAINED.
+  Every scenario REQUIRES the evidence of the workload: a scenario
+  without the report of the workload is FAILED, not OK.  Every reading
+  that fails fails CLOSED, and an unknown is never read as an absence.
+  The unit of the experiment is a TRANSACTION - it is started, it is
+  measured, it is stopped, and the stop is VERIFIED - and a unit whose
+  state cannot be confirmed ends the experiment there instead of
+  letting the next scenario run on top of it.  The probe of a program
+  is bounded by ONE deadline that covers the child and its pipes
+  together, and a probe that could not read its evidence whole is not
+  a measurement.  The manual drop of the credentials and `setpriv` are
+  MEASURED against each other on the host of the run, field by field,
+  and the manual drop stays.
   Nothing in `src/process_kit` changed, and the experiment does NOT claim
   that a cgroup isolates two workloads from one another: it is a membership
-  and a termination boundary. The measurements, the host matrix, the
-  attack surface and the limits are in `experiments/host_root/README.md`.
+  and a termination boundary.  The measurements, the host matrix, the
+  attack surface and the limits are in `experiments/host_root/README.md`,
+  and the history of the review rounds that shaped the experiment is in
+  `experiments/host_root/DEVELOPMENT.md`.
 
 ## [0.3.0] - 2026-12-11
 

@@ -39,6 +39,7 @@ sys.path.insert(0, str(HERE))
 import bootstrap  # noqa: E402
 import driver  # noqa: E402
 import host  # noqa: E402
+import scenarios  # noqa: E402
 import supervisor as sup  # noqa: E402
 import workload  # noqa: E402
 
@@ -270,6 +271,459 @@ def test_a_child_that_could_not_exec_says_so() -> None:
     assert observed.exec_failed is True, observed
 
 
+def test_a_probe_of_a_child_that_holds_the_pipe_open_is_bounded() -> None:
+    """A child that does not close its pipe cannot hold the probe.
+
+    The pipe of the error of the child is read to its end, and a child
+    that hangs and holds the write end of that pipe open would hold
+    the reader for ever.  The read is bounded, the deadline is the
+    deadline of the WHOLE probe, and a probe that could not read its
+    evidence to the end is not a measurement.
+    """
+
+    err_r, err_w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(err_r)
+        # The child holds the write end of the pipe open and does not
+        # exit: the read of the pipe has to give up on its own.
+        time.sleep(30.0)
+        os._exit(0)
+    os.close(err_w)
+    try:
+        started = time.monotonic()
+        outcome = workload.observe_probe(pid, err_r, None, workload.probe_deadline(0.3))
+        elapsed = time.monotonic() - started
+        assert elapsed < 10.0, elapsed
+        assert outcome.pipes_complete is False, outcome
+        assert outcome.complete is False, outcome
+    finally:
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
+        with contextlib.suppress(OSError):
+            os.waitpid(pid, 0)
+        os.close(err_r)
+
+
+def test_a_probe_of_a_child_that_hangs_before_the_exec_is_bounded() -> None:
+    """A child that hangs before its exec cannot hold the probe.
+
+    The child writes nothing and hangs, and the pipes it holds open
+    are read until the deadline passes.  The child is then killed, and
+    the kill is checked: a kill that could not be sent is a kill that
+    was not sent, and the record says so.
+    """
+
+    err_r, err_w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(err_r)
+        time.sleep(30.0)
+        os._exit(0)
+    os.close(err_w)
+    try:
+        started = time.monotonic()
+        outcome = workload.observe_probe(pid, err_r, None, workload.probe_deadline(0.3))
+        elapsed = time.monotonic() - started
+        assert elapsed < 10.0, elapsed
+        assert outcome.complete is False, outcome
+        assert outcome.error_text == "", outcome
+    finally:
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
+        with contextlib.suppress(OSError):
+            os.waitpid(pid, 0)
+        os.close(err_r)
+
+
+def test_a_kill_that_could_not_be_sent_is_not_a_kill_that_was_sent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A kill that failed is said, and the child is not claimed dead.
+
+    A child in a state of the kernel that SIGKILL does not end is a
+    child that is still there, and a kill that could not be sent is
+    not a kill that was sent.  The error is in the record, and the
+    child that is left over is the duty of the supervisor and of the
+    cgroup.
+    """
+
+    pid = os.fork()
+    if pid == 0:
+        time.sleep(30.0)
+        os._exit(0)
+
+    def broken(fd: int, sig: int) -> None:
+        raise OSError(1, "the signal could not be sent")
+
+    try:
+        monkeypatch.setattr(os, "kill", broken)
+        observed = workload.observe_child(pid, deadline=0.2)
+    finally:
+        monkeypatch.undo()
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
+        with contextlib.suppress(OSError):
+            os.waitpid(pid, 0)
+    assert observed.killed_by_the_probe is False, observed
+    assert observed.kill_error, observed
+    assert observed.did_not_exit is True, observed
+
+
+def test_a_probe_of_a_fast_program_is_complete() -> None:
+    """The ordinary case is measured, and it is measured whole.
+
+    A program that runs and exits at once is the case the experiment
+    measures every day: the pipes are at their end, the child exited,
+    and the probe is complete.
+    """
+
+    answer = workload._exec_probe("/bin/true")
+    assert answer["pipes_complete"] is True, answer
+    assert answer["probe_complete"] is True, answer
+    assert answer["did_not_exit"] is False, answer
+    assert answer["measured"] is True, answer
+    assert answer["elevated"] is False, answer
+
+
+def test_a_probe_of_a_program_that_cannot_be_execed_says_the_errno() -> None:
+    """A program that could not be execed is a refusal, and it says so.
+
+    The errno of the exec that did not happen is in the record, and a
+    refusal of the kernel is a MEASURED answer and not a broken
+    probe.
+    """
+
+    answer = workload._exec_probe("/bin/this-program-is-not-there")
+    assert answer["exec_failed"] is True, answer
+    assert answer["exec_errno"] == errno.ENOENT, answer
+    assert answer["exec_error"], answer
+    assert answer["measured"] is False, answer
+
+
+def _the_privilege_scenario(
+    monkeypatch: pytest.MonkeyPatch,
+    report: dict[str, object],
+    host_view: dict[str, str] | None = None,
+) -> dict[str, object]:
+    """The privilege scenario, with everything around it faked.
+
+    The scenario is what produces the verdict, and the test that
+    reads the report is only a second pair of eyes: the scenario is
+    exercised here with the report of the workload replaced, so that
+    the verdict of the SCENARIO is the thing under test.
+    """
+
+    def fake_launch_and_stop(supervisor, argv, observe=None, after_stop=None):
+        launch = sup.Launch(pid=os.getpid(), cgroup=Path("/"), identity={})
+        observed = observe(launch) if observe is not None else {}
+        return {"observed": observed, "state": "OK"}
+
+    monkeypatch.setattr(scenarios, "scratch_for", lambda identity: Path("/tmp"))
+    monkeypatch.setattr(scenarios, "_launch_and_stop", fake_launch_and_stop)
+    monkeypatch.setattr(scenarios, "_wait_for", lambda path, timeout=0.0: None)
+    monkeypatch.setattr(scenarios, "_read_report", lambda path: (report, []))
+    monkeypatch.setattr(
+        scenarios.sup, "setpriv_parity", lambda *args, **kwargs: {"available": False}
+    )
+    view = host_view or {
+        "Uid": "1000 1000 1000 1000",
+        "Gid": "1000 1000 1000 1000",
+        "CapEff": "0000000000000000",
+        "CapBnd": "0000000000000000",
+        "NoNewPrivs": "1",
+    }
+    monkeypatch.setattr(scenarios.sup, "process_status", lambda pid: view)
+    supervisor = sup.Supervisor(host.WorkloadIdentity(uid=1000, gid=1000), "poc-supervisor.service")
+    # The controls look GOOD here, so that the only problem of the
+    # scenario is the one under test: a scenario that fails for
+    # another reason proves nothing about the setuid(0) verdict.
+    monkeypatch.setattr(
+        supervisor,
+        "control_setuid_probe",
+        lambda deadline=1.0: {"attempts": [{"elevated": True}], "any_elevation": True},
+    )
+    monkeypatch.setattr(
+        supervisor,
+        "control_capability_probe",
+        lambda deadline=1.0: {"variants": [], "expect_elevation": False},
+    )
+    return scenarios.scenario_privilege(
+        supervisor, host.WorkloadIdentity(uid=1000, gid=1000), "poc-supervisor.service"
+    )
+
+
+def _the_report_of_a_workload_that_was_refused() -> dict[str, object]:
+    """The report of a workload that tried everything and got nothing."""
+
+    return {
+        "attempts": [{"path": "/usr/bin/su", "elevated": False, "measured": True}],
+        "any_elevation": False,
+        "any_unmeasured": False,
+        "setuid_call": {
+            "call": "setuid(0)",
+            "succeeded": False,
+            "errno": errno.EPERM,
+            "error": "Operation not permitted",
+            "permission": True,
+        },
+    }
+
+
+def test_a_scenario_that_measured_a_refused_setuid_is_ok(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The ordinary case: the workload was refused, and the scenario says so."""
+
+    record = _the_privilege_scenario(monkeypatch, _the_report_of_a_workload_that_was_refused())
+    assert record["state"] == "OK", record
+
+
+def test_a_scenario_that_measured_a_successful_setuid_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A setuid(0) that succeeded fails the scenario, and not the test alone.
+
+    The test of the report checks the same thing, but the scenario is
+    the thing that produces the verdict: a scenario that reported OK
+    while the workload had got root back would be a scenario that
+    measured nothing.
+    """
+
+    report = _the_report_of_a_workload_that_was_refused()
+    report["setuid_call"] = {
+        "call": "setuid(0)",
+        "succeeded": True,
+        "errno": 0,
+        "error": "",
+    }
+    record = _the_privilege_scenario(monkeypatch, report)
+    assert record["state"] == "FAILED", record
+    problems = " ".join(str(problem) for problem in record["problems"])
+    assert "setuid(0) unexpectedly succeeded" in problems, record
+
+
+def test_a_scenario_that_measured_a_setuid_refused_with_another_errno_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A refusal that is not EPERM is a refusal that was not measured.
+
+    The kernel refuses setuid(0) with EPERM, and a refusal with
+    another errno is a different thing: the scenario has to say that
+    it does not know what the kernel said.
+    """
+
+    report = _the_report_of_a_workload_that_was_refused()
+    report["setuid_call"] = {
+        "call": "setuid(0)",
+        "succeeded": False,
+        "errno": errno.EINVAL,
+        "error": "Invalid argument",
+    }
+    record = _the_privilege_scenario(monkeypatch, report)
+    assert record["state"] == "FAILED", record
+    problems = " ".join(str(problem) for problem in record["problems"])
+    assert "not refused with EPERM" in problems, record
+
+
+def test_a_scenario_without_the_result_of_the_setuid_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A missing result is not a refusal that was measured."""
+
+    report = _the_report_of_a_workload_that_was_refused()
+    del report["setuid_call"]
+    record = _the_privilege_scenario(monkeypatch, report)
+    assert record["state"] == "FAILED", record
+    problems = " ".join(str(problem) for problem in record["problems"])
+    assert "the result of setuid(0) is missing" in problems, record
+
+
+def test_a_scenario_whose_workload_changed_its_identity_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A workload that is not the identity it was given fails the scenario.
+
+    The workload must still be the identity it was given at the end
+    of the scenario: a workload that changed its own identity while
+    it tried to get root back has changed the very thing the
+    experiment measures.
+    """
+
+    record = _the_privilege_scenario(
+        monkeypatch,
+        _the_report_of_a_workload_that_was_refused(),
+        {
+            "Uid": "0 0 0 0",
+            "Gid": "0 0 0 0",
+            "CapEff": "0000000000000000",
+            "CapBnd": "0000000000000000",
+            "NoNewPrivs": "1",
+        },
+    )
+    assert record["state"] == "FAILED", record
+    problems = " ".join(str(problem) for problem in record["problems"])
+    assert "not the uid it was given" in problems, record
+
+
+def _the_state_of_the_unit(
+    monkeypatch: pytest.MonkeyPatch, answer: str, code: int = 0
+) -> dict[str, object]:
+    """The state of the unit, as a manager that answers what it is told to."""
+
+    def fake_run(argv: list[str], timeout: float = 60.0) -> tuple[int, str, str]:
+        return code, answer, "" if code == 0 else "the manager could not be asked"
+
+    monkeypatch.setattr(driver, "_run", fake_run)
+    return driver.unit_active_state()
+
+
+def test_a_unit_that_is_inactive_is_stopped(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The state that says the unit is not running."""
+
+    found = _the_state_of_the_unit(monkeypatch, "ActiveState=inactive\nSubState=dead\n")
+    assert found["verdict"] == "stopped", found
+    assert found["active_state"] == "inactive", found
+
+
+def test_a_unit_that_failed_is_stopped(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A unit that failed is not running."""
+
+    found = _the_state_of_the_unit(monkeypatch, "ActiveState=failed\nSubState=failed\n")
+    assert found["verdict"] == "stopped", found
+
+
+def test_a_unit_that_is_active_is_running(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The states that say the unit is still there."""
+
+    for state in ("active", "activating", "deactivating", "reloading"):
+        found = _the_state_of_the_unit(monkeypatch, f"ActiveState={state}\nSubState=running\n")
+        assert found["verdict"] == "running", found
+
+
+def test_a_manager_that_could_not_be_asked_is_not_a_stopped_unit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An error of the manager is not a proof that the unit is stopped."""
+
+    found = _the_state_of_the_unit(monkeypatch, "", 1)
+    assert found["verdict"] == "unknown", found
+    assert found["exit_code"] == 1, found
+    assert found["stderr"], found
+
+
+def test_a_manager_that_said_nothing_is_not_a_stopped_unit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An empty answer is not a proof that the unit is stopped."""
+
+    found = _the_state_of_the_unit(monkeypatch, "")
+    assert found["verdict"] == "unknown", found
+
+
+def test_a_state_that_is_not_known_is_not_a_stopped_unit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A state the driver does not know is an unknown, and not a success."""
+
+    found = _the_state_of_the_unit(monkeypatch, "ActiveState=something-else\n")
+    assert found["verdict"] == "unknown", found
+
+
+def _the_driver_with_a_manager_that_answers(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, answer: str, code: int = 0
+) -> dict[str, object]:
+    """The driver, with a systemctl that answers what it is told to."""
+
+    def fake_run(argv: list[str], timeout: float = 60.0) -> tuple[int, str, str]:
+        if "show" in argv and "ActiveState" in argv:
+            return code, answer, "" if code == 0 else "the manager could not be asked"
+        if "show" in argv:
+            return 0, "ActiveState=inactive\n", ""
+        return 0, "", ""
+
+    monkeypatch.setattr(driver, "_run", fake_run)
+    monkeypatch.setattr(driver, "RESULTS", tmp_path / "results.jsonl")
+    monkeypatch.setattr(driver, "ENV_FILE", tmp_path / "poc-supervisor.env")
+    monkeypatch.setattr(
+        driver,
+        "run_scenario",
+        lambda scenario, uid, gid, fault="": {
+            "scenario": scenario,
+            "state": "OK",
+            "facts": {},
+            "absent": [],
+            "broken": [],
+            "problems": [],
+        },
+    )
+    monkeypatch.setattr(driver, "crash_scenario", lambda uid, gid: {"state": "OK"})
+    summary_path = tmp_path / "summary.json"
+    driver.main(
+        [
+            "--uid",
+            "1000",
+            "--gid",
+            "1000",
+            "--summary",
+            str(summary_path),
+            "--skip-crash",
+            "--skip-faults",
+        ]
+    )
+    return json.loads(summary_path.read_text())
+
+
+def test_a_shutdown_that_was_proven_is_ok(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A unit that the manager says is inactive is a proven shutdown."""
+
+    summary = _the_driver_with_a_manager_that_answers(
+        monkeypatch, tmp_path, "ActiveState=inactive\nSubState=dead\n"
+    )
+    assert summary["unit_shutdown"]["proven"] is True, summary
+    assert summary["states"]["shutdown"] == "OK", summary
+
+
+def test_a_shutdown_that_was_not_proven_fails_the_experiment(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A manager that could not be asked fails the shutdown.
+
+    This is the case the old code read as a clean shutdown: the
+    command failed, and the empty answer was read as a unit that was
+    not running.  An unknown state is a failed shutdown.
+    """
+
+    summary = _the_driver_with_a_manager_that_answers(monkeypatch, tmp_path, "", 1)
+    assert summary["unit_shutdown"]["proven"] is False, summary
+    assert summary["states"]["shutdown"] == "FAILED", summary
+    assert summary["unit_shutdown"]["verdict"] == "unknown", summary
+
+
+def test_the_read_of_a_pipe_that_cannot_be_read_is_not_a_reading() -> None:
+    """A pipe that cannot be read is not a pipe that said nothing.
+
+    The reading of the pipe failed, and the evidence of the probe is
+    not complete: a probe whose evidence is not complete is not a
+    measurement, and it says so instead of being read as a refusal.
+    """
+
+    err_r, err_w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(err_r)
+        os._exit(0)
+    os.close(err_w)
+    try:
+        os.close(err_r)
+        outcome = workload.observe_probe(pid, err_r, None, workload.probe_deadline(1.0))
+    finally:
+        with contextlib.suppress(OSError):
+            os.waitpid(pid, 0)
+    assert outcome.pipes_complete is False, outcome
+    assert outcome.complete is False, outcome
+
+
 def test_a_child_that_does_not_exit_is_not_a_measurement() -> None:
     """A child that did not exit says nothing about an exec.
 
@@ -326,6 +780,60 @@ def test_the_observation_of_a_child_never_waits_for_ever() -> None:
             os.kill(pid, signal.SIGKILL)
         with contextlib.suppress(OSError):
             os.waitpid(pid, 0)
+
+
+def test_a_child_of_a_probe_is_owned_by_the_supervisor() -> None:
+    """A probe that leaves a child behind leaves a duty behind too.
+
+    A child of a probe is a child of the SUPERVISOR, and a root
+    process that nobody owns is a process that stays behind.  The
+    supervisor registers the child of every probe, and the cleanup
+    kills and reaps it, and a child that could not be stopped is
+    said.
+    """
+
+    supervisor = sup.Supervisor(host.WorkloadIdentity(uid=1000, gid=1000), "poc-supervisor.service")
+    pid = os.fork()
+    if pid == 0:
+        time.sleep(30.0)
+        os._exit(0)
+    supervisor.probe_children.append(pid)
+    report = supervisor._stop_the_probe_children()
+    assert report["left"] == 0, report
+    assert report["proven"] is True, report
+    assert supervisor.probe_children == [], supervisor.probe_children
+
+
+def test_a_cleanup_that_left_a_child_of_a_probe_is_not_proven(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A leftover child of a probe is a cleanup that was not proven.
+
+    The cleanup is proven when EVERY part of it is proven, and a child
+    of a probe that is still there is a part that is not.
+    """
+
+    directory = tmp_path / "empty"
+    directory.mkdir(parents=True, exist_ok=True)
+    supervisor = sup.Supervisor(host.WorkloadIdentity(uid=1000, gid=1000), "poc-supervisor.service")
+    supervisor.workload_cgroup = directory
+    monkeypatch.setattr(sup.os, "rmdir", lambda path: None)
+    monkeypatch.setattr(sup, "cgroup_events", lambda directory: {"populated": "0"})
+    monkeypatch.setattr(sup, "cgroup_procs", lambda directory: [])
+    monkeypatch.setattr(
+        sup.Supervisor,
+        "_stop_the_child",
+        lambda self: {"alive": False, "state": "gone", "reaped": {"reaped": True}},
+    )
+    monkeypatch.setattr(
+        sup.Supervisor,
+        "_stop_the_probe_children",
+        lambda self: {"children": [], "left": 1, "proven": False},
+    )
+    report = supervisor.cleanup()
+    assert report["proven"] is False, report
+    assert report["facts"]["probe_children_gone"] is False, report
+    assert "children of the probes" in report["reason"], report
 
 
 def test_the_cleanup_survives_a_failure_of_every_reading(tmp_path: Path) -> None:

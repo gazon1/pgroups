@@ -30,7 +30,6 @@ import contextlib
 import errno
 import json
 import os
-import select
 import shutil
 import signal
 import stat
@@ -409,6 +408,8 @@ def cleanup_reason(facts: dict[str, object], errors: list[str]) -> str:
         parts.append("the bootstrap child was not proven reaped")
     if not facts.get("cgroup_removed"):
         parts.append("the workload cgroup was not removed")
+    if not facts.get("probe_children_gone"):
+        parts.append("the children of the probes were not proven gone")
     if errors:
         parts.append("the errors are: " + "; ".join(errors))
     if not parts:
@@ -538,6 +539,14 @@ class Supervisor:
         self.steps: list[dict[str, object]] = []
         self._protocol_inodes: set[str] = set()
         """The inodes of the pipes of the protocol, read while they are open."""
+        self.probe_children: list[int] = []
+        """The children of the probes, and the duty they leave behind.
+
+        A probe forks a child, and a child that did not exit is a
+        child of the supervisor.  The supervisor owns it: it is
+        killed and reaped with the rest of the cleanup, and a child
+        that nobody owns would be a root process left behind.
+        """
 
     # -- the steps of the experiment -----------------------------------
 
@@ -1156,44 +1165,6 @@ class Supervisor:
             "any_elevation": variants[0]["any_elevation"],
         }
 
-    def _read_baseline(self, fd: int, deadline: float) -> dict[str, int]:
-        """The state the child had BEFORE its exec, as the child wrote it.
-
-        The state after an exec is only worth something against the
-        state before it, and the state before it belongs to the child:
-        the child drops to the identity and writes the state it has
-        down before it execs.
-        """
-
-        empty = {
-            "effective_uid": -1,
-            "cap_effective": 0,
-            "cap_permitted": 0,
-            "cap_bounding": 0,
-            "no_new_privs": 0,
-        }
-        try:
-            ready, _, _ = select.select([fd], [], [], deadline)
-        except (OSError, ValueError):
-            return empty
-        if not ready:
-            return empty
-        try:
-            data = os.read(fd, 4096)
-        except OSError:
-            return empty
-        try:
-            baseline = json.loads(data.decode("utf-8"))
-        except ValueError:
-            return empty
-        return {
-            "effective_uid": int(baseline.get("effective_uid", -1)),
-            "cap_effective": int(baseline.get("cap_effective", 0)),
-            "cap_permitted": int(baseline.get("cap_permitted", 0)),
-            "cap_bounding": int(baseline.get("cap_bounding", 0)),
-            "no_new_privs": int(baseline.get("no_new_privs", 0)),
-        }
-
     def _control_exec_probe(
         self,
         binary: str,
@@ -1211,6 +1182,11 @@ class Supervisor:
 
         read_fd, write_fd = os.pipe()
         err_r, err_w = os.pipe()
+        # ONE deadline for the WHOLE probe: the pipes and the child.
+        # It is taken BEFORE the fork, so that the fork and the setup
+        # of the child are part of the budget of the probe and not
+        # something that is added to it.
+        end = workload.probe_deadline(deadline)
         pid = os.fork()
         if pid == 0:
             try:
@@ -1272,15 +1248,23 @@ class Supervisor:
             os._exit(workload.EXEC_FAILED)
         os.close(write_fd)
         os.close(err_w)
-        error = workload.read_pipe_text(err_r)
-        os.close(err_r)
-        baseline = self._read_baseline(read_fd, deadline)
-        observed = workload.observe_child(pid, deadline)
+        # The child of the probe is a child of the SUPERVISOR, and a
+        # child that did not exit is a duty the supervisor owns: it
+        # is registered here, and the cleanup kills and reaps it.
+        self.probe_children.append(pid)
+        outcome = workload.observe_probe(pid, err_r, read_fd, end)
+        error = outcome.error_text
+        baseline = outcome.baseline
+        observed = outcome.observed
         # The errno of the exec that did not happen belongs to the
         # observation: the kernel refuses a program whose file
         # capabilities the bounding set does not hold with EPERM, and
         # that refusal is an ANSWER, not a broken probe.
         observed = replace(observed, exec_errno=workload.errno_of(error))
+        # The descriptors of the parent are closed AFTER the evidence
+        # has been collected: closing them earlier throws the
+        # evidence away.
+        os.close(err_r)
         os.close(read_fd)
         effective = [int(columns[1]) for columns in observed.uid_columns_seen if len(columns) >= 2]
         if len(observed.final_uid_columns) >= 2:
@@ -1294,6 +1278,11 @@ class Supervisor:
             "exec_errno": observed.exec_errno,
             "exit_status": observed.exit_status,
             "status_read": observed.status_read,
+            "did_not_exit": observed.did_not_exit,
+            "kill_error": observed.kill_error,
+            "pipes_complete": outcome.pipes_complete,
+            "baseline_complete": outcome.baseline_complete,
+            "probe_complete": outcome.complete,
             "baseline": baseline,
             "no_new_privs": no_new_privs,
             "empty_bounding_set": empty_bounding,
@@ -1466,6 +1455,11 @@ class Supervisor:
         """
 
         report: dict[str, object] = {"performed": False, "proven": False}
+        # The children of the probes are the duty of the supervisor
+        # too: a probe that could not kill its child leaves a root
+        # process behind, and the cleanup is where it is taken care
+        # of.
+        report["probe_children"] = self._stop_the_probe_children()
         directory = self.workload_cgroup
         if directory is None or not directory.is_dir():
             # No cgroup was made, so there is no subtree to clean up.
@@ -1476,7 +1470,8 @@ class Supervisor:
             # a cleanup that cannot prove that says so.
             report["child"] = self._stop_the_child()
             gone = _child_is_gone(report["child"])
-            report["proven"] = gone
+            probes_gone = bool(report["probe_children"].get("proven"))
+            report["proven"] = gone and probes_gone
             report["facts"] = {
                 "workload_empty": True,
                 "bootstrap_child_gone": gone,
@@ -1487,6 +1482,7 @@ class Supervisor:
                 ),
                 "cgroup_removed": True,
                 "evidence_complete": True,
+                "probe_children_gone": probes_gone,
             }
             report["reason"] = (
                 "there was no workload cgroup to clean up: it was never created, "
@@ -1554,13 +1550,15 @@ class Supervisor:
         # The cleanup is proven only when EVERY part of it is proven:
         # the evidence was complete, the cgroup was empty, the child
         # was gone AND reaped, and the cgroup was removed.
-        report["proven"] = empty and not errors and child_gone and removed
+        probes_gone = bool(report["probe_children"].get("proven"))
+        report["proven"] = empty and not errors and child_gone and removed and probes_gone
         report["facts"] = {
             "workload_empty": bool(empty),
             "bootstrap_child_gone": child_gone,
             "bootstrap_child_reaped": child_reaped,
             "cgroup_removed": removed,
             "evidence_complete": complete,
+            "probe_children_gone": probes_gone,
         }
         report["reason"] = cleanup_reason(report["facts"], errors)
         return report
@@ -1589,9 +1587,65 @@ class Supervisor:
                     "bootstrap_child_reaped": False,
                     "cgroup_removed": False,
                     "evidence_complete": False,
+                    "probe_children_gone": False,
                 },
                 "reason": f"the cleanup could not be carried out: {exc}",
             }
+
+    def _stop_the_probe_children(self) -> dict[str, object]:
+        """Stop the children of the probes, and say what happened.
+
+        A probe forks a child, and a child that did not exit is a
+        child of the SUPERVISOR: it is a root process that nobody owns
+        if the supervisor does not take it.  The kill is CHECKED, the
+        corpse is reaped, and a child that could not be stopped is
+        said, because a duty that was not done is not a duty that was
+        done.
+        """
+
+        stopped: list[dict[str, object]] = []
+        for pid in list(self.probe_children):
+            state = _process_state(pid)
+            if state == "alive":
+                killed = True
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError as exc:
+                    killed = False
+                    stopped.append(
+                        {"pid": pid, "killed": False, "error": repr(exc), "state": state}
+                    )
+                    continue
+            else:
+                killed = False
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                state = _process_state(pid)
+                if state in ("gone", "zombie"):
+                    break
+                time.sleep(0.02)
+            reaped = self.reap(pid)
+            stopped.append(
+                {
+                    "pid": pid,
+                    "killed": killed,
+                    "state": state,
+                    "reaped": reaped,
+                    "gone": state in ("gone", "zombie") and bool(reaped.get("reaped")),
+                }
+            )
+        self.probe_children = []
+        left = [entry for entry in stopped if not entry.get("gone")]
+        return {
+            "children": stopped,
+            "left": len(left),
+            "proven": not left,
+            "reason": (
+                "every child of the probes was killed and reaped"
+                if not left
+                else f"{len(left)} children of the probes were left behind"
+            ),
+        }
 
     def _stop_the_child(self) -> dict[str, object]:
         """Stop the bootstrap child, if there is one, and say what happened.
