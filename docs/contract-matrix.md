@@ -85,14 +85,30 @@ checker does check about the collection is the SETTINGS of each consumer,
 read at its pinned commit: a consumer that does NOT collect a file, a class
 or a function the matrix names is refused, so the names of the map are
 names that consumer collects under the rules it set for itself. The
-settings are read from the root `pyproject.toml` of the
-consumer, which is the file pytest reads when there is no `pytest.ini`
-beside it: neither of the two consumers has a `pytest.ini`, a `tox.ini` or
-a `setup.cfg` at its root, and the check FAILS when one of them appears.
-Those three files are asked for with the SAME machinery, the SAME retry
-policy and the SAME budget as the test files of the consumer: their
-absence is an answer and not a failure, and an error while asking for
-them is a failure and not an absence.
+settings are read from the file PYTEST reads at the root of the consumer.
+pytest reads ONE such file: the first of `pytest.toml`, `.pytest.toml`,
+`pytest.ini`, `.pytest.ini`, `pyproject.toml`, `tox.ini` and
+`setup.cfg` that MATCHES, in that order, and the files beside it are not
+read at all - pytest never merges two configuration files. A file that
+matches is a file the checker reads, and a configuration the checker
+cannot read faithfully - a setting of a shape pytest itself refuses - is a
+FAILURE and not a set of defaults. A file that does NOT match - a
+`tox.ini` without a `[pytest]` section, a `setup.cfg` without a
+`[tool:pytest]` section - is a file pytest ignores, and not a reason to
+refuse.
+
+THE VERSION OF PYTEST MATTERS. pytest 9 added `pytest.toml` and
+`.pytest.toml`, and the native `[tool.pytest]` table of a
+`pyproject.toml` beside the `[tool.pytest.ini_options]` of pytest 6, and
+a pytest before 9 does not read them at all. The checker reads the range
+of the pytest a consumer may be using from the dependency metadata of that
+consumer, and a configuration that depends on a version the checker cannot
+know is a FAILURE and not a guess.
+
+Every one of those seven files is asked for with the SAME machinery, the
+SAME retry policy and the SAME budget as the test files of the consumer:
+their absence is an answer and not a failure, and an error while asking
+for them is a failure and not an absence.
 
 The checker is STRICT, and it fails where it cannot answer. A row that is
 malformed is refused and not dropped, a reference that is twice in one cell
@@ -141,17 +157,20 @@ server is a gate that answers wrongly.
   server, and not that there is no server. An error the checker does not
   know is a failure too, because a gate that does not know what happened
   may not skip. An HTTP answer is never a skip either.
-- A file that MAY NOT BE THERE - a `pytest.ini`, a `tox.ini`, a
-  `setup.cfg` at the root of a consumer - is asked for with the same
-  machinery as every other file. Its absence - a 404, a 410 - is an
-  answer and not a failure, and every other failure of it is a failure
-  and not an absence: a TLS failure, an error the checker does not know
-  and a server that stays down are all failures of the fetch.
+- A file that MAY NOT BE THERE - a `pytest.toml`, a `.pytest.toml`, a
+  `pytest.ini`, a `.pytest.ini`, a `tox.ini` or a `setup.cfg` at the
+  root of a consumer - is asked for with the same machinery as every
+  other file. Its absence - a 404, a 410 - is an answer and not a failure,
+  and every other failure of it is a failure and not an absence: a TLS
+  failure, an error the checker does not know and a server that stays
+  down are all failures of the fetch.
 - The whole check is bounded: the requests, the timeout of one request, the
   number of the tries and ONE budget for the whole check - the two
   consumers share that budget, and the second one does not get a fresh one
   after the first has spent it. A wait may not carry the work past the
-  budget, and no request starts after the budget is spent.
+  budget, and no request starts after the budget is spent. The budget is a
+  MINUTE, and the check asks for the seven files that may hold the
+  configuration of pytest beside EVERY consumer.
 - WHAT THE BUDGET IS, PRECISELY: it bounds the WAITING - the timeouts of
   the requests and the waits between them. It is not an absolute deadline
   of the machine: `urllib` limits the time of a blocking network operation,
@@ -304,9 +323,10 @@ them.
    all bounded, and the two consumers share that budget. A transient answer
    is tried again, and the wait may not carry the work past the budget. The
    budget bounds the waiting, and not the clock of the machine. Every file
-   of a consumer - its tests, its `pyproject.toml` and the files that
-   would compete with that `pyproject.toml` - is asked for with that one
-   budget, and none of them starts a request after the budget is spent.
+   of a consumer - its tests, its `pyproject.toml` and every other file
+   that may hold the configuration of pytest beside it - is asked for with
+   that one budget, and none of them starts a request after the budget is
+   spent.
 5. MATRIX COMPLETENESS. Every row of the matrix is a row of four cells with
    a contract and a proof in it, a broken row is refused and not dropped,
    every contract area of the library is named, and every contract test that
@@ -320,6 +340,12 @@ them.
    run. This is the convention and not a simulation of pytest, and the
    settings of the collection of each consumer are read at its pinned
    commit so that the names of the map are names that consumer collects.
+   The settings are read from the file pytest reads at the root of the
+   consumer - the first of `pytest.toml`, `.pytest.toml`, `pytest.ini`,
+   `.pytest.ini`, `pyproject.toml`, `tox.ini` and `setup.cfg` that
+   matches - and with the version of pytest that consumer may be using, and
+   a configuration the checker cannot read faithfully is a failure and not
+   a set of defaults.
 7. GAP ACCURACY. The gaps are an exact list, not a list that may carry
    anything else. A gap that is not a gap, a gap that is missing, a gap that
    is twice and a missing consumer section are all failures.

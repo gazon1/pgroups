@@ -24,10 +24,10 @@ THE RULES OF THIS GATE, in one place:
    carry the work past the budget. The budget bounds the WAITING, and not
    the clock of the machine: a request that is already running is not cut
    short, and the budget stops the next one.
-   Every file of a consumer - its tests, its `pyproject.toml` and the
-   files that would compete with that `pyproject.toml` - is asked for
-   with that one budget, and none of them starts a request after the
-   budget is spent.
+   Every file of a consumer - its tests, its `pyproject.toml` and every
+   other file that may hold the configuration of pytest beside it - is
+   asked for with that one budget, and none of them starts a request
+   after the budget is spent.
 5. MATRIX COMPLETENESS. Every row of the matrix is a valid row of four
    cells, every contract area of the library is named, and every contract
    test that was chosen is named in the row of its contract.
@@ -37,7 +37,11 @@ THE RULES OF THIS GATE, in one place:
    that pytest does not collect as a class, and not a file, and not a name
    of a function inside a function. This is the convention and not a
    simulation of pytest, and the settings of the collection of each
-   consumer are read at its pinned commit.
+   consumer are read at its pinned commit: from the file PYTEST reads at
+   the root of the consumer - the first of `pytest.toml`,
+   `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `pyproject.toml`,
+   `tox.ini` and `setup.cfg` that matches, in that order - and with the
+   version of pytest that consumer may be using.
 7. GAP ACCURACY. The gaps are an exact list, and not a list that may
    carry anything else.
 8. NO SEMANTIC OVERCLAIM. The matrix says where a contract is written
@@ -46,6 +50,14 @@ THE RULES OF THIS GATE, in one place:
    library at all.
 9. NO RUNTIME COUPLING. This gate is documentation and tests. It changes
    no runtime API, no supervisor behaviour and no process ownership.
+
+THE CHECKER IS NOT A SIMULATOR OF PYTEST. It reads a LIMITED subset of the
+settings of the collection - the files, the classes and the functions
+pytest collects - and it refuses everything else it cannot read
+faithfully. It imports no code of a consumer and runs none, and it
+reproduces neither the plugins nor the hooks nor the `conftest.py` nor
+the arbitrary ways of collecting that a consumer may have. A
+configuration it cannot read is a FAILURE and not a guess.
 
 WHAT IS CHECKED AND WHAT IS NOT: the EXISTENCE of a test is checked, and
 the MEANING of a test is not. A test that exists may check something else
@@ -61,11 +73,13 @@ and `agent-isolation` #86.
 from __future__ import annotations
 
 import ast
+import configparser
 import datetime
 import email.utils
 import fnmatch
 import os
 import re
+import shlex
 import socket
 import ssl
 import time
@@ -74,6 +88,7 @@ import urllib.error
 import urllib.request
 from email.message import Message
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 
@@ -90,7 +105,13 @@ PINS = {
 # The seconds the whole network check may take, the seconds one fetch may
 # take, how many times a TRANSIENT failure is tried again, and the seconds
 # between two attempts.
-BUDGET = 30.0
+#
+# The budget is a MINUTE and not half a minute: the check asks for the seven
+# files that may hold the configuration of pytest beside EVERY consumer, and
+# the same work with more files to ask for needs the room. The budget is
+# still ONE budget for the whole check, and it still bounds the waiting and
+# not the clock of the machine.
+BUDGET = 60.0
 PER_REQUEST = 10.0
 ATTEMPTS = 3
 BACKOFF = 1.0
@@ -130,12 +151,58 @@ PYTEST_DEFAULTS: dict[str, list[str]] = {
 # that consumer collects.
 PYPROJECT = "pyproject.toml"
 
-# The files that would be the configuration of a consumer INSTEAD of its
-# `pyproject.toml`: pytest reads `pytest.ini` first, and a `tox.ini` or a
-# `setup.cfg` with a pytest section beside it. Their absence at the root
-# of a consumer is what the checker expects, and their presence is a
-# failure: the checker would be reading the wrong settings.
-COMPETING_CONFIGS = ("pytest.ini", "tox.ini", "setup.cfg")
+
+class _PytestConfig(NamedTuple):
+    """One file that may hold the configuration of pytest.
+
+    `kind` says how the file is read: an INI file with a `[pytest]`
+    section, a `setup.cfg` with a `[tool:pytest]` section, a TOML file with
+    a `[pytest]` table, or a `pyproject.toml` with a `[tool.pytest]` table.
+    `known_from` is the pytest version that knows the file at all, and
+    `empty_from` the pytest version from which the file is the
+    configuration even when it holds no section of its own.
+    """
+
+    name: str
+    kind: str
+    known_from: tuple[int, int] | None
+    empty_from: tuple[int, int] | None
+    matches_empty: bool
+
+
+# The files pytest reads at the root of a repository, in the order pytest
+# reads them: the FIRST one that matches is the configuration, and the
+# files beside it are NOT read at all - pytest never merges two
+# configuration files.
+#
+# pytest 9 added `pytest.toml` and `.pytest.toml`, and a pytest before 9
+# does not look at them at all. `pytest.ini` is the configuration even when
+# it is empty, and `.pytest.ini` became one in pytest 9: before 9 it was a
+# configuration only with a `[pytest]` section in it. A `tox.ini` without
+# a `[pytest]` section and a `setup.cfg` without a `[tool:pytest]` section
+# are not configurations at all, and pytest reads the file beside them.
+#
+# This table is the ONE place where the names and the priorities of the
+# configuration files of pytest live: the code, the tests and the documents
+# are held against it.
+PYTEST_CONFIGS: tuple[_PytestConfig, ...] = (
+    _PytestConfig("pytest.toml", "toml", (9, 0), (9, 0), True),
+    _PytestConfig(".pytest.toml", "toml", (9, 0), (9, 0), True),
+    _PytestConfig("pytest.ini", "ini", None, None, True),
+    _PytestConfig(".pytest.ini", "ini", None, (9, 0), True),
+    _PytestConfig("pyproject.toml", "pyproject", None, None, False),
+    _PytestConfig("tox.ini", "ini", None, None, False),
+    _PytestConfig("setup.cfg", "cfg", None, None, False),
+)
+
+# The files that may hold the configuration of a consumer. Every one of them
+# is asked for at the pinned commit, and the absence of one is an answer.
+CONFIG_FILES: tuple[str, ...] = tuple(config.name for config in PYTEST_CONFIGS)
+
+# The pytest that reads the NATIVE TOML configuration - the `[tool.pytest]`
+# table of a `pyproject.toml` and the `[pytest]` table of a `pytest.toml` -
+# is pytest 9. A consumer that runs an older pytest does not read them.
+NATIVE_TOML_PYTEST = (9, 0)
 
 # The contract tests that were chosen, and the gaps that were measured.
 # They are here and not in the document, because the document is the map
@@ -654,7 +721,9 @@ def _check_library_tests(rows: list[list[str]]) -> None:
     under the naming convention and under the settings this repository
     collects its own tests with."""
     library, _consumers = _all_references(rows)
-    settings = _collection_settings((ROOT / PYPROJECT).read_text(encoding="utf-8"))
+    settings = _collection_settings(
+        "this repository", {PYPROJECT: (ROOT / PYPROJECT).read_text(encoding="utf-8")}
+    )
     paths = {reference.partition("::")[0] for reference in library}
     names = {reference.partition("::")[2] for reference in library}
     _check_collection_settings("this repository", settings, paths, names)
@@ -852,27 +921,409 @@ def _consumer_references(rows: list[list[str]]) -> dict[str, list[str]]:
     return consumers
 
 
-def _collection_settings(pyproject: str) -> dict[str, list[str]]:
+class _PytestVersions(NamedTuple):
+    """The range of the pytest versions a consumer may be using.
+
+    The range comes from the dependency metadata of the consumer and from
+    nothing else: a `minversion` in a configuration file is a property of
+    the file pytest reads and not of the pytest that is installed, and the
+    checker reads the files of the consumer and not the environment of the
+    consumer.
+
+    A range that is not known is not a range that is empty: it is a range
+    the checker knows nothing about, and a configuration that pytest 9
+    reads and a pytest 8 does not is a refusal and not a guess.
+    """
+
+    at_least: tuple[int, int] | None = None
+    at_most: tuple[int, int] | None = None
+    at_most_inclusive: bool = False
+
+    def definitely_at_least(self, version: tuple[int, int]) -> bool:
+        """Whether every pytest in the range is at least this version."""
+        return self.at_least is not None and self.at_least >= version
+
+    def definitely_below(self, version: tuple[int, int]) -> bool:
+        """Whether every pytest in the range is below this version."""
+        if self.at_most is None:
+            return False
+        if self.at_most < version:
+            return True
+        return self.at_most == version and not self.at_most_inclusive
+
+
+def _version_text(version: tuple[int, int]) -> str:
+    """A version as the text of an error message."""
+    return f"{version[0]}.{version[1]}"
+
+
+# The requirement of pytest itself, and the version it asks for. The name
+# of the package is the WHOLE name: a requirement of `pytest-cov` says
+# nothing about the version of pytest.
+_PYTEST_REQUIREMENT = re.compile(
+    r"^\s*pytest(?:\[[^\]]*\])?\s*(?P<specifiers>(?:[<>=!~^][^;]*)?)(?:;.*)?$",
+    re.IGNORECASE,
+)
+_SPECIFIER = re.compile(r"(>=|<=|==|!=|~=|>|<)\s*([0-9][0-9.*]*)")
+
+
+def _requirements(pyproject: dict) -> list[str]:
+    """The requirements a consumer writes down, from its own metadata."""
+    found: list[str] = []
+
+    def collect(group: object) -> None:
+        if isinstance(group, list):
+            found.extend(item for item in group if isinstance(item, str))
+
+    project = pyproject.get("project", {})
+    if isinstance(project, dict):
+        collect(project.get("dependencies", []))
+        optional = project.get("optional-dependencies", {})
+        if isinstance(optional, dict):
+            for group in optional.values():
+                collect(group)
+    groups = pyproject.get("dependency-groups", {})
+    if isinstance(groups, dict):
+        for group in groups.values():
+            collect(group)
+    tool = pyproject.get("tool", {})
+    if isinstance(tool, dict):
+        uv = tool.get("uv", {})
+        if isinstance(uv, dict):
+            collect(uv.get("dev-dependencies", []))
+    return found
+
+
+def _pytest_versions(pyproject: dict) -> _PytestVersions:
+    """The pytest versions a consumer may be using, from its metadata."""
+    at_least: tuple[int, int] | None = None
+    at_most: tuple[int, int] | None = None
+    at_most_inclusive = False
+    for requirement in _requirements(pyproject):
+        match = _PYTEST_REQUIREMENT.match(requirement)
+        if match is None:
+            continue
+        for operator, text in _SPECIFIER.findall(match.group("specifiers")):
+            floor, ceiling, inclusive = _specifier_bounds(operator, text)
+            if floor is not None:
+                at_least = floor if at_least is None else max(at_least, floor)
+            if ceiling is None:
+                continue
+            if at_most is None or ceiling < at_most:
+                at_most, at_most_inclusive = ceiling, inclusive
+            elif ceiling == at_most and not inclusive:
+                at_most_inclusive = False
+    return _PytestVersions(at_least, at_most, at_most_inclusive)
+
+
+def _specifier_bounds(
+    operator: str, text: str
+) -> tuple[tuple[int, int] | None, tuple[int, int] | None, bool]:
+    """The bounds one specifier gives: the floor, the ceiling, and
+    whether the ceiling is a version of the range.
+
+    A specifier the checker does not understand, and a specifier that
+    says nothing about the range, give no bounds at all.
+    """
+    if operator == "!=":
+        # "!=" says nothing about the range of the versions.
+        return None, None, False
+    wildcard = text.endswith(".*")
+    head = text[:-2] if wildcard else text
+    numbers = _numbers(head)
+    if numbers is None:
+        return None, None, False
+    if operator in (">=", ">"):
+        return _two_numbers(numbers), None, False
+    if operator == "<":
+        return None, _two_numbers(numbers), False
+    if operator == "<=":
+        return None, _two_numbers(numbers), True
+    if operator == "==":
+        if wildcard:
+            return _two_numbers(numbers), _bumped(numbers), False
+        return _two_numbers(numbers), _two_numbers(numbers), True
+    if operator == "~=":
+        # a compatible release: the last number of the version may move,
+        # and the one before it is the ceiling
+        if len(numbers) < 2:
+            return None, None, False
+        return _two_numbers(numbers), _bumped(numbers[:-1]), False
+    return None, None, False
+
+
+def _numbers(text: str) -> list[int] | None:
+    """The numbers of a version, and None when it is not one."""
+    parts = text.split(".")
+    try:
+        return [int(part) for part in parts]
+    except ValueError:
+        return None
+
+
+def _two_numbers(numbers: list[int]) -> tuple[int, int]:
+    """A version as the two numbers the gates of pytest need."""
+    return numbers[0], numbers[1] if len(numbers) > 1 else 0
+
+
+def _bumped(numbers: list[int]) -> tuple[int, int]:
+    """The version above the one that is named: the ceiling a wildcard
+    of that version means."""
+    if len(numbers) == 1:
+        return numbers[0] + 1, 0
+    return numbers[0], numbers[1] + 1
+
+
+def _toml_document(text: str, label: str) -> dict:
+    """A TOML document, and an error that names the file."""
+    try:
+        return tomllib.loads(text)
+    except tomllib.TOMLDecodeError as error:
+        raise MatrixError(f"{label}: the file is not TOML: {error}") from error
+
+
+def _keep_case(optionstr: str) -> str:
+    """The name of an option, as it is written in the file.
+
+    pytest reads ini files with iniconfig, which keeps the case of the
+    option names, so the checker does the same instead of lowercasing
+    them the way configparser does by default.
+    """
+    return optionstr
+
+
+def _ini_options(text: str, section: str, label: str) -> dict[str, str] | None:
+    """The options of one section of an INI file, and None when the file
+    holds no section of that name.
+
+    The file is read the way pytest reads it: a file that cannot be parsed
+    is an error and not an empty configuration, and the names of the
+    options keep their case.
+    """
+    # The section named DEFAULT is an ordinary section for pytest, and not
+    # a set of defaults for every other section, so the parser is told
+    # that the name it reserves for itself is a name no file uses.
+    parser = configparser.RawConfigParser(default_section="\x00")
+    parser.optionxform = _keep_case
+    try:
+        parser.read_string(text)
+    except configparser.Error as error:
+        raise MatrixError(f"{label}: the file is not a readable INI file: {error}") from error
+    if not parser.has_section(section):
+        return None
+    return dict(parser[section])
+
+
+def _empty_matches(config: _PytestConfig, versions: _PytestVersions, label: str) -> bool:
+    """Whether the file is the configuration even without a section of its
+    own, for the pytest the consumer may be using."""
+    if config.empty_from is None:
+        return True
+    if versions.definitely_below(config.empty_from):
+        return False
+    if not versions.definitely_at_least(config.empty_from):
+        raise MatrixError(
+            f"{label}: only pytest {_version_text(config.empty_from)} and later read this "
+            f"file as the configuration, and the pytest the consumer may be using is "
+            f"not known"
+        )
+    return True
+
+
+def _ini_table(table: object, label: str) -> dict:
+    """A table of the INI flavour, and an error when it is not a table."""
+    if not isinstance(table, dict):
+        raise MatrixError(f"{label}: the table of the settings is not a table")
+    return table
+
+
+def _pyproject_values(text: str, label: str, versions: _PytestVersions) -> tuple[str, dict] | None:
+    """The configuration of a `pyproject.toml`, and None when the file
+    holds no pytest table at all.
+
+    A `pyproject.toml` holds its configuration in
+    `[tool.pytest.ini_options]` - the INI flavour, a string or a list of
+    strings - or in `[tool.pytest]` - the native TOML flavour, of pytest
+    9. pytest refuses to read both at once, and a pytest before 9 reads
+    only the `ini_options`.
+    """
+    document = _toml_document(text, label)
+    tool = document.get("tool", {})
+    if not isinstance(tool, dict):
+        raise MatrixError(f"{label}: the [tool] table is not a table")
+    table = tool.get("pytest")
+    if table is None:
+        return None
+    if not isinstance(table, dict):
+        raise MatrixError(f"{label}: the [tool.pytest] table is not a table")
+    ini_options = table.get("ini_options")
+    native = {key: value for key, value in table.items() if key != "ini_options"}
+    if native and ini_options:
+        if versions.definitely_below(NATIVE_TOML_PYTEST):
+            return "ini", _ini_table(ini_options, label)
+        raise MatrixError(
+            f"{label}: both [tool.pytest] and [tool.pytest.ini_options] are set, and a pytest "
+            f"of {_version_text(NATIVE_TOML_PYTEST)} and later refuses to read both"
+        )
+    if native:
+        if versions.definitely_below(NATIVE_TOML_PYTEST):
+            # the pytest the consumer uses does not read the native table,
+            # and the file holds nothing else for pytest to read
+            return None
+        if not versions.definitely_at_least(NATIVE_TOML_PYTEST):
+            raise MatrixError(
+                f"{label}: only pytest {_version_text(NATIVE_TOML_PYTEST)} and later read the "
+                f"[tool.pytest] table, and the pytest the consumer may be using is not known"
+            )
+        return "toml", native
+    if ini_options is not None:
+        return "ini", _ini_table(ini_options, label)
+    return None
+
+
+def _config_values(
+    config: _PytestConfig, text: str, label: str, versions: _PytestVersions
+) -> tuple[str, dict] | None:
+    """The settings of one file of the configuration of pytest, and None
+    when the file is not a configuration at all.
+
+    The mode is the way the values are read: "ini" for a string or a list
+    of strings, and "toml" for the native types of pytest 9.
+    """
+    if config.kind == "ini":
+        options = _ini_options(text, "pytest", label)
+        if options is None:
+            if not config.matches_empty:
+                return None
+            if not _empty_matches(config, versions, label):
+                return None
+            return "ini", {}
+        return "ini", options
+    if config.kind == "cfg":
+        options = _ini_options(text, "tool:pytest", label)
+        if options is None:
+            if _ini_options(text, "pytest", label) is not None:
+                raise MatrixError(
+                    f"{label}: a [pytest] section in a setup.cfg is not a configuration of pytest"
+                )
+            return None
+        return "ini", options
+    if config.kind == "toml":
+        document = _toml_document(text, label)
+        table = document.get("pytest")
+        if table is None:
+            if any(not isinstance(value, dict) for value in document.values()):
+                raise MatrixError(
+                    f"{label}: the configuration of pytest must be under a [pytest] table"
+                )
+            if not config.matches_empty:
+                return None
+            if not _empty_matches(config, versions, label):
+                return None
+            return "toml", {}
+        if not isinstance(table, dict):
+            raise MatrixError(f"{label}: the [pytest] table is not a table")
+        return "toml", table
+    return _pyproject_values(text, label, versions)
+
+
+def _config_of_consumer(
+    repo: str, sources: dict[str, str], versions: _PytestVersions
+) -> tuple[str, str, dict] | None:
+    """The configuration pytest reads at the root of a consumer: the
+    file, the mode its values are read in, and the values themselves.
+
+    The file is the FIRST one that matches, in the order of pytest itself:
+    a file that pytest would NOT read - a `tox.ini` without a
+    `[pytest]` section - is not a reason to refuse, and a file that
+    pytest WOULD read and the checker cannot read is a refusal.
+    """
+    for config in PYTEST_CONFIGS:
+        if config.name not in sources:
+            continue
+        label = f"{repo}: {config.name}"
+        if config.known_from is not None:
+            if versions.definitely_below(config.known_from):
+                # the pytest the consumer uses does not know this file
+                continue
+            if not versions.definitely_at_least(config.known_from):
+                raise MatrixError(
+                    f"{label}: only pytest {_version_text(config.known_from)} and later read "
+                    f"this file, and the pytest the consumer may be using is not known"
+                )
+        found = _config_values(config, sources[config.name], label, versions)
+        if found is None:
+            continue
+        mode, values = found
+        return config.name, mode, values
+    if PYPROJECT in sources:
+        # pytest falls back to the `pyproject.toml` of the root when no
+        # file of the configuration matches, and reads it with no settings
+        # at all.
+        return PYPROJECT, "ini", {}
+    return None
+
+
+def _option_values(label: str, value: object, mode: str) -> list[str]:
+    """The patterns of one option of the collection.
+
+    The value is read the way pytest reads it: a list of strings in the
+    native TOML mode, and a string that is split into words - or a list of
+    strings - in the INI mode. A value of another shape is an error and not
+    a guess: pytest itself refuses it, and a string is never a list of its
+    own characters.
+    """
+    if mode == "toml":
+        if not isinstance(value, list):
+            raise MatrixError(
+                f"{label}: pytest wants a list of strings and not {type(value).__name__}"
+            )
+        if not all(isinstance(item, str) for item in value):
+            raise MatrixError(f"{label}: pytest wants a list of strings")
+        if not value:
+            raise MatrixError(f"{label}: the list is empty and pytest would collect nothing")
+        return list(value)
+    if isinstance(value, list):
+        if not all(isinstance(item, str) for item in value):
+            raise MatrixError(f"{label}: pytest wants a list of strings")
+        items = list(value)
+    else:
+        text = value if isinstance(value, str) else str(value)
+        try:
+            items = shlex.split(text)
+        except ValueError as error:
+            raise MatrixError(f"{label}: the value is not a list of patterns: {error}") from error
+    if not items:
+        raise MatrixError(f"{label}: the value is empty and pytest would collect nothing")
+    return items
+
+
+def _collection_settings(repo: str, sources: dict[str, str]) -> dict[str, list[str]]:
     """The collection settings of a consumer, as pytest reads them.
 
     A consumer may say which files, which classes and which functions it
-    collects, and the checker has to know that the names of the matrix
-    are names the consumer collects: a file that pytest does not collect
+    collects, and the checker has to know that the names of the matrix are
+    names the consumer collects: a file that pytest does not collect
     is not a test file, and a name that pytest does not collect is not
     a test name.
+
+    The settings are read from the file pytest reads at the root of the
+    consumer, with the priority of pytest and with the version of pytest
+    the consumer may be using: a configuration the checker cannot read
+    faithfully is a REFUSAL and not a set of defaults.
 
     The settings a consumer does NOT say are the DEFAULTS of pytest: a
     repository that says nothing collects the way pytest collects.
     """
-    try:
-        parsed = tomllib.loads(pyproject)
-    except tomllib.TOMLDecodeError as error:
-        raise MatrixError(f"the pyproject is not TOML: {error}") from error
-    options = parsed.get("tool", {}).get("pytest", {}).get("ini_options", {})
-    settings = {key: list(value) for key, value in PYTEST_DEFAULTS.items()}
-    for key in settings:
-        if key in options:
-            settings[key] = [str(value) for value in options[key]]
+    versions = _pytest_versions(_toml_document(sources[PYPROJECT], f"{repo}: {PYPROJECT}"))
+    config = _config_of_consumer(repo, sources, versions)
+    if config is None:
+        return dict(PYTEST_DEFAULTS)
+    name, mode, values = config
+    settings = dict(PYTEST_DEFAULTS)
+    for key in PYTEST_DEFAULTS:
+        if key in values:
+            settings[key] = _option_values(f"{repo}: {name}: {key}", values[key], mode)
     return settings
 
 
@@ -921,23 +1372,6 @@ def _check_collection_settings(
             raise MatrixError(f"{repo}: {function} is not a function pytest collects: {functions}")
 
 
-def _check_root_config(repo: str, sources: dict[str, str]) -> None:
-    """The configuration of the consumer is the `pyproject.toml` the
-    checker read, and not another file beside it.
-
-    pytest reads `pytest.ini` first, and a `tox.ini` or a `setup.cfg`
-    with a pytest section beside it, so a consumer with one of them at
-    its root collects its tests by rules the checker cannot see, and the
-    settings the checker read would be the wrong ones.
-    """
-    for name in COMPETING_CONFIGS:
-        if name in sources:
-            raise MatrixError(
-                f"{repo}: {name} at the root is the configuration pytest reads, "
-                f"and not the {PYPROJECT} the checker read"
-            )
-
-
 def _document_references(text: str) -> dict[str, list[str]]:
     """The consumer references of the WHOLE document: the table and the
     prose around it. A reference in the prose is a reference too."""
@@ -973,16 +1407,15 @@ def _verify_consumers(
         paths = {_split(reference)[1] for reference in found}
         sources = _consumer_sources(
             repo,
-            paths | {PYPROJECT} | set(COMPETING_CONFIGS),
-            optional=frozenset(COMPETING_CONFIGS),
+            paths | set(CONFIG_FILES),
+            optional=frozenset(CONFIG_FILES) - {PYPROJECT},
             fetch=fetch,
             sleep=sleep,
             now=now,
             deadline=deadline,
             wall=wall,
         )
-        _check_root_config(repo, sources)
-        settings = _collection_settings(sources[PYPROJECT])
+        settings = _collection_settings(repo, sources)
         names = {name for reference in found if (name := _split(reference)[2])}
         _check_collection_settings(repo, settings, paths, names)
         for reference in sorted(set(found)):
@@ -1070,14 +1503,14 @@ def _fake_fetch(
     root: dict[str, str] | None = None,
 ):
     """A fetch that answers the same body for every file, a pyproject
-    for the settings of the consumer, and NOTHING for the files that
-    would compete with that pyproject."""
+    for the settings of the consumer, and NOTHING for the other files
+    that may hold the configuration of pytest."""
 
     def fetch(url: str, timeout: float) -> str:
         if url.endswith(PYPROJECT):
             return pyproject
         name = url.rsplit("/", 1)[-1]
-        if name in COMPETING_CONFIGS:
+        if name in CONFIG_FILES:
             if root and name in root:
                 return root[name]
             raise _http_error(404)
@@ -2263,7 +2696,7 @@ def _budgeted_fetch(clock: _Clock, timeouts: list[float], step: float):
         name = url.rsplit("/", 1)[-1]
         if name == PYPROJECT:
             return "[tool.pytest.ini_options]\n"
-        if name in COMPETING_CONFIGS:
+        if name in CONFIG_FILES:
             raise _http_error(404)
         return "def test_a_thing():\n    pass\n"
 
@@ -2283,36 +2716,37 @@ def test_the_budget_is_one_budget_for_the_two_consumers() -> None:
 
     _verify_consumers(
         _both_consumers(),
-        fetch=_budgeted_fetch(clock, timeouts, 3.0),
+        fetch=_budgeted_fetch(clock, timeouts, BUDGET * 0.06),
         sleep=lambda seconds: None,
         now=clock.time,
     )
 
-    # five requests for each consumer: the test file, the pyproject and
-    # the three files that would compete with it
-    assert len(timeouts) == 10, timeouts
-    assert timeouts[:7] == [PER_REQUEST] * 7, timeouts
+    # eight requests for each consumer: the test file and the seven files
+    # that may hold the configuration of pytest
+    assert len(timeouts) == 16, timeouts
+    assert timeouts[:14] == [PER_REQUEST] * 14, timeouts
     assert timeouts[-1] < PER_REQUEST, timeouts
 
 
 def test_the_configuration_of_a_consumer_shares_the_budget_of_the_tests() -> None:
-    """The files that would compete with the `pyproject.toml` are asked
-    with the SAME budget as the test files, and not with a budget of
-    their own."""
+    """The files that may hold the configuration of pytest are asked with
+    the SAME budget as the test files, and not with a budget of their
+    own."""
     clock = _Clock()
     timeouts: list[float] = []
 
     _verify_consumers(
         _both_consumers(),
-        fetch=_budgeted_fetch(clock, timeouts, 3.0),
+        fetch=_budgeted_fetch(clock, timeouts, BUDGET * 0.06),
         sleep=lambda seconds: None,
         now=clock.time,
     )
 
-    # the eighth request is the `setup.cfg` of the SECOND consumer, and
-    # it gets what is left of the budget and not a fresh one
-    assert len(timeouts) == 10, timeouts
-    assert timeouts[7] < PER_REQUEST, timeouts
+    # the requests of the SECOND consumer are cut to what is left of the
+    # ONE budget, and they are not given a budget of their own
+    assert len(timeouts) == 16, timeouts
+    assert timeouts[:8] == [PER_REQUEST] * 8, timeouts
+    assert timeouts[14] < PER_REQUEST, timeouts
     assert timeouts[-1] < PER_REQUEST, timeouts
 
 
@@ -2323,7 +2757,7 @@ def test_no_request_starts_after_the_budget_is_spent() -> None:
     with pytest.raises(UnknownSourceError):
         _verify_consumers(
             _both_consumers(),
-            fetch=_budgeted_fetch(clock, timeouts, 12.0),
+            fetch=_budgeted_fetch(clock, timeouts, BUDGET * 0.45),
             sleep=lambda seconds: None,
             now=clock.time,
         )
@@ -2376,17 +2810,23 @@ def test_a_consumer_reference_to_a_class_that_is_not_a_test_is_refused() -> None
 
 
 def test_the_defaults_of_pytest_are_the_settings_of_a_consumer_that_says_nothing() -> None:
-    assert _collection_settings("[tool.pytest.ini_options]\n") == PYTEST_DEFAULTS
+    settings = _collection_settings("chatgpt-use", {PYPROJECT: "[tool.pytest.ini_options]\n"})
+
+    assert settings == PYTEST_DEFAULTS, settings
 
 
 def test_the_library_collects_its_own_tests_the_way_the_matrix_assumes() -> None:
-    settings = _collection_settings((ROOT / PYPROJECT).read_text(encoding="utf-8"))
+    settings = _collection_settings(
+        "this repository", {PYPROJECT: (ROOT / PYPROJECT).read_text(encoding="utf-8")}
+    )
 
     assert settings == PYTEST_DEFAULTS, settings
 
 
 def test_the_settings_of_the_consumer_are_the_ones_it_says() -> None:
-    settings = _collection_settings('[tool.pytest.ini_options]\npython_files = ["check_*.py"]\n')
+    settings = _collection_settings(
+        "chatgpt-use", {PYPROJECT: '[tool.pytest.ini_options]\npython_files = ["check_*.py"]\n'}
+    )
 
     assert settings["python_files"] == ["check_*.py"]
     assert settings["python_classes"] == PYTEST_DEFAULTS["python_classes"]
@@ -2416,9 +2856,11 @@ def test_a_consumer_that_collects_other_functions_is_refused() -> None:
         _check_collection_settings("chatgpt-use", settings, {"tests/test_x.py"}, {"test_it"})
 
 
-def _pinned_source(repo: str, paths: set[str]) -> dict[str, str]:
+def _pinned_source(
+    repo: str, paths: set[str], optional: frozenset[str] = frozenset()
+) -> dict[str, str]:
     try:
-        return _consumer_sources(repo, paths)
+        return _consumer_sources(repo, paths, optional=optional)
     except (ServiceUnavailable, NetworkUnavailable) as error:
         if _in_ci():
             pytest.fail(f"the consumer sources are not there and this is CI: {error}")
@@ -2429,26 +2871,316 @@ def test_the_pinned_consumers_collect_the_way_the_matrix_assumes() -> None:
     """The settings of the collection of both consumers, read at their
     pinned commits: the names of the matrix are names they collect."""
     for repo in PINS:
-        sources = _pinned_source(repo, {PYPROJECT})
+        sources = _pinned_source(
+            repo,
+            set(CONFIG_FILES),
+            optional=frozenset(CONFIG_FILES) - {PYPROJECT},
+        )
 
-        settings = _collection_settings(sources[PYPROJECT])
+        settings = _collection_settings(repo, sources)
 
         assert settings == PYTEST_DEFAULTS, (repo, settings)
 
 
-def test_a_competing_configuration_at_the_root_of_a_consumer_is_refused() -> None:
-    """A `pytest.ini`, a `tox.ini` or a `setup.cfg` at the root of a
-    consumer would be the configuration pytest reads INSTEAD of the
-    `pyproject.toml`, and the checker would then read the wrong
-    settings."""
-    for name in COMPETING_CONFIGS:
+# THE CONFIGURATION OF PYTEST AT THE ROOT OF A CONSUMER
+
+
+def _pyproject_of_pytest(*requirements: str) -> str:
+    """A `pyproject.toml` of a consumer that asks for these pytests: the
+    version of pytest a consumer uses is read from its own metadata."""
+    lines = ["[dependency-groups]", "dev = ["]
+    lines += [f'    "{requirement}",' for requirement in requirements]
+    lines.append("]")
+    return "\n".join(lines) + "\n"
+
+
+# A consumer that uses pytest 9, a consumer that uses a pytest before 9,
+# and a consumer whose pytest is not known: the last one says `pytest>=8`,
+# which is every pytest from 8 on, and the checker cannot tell whether the
+# pytest of the consumer reads the native TOML configuration.
+PYTEST_NINE = _pyproject_of_pytest("pytest>=9")
+PYTEST_BEFORE_NINE = _pyproject_of_pytest("pytest<9")
+PYTEST_UNKNOWN = _pyproject_of_pytest("pytest>=8")
+
+# A consumer that uses pytest 9 and says in its `pyproject.toml` that it
+# collects other files: a configuration file beside it takes that job away
+# from the `pyproject.toml`, and the checker has to read the file that
+# pytest reads.
+PYTEST_NINE_WITH_OTHER_FILES = (
+    PYTEST_NINE + '[tool.pytest.ini_options]\npython_files = ["check_*.py"]\n'
+)
+
+
+def _configuration_of_pytest(name: str) -> str:
+    """A configuration file of pytest that says it collects other files."""
+    if name.endswith(".toml"):
+        return '[pytest]\npython_files = ["check_*.py"]\n'
+    if name == "setup.cfg":
+        return "[tool:pytest]\npython_files = check_*.py\n"
+    return "[pytest]\npython_files = check_*.py\n"
+
+
+def test_every_file_that_may_hold_the_configuration_of_pytest_is_asked_for() -> None:
+    """Every file pytest may read at the root of a consumer is asked for
+    at the PINNED commit, and every request is a request for that commit."""
+    asked: list[str] = []
+
+    def fetch(url: str, timeout: float) -> str:
+        asked.append(url)
+        name = url.rsplit("/", 1)[-1]
+        if name == PYPROJECT:
+            return "[tool.pytest.ini_options]\n"
+        if name in CONFIG_FILES:
+            raise _http_error(404)
+        return "def test_a_thing():\n    pass\n"
+
+    _verify_consumers(_consumer_references(_one_row()), fetch=fetch)
+
+    names = {url.rsplit("/", 1)[-1] for url in asked}
+    assert set(CONFIG_FILES) <= names, names
+    for url in asked:
+        assert PINS["chatgpt-use"] in url, url
+
+
+def test_a_configuration_of_pytest_at_the_root_of_a_consumer_is_read() -> None:
+    """Every file pytest may read at the root of a consumer is a file the
+    checker reads the settings from, and not a file it ignores."""
+    for config in PYTEST_CONFIGS:
+        if config.name == PYPROJECT:
+            continue
         rows = _one_row()
 
         with pytest.raises(MatrixError):
             _verify_consumers(
                 _consumer_references(rows),
-                fetch=_fake_fetch("def test_a_thing():\n    pass\n", root={name: "[pytest]\n"}),
+                fetch=_fake_fetch(
+                    "def test_a_thing():\n    pass\n",
+                    pyproject=PYTEST_NINE,
+                    root={config.name: _configuration_of_pytest(config.name)},
+                ),
             )
+
+
+def test_an_empty_configuration_file_is_the_configuration_of_pytest() -> None:
+    """An empty `pytest.ini` is the configuration of pytest even when it
+    holds nothing at all, and the settings of the `pyproject.toml` beside
+    it are NOT the settings of the consumer."""
+    for name in ("pytest.ini", "pytest.toml"):
+        rows = _one_row()
+
+        _verify_consumers(
+            _consumer_references(rows),
+            fetch=_fake_fetch(
+                "def test_a_thing():\n    pass\n",
+                pyproject=PYTEST_NINE_WITH_OTHER_FILES,
+                root={name: ""},
+            ),
+        )
+
+
+def test_the_priority_of_the_configuration_files_of_pytest_is_the_priority_of_pytest() -> None:
+    """The FIRST file that matches is the configuration, and the files
+    beside it are not read at all."""
+    rows = _one_row()
+
+    with pytest.raises(MatrixError):
+        _verify_consumers(
+            _consumer_references(rows),
+            fetch=_fake_fetch(
+                "def test_a_thing():\n    pass\n",
+                pyproject=PYTEST_NINE,
+                root={
+                    "pytest.ini": "[pytest]\npython_files = check_*.py\n",
+                    "tox.ini": "[pytest]\npython_files = test_*.py\n",
+                },
+            ),
+        )
+
+    with pytest.raises(MatrixError):
+        _verify_consumers(
+            _consumer_references(rows),
+            fetch=_fake_fetch(
+                "def test_a_thing():\n    pass\n",
+                pyproject=PYTEST_NINE,
+                root={
+                    "pytest.toml": '[pytest]\npython_files = ["check_*.py"]\n',
+                    "pytest.ini": "[pytest]\npython_files = test_*.py\n",
+                },
+            ),
+        )
+
+
+def test_a_file_that_is_not_the_configuration_of_pytest_is_not_read() -> None:
+    """A `tox.ini` without a `[pytest]` section and a `setup.cfg`
+    without a `[tool:pytest]` section are not configurations of pytest,
+    and the settings of the `pyproject.toml` beside them are the settings
+    of the consumer."""
+    rows = _one_row()
+
+    for name, body in (
+        ("tox.ini", "[tox]\nenvlist = py\n"),
+        ("setup.cfg", "[metadata]\nname = x\n"),
+    ):
+        with pytest.raises(MatrixError):
+            _verify_consumers(
+                _consumer_references(rows),
+                fetch=_fake_fetch(
+                    "def test_a_thing():\n    pass\n",
+                    pyproject='[tool.pytest.ini_options]\npython_files = ["check_*.py"]\n',
+                    root={name: body},
+                ),
+            )
+
+
+def test_the_native_settings_of_a_pyproject_are_read() -> None:
+    """The `[tool.pytest]` table of pytest 9 is read the way pytest reads
+    it."""
+    rows = _one_row()
+
+    with pytest.raises(MatrixError):
+        _verify_consumers(
+            _consumer_references(rows),
+            fetch=_fake_fetch(
+                "def test_a_thing():\n    pass\n",
+                pyproject=(PYTEST_NINE + '[tool.pytest]\npython_files = ["check_*.py"]\n'),
+            ),
+        )
+
+
+def test_the_native_settings_of_a_pyproject_are_not_read_by_a_pytest_before_nine() -> None:
+    """A pytest before 9 does not read the `[tool.pytest]` table, and the
+    settings of such a consumer are the defaults of pytest."""
+    rows = _one_row()
+
+    _verify_consumers(
+        _consumer_references(rows),
+        fetch=_fake_fetch(
+            "def test_a_thing():\n    pass\n",
+            pyproject=(PYTEST_BEFORE_NINE + '[tool.pytest]\npython_files = ["check_*.py"]\n'),
+        ),
+    )
+
+
+def test_the_native_settings_of_a_pyproject_of_an_unknown_pytest_are_refused() -> None:
+    """The pytest of the consumer is not known, and a configuration that
+    pytest 9 reads and a pytest 8 does not is a refusal and not a guess."""
+    rows = _one_row()
+
+    with pytest.raises(MatrixError):
+        _verify_consumers(
+            _consumer_references(rows),
+            fetch=_fake_fetch(
+                "def test_a_thing():\n    pass\n",
+                pyproject=(PYTEST_UNKNOWN + '[tool.pytest]\npython_files = ["check_*.py"]\n'),
+            ),
+        )
+
+
+def test_both_tables_of_a_pyproject_are_refused() -> None:
+    """pytest refuses to read `[tool.pytest]` and
+    `[tool.pytest.ini_options]` at once, and the checker refuses it too."""
+    rows = _one_row()
+
+    with pytest.raises(MatrixError):
+        _verify_consumers(
+            _consumer_references(rows),
+            fetch=_fake_fetch(
+                "def test_a_thing():\n    pass\n",
+                pyproject=(
+                    PYTEST_NINE
+                    + '[tool.pytest]\npython_files = ["check_*.py"]\n'
+                    + '[tool.pytest.ini_options]\npython_files = ["check_*.py"]\n'
+                ),
+            ),
+        )
+
+
+def test_a_setting_that_is_not_a_list_of_strings_is_refused() -> None:
+    """A string is not a list of patterns, and a setting of another shape
+    is a refusal and not a guess."""
+    rows = _one_row()
+
+    for value in ('"check_*.py"', "5", "[]", '["check_*.py", 5]'):
+        with pytest.raises(MatrixError):
+            _verify_consumers(
+                _consumer_references(rows),
+                fetch=_fake_fetch(
+                    "def test_a_thing():\n    pass\n",
+                    pyproject=(PYTEST_NINE + f"[tool.pytest]\npython_files = {value}\n"),
+                ),
+            )
+
+
+def test_the_settings_of_the_ini_flavour_are_words_and_not_characters() -> None:
+    """A string of the INI flavour is split into words, and never into the
+    characters of the string."""
+    settings = _collection_settings(
+        "chatgpt-use",
+        {PYPROJECT: '[tool.pytest.ini_options]\npython_files = "check_*.py test_*.py"\n'},
+    )
+
+    assert settings["python_files"] == ["check_*.py", "test_*.py"]
+
+
+def test_a_default_section_of_an_ini_file_is_not_the_configuration_of_pytest() -> None:
+    """pytest reads the options of the section it is looking for, and a
+    DEFAULT section is an ordinary section for pytest and not a set of
+    defaults for every other section."""
+    settings = _collection_settings(
+        "chatgpt-use",
+        {
+            PYPROJECT: "[tool.pytest.ini_options]\n",
+            "pytest.ini": "[DEFAULT]\npython_files = check_*.py\n[pytest]\n",
+        },
+    )
+
+    assert settings == PYTEST_DEFAULTS, settings
+
+
+def test_the_version_of_pytest_of_a_consumer_is_read_from_its_metadata() -> None:
+    """The version a consumer may be using is the one its own metadata
+    says, and a requirement of another package says nothing about it."""
+    assert _pytest_versions(_toml_document(PYTEST_NINE, "x")) == _PytestVersions(
+        (9, 0), None, False
+    )
+    assert _pytest_versions(_toml_document(PYTEST_BEFORE_NINE, "x")) == _PytestVersions(
+        None, (9, 0), False
+    )
+    assert _pytest_versions(_toml_document(PYTEST_UNKNOWN, "x")) == _PytestVersions(
+        (8, 0), None, False
+    )
+    assert _pytest_versions(
+        _toml_document('[dependency-groups]\ndev = ["pytest-cov>=3"]\n', "x")
+    ) == _PytestVersions(None, None, False)
+
+
+def test_a_consumer_that_pins_one_version_of_pytest_is_known() -> None:
+    """A consumer that pins the version of pytest it uses does not leave
+    the checker guessing, and the native table is read."""
+    settings = _collection_settings(
+        "chatgpt-use",
+        {
+            PYPROJECT: (
+                '[dependency-groups]\ndev = ["pytest==9.1.0"]\n'
+                + '[tool.pytest]\npython_files = ["check_*.py"]\n'
+            )
+        },
+    )
+
+    assert settings["python_files"] == ["check_*.py"]
+
+
+def test_the_documents_name_every_file_that_may_hold_the_configuration_of_pytest() -> None:
+    """The documents promise the discovery of the competing configurations,
+    and they name every file pytest may read."""
+    documents = {
+        "docs/contract-matrix.md": _document(),
+        "README.md": (ROOT / "README.md").read_text(encoding="utf-8"),
+        "CHANGELOG.md": (ROOT / "CHANGELOG.md").read_text(encoding="utf-8"),
+    }
+    for path, text in documents.items():
+        for name in CONFIG_FILES:
+            assert name in text, (path, name)
 
 
 def test_the_documents_do_not_promise_an_enforcement_that_is_not_there() -> None:
@@ -2483,10 +3215,10 @@ def _fetch_failing_on(names: set[str], error: Exception):
         name = url.rsplit("/", 1)[-1]
         if name in names:
             raise error
-        if name in COMPETING_CONFIGS:
-            raise _http_error(404)
         if name == PYPROJECT:
             return "[tool.pytest.ini_options]\n"
+        if name in CONFIG_FILES:
+            raise _http_error(404)
         return "def test_a_thing():\n    pass\n"
 
     return fetch, asked
@@ -2522,10 +3254,10 @@ def test_a_503_of_a_configuration_file_is_tried_again_and_the_check_passes() -> 
             if len(asked) == 1:
                 raise _http_error(503)
             raise _http_error(404)
-        if name in COMPETING_CONFIGS:
-            raise _http_error(404)
         if name == PYPROJECT:
             return "[tool.pytest.ini_options]\n"
+        if name in CONFIG_FILES:
+            raise _http_error(404)
         return "def test_a_thing():\n    pass\n"
 
     _consumer_check(
@@ -2551,7 +3283,7 @@ def test_a_404_and_a_410_mean_that_an_optional_file_is_not_there() -> None:
             sleep=lambda s: None,
         )
 
-        assert len(asked) == 5, (code, asked)
+        assert len(asked) == 8, (code, asked)
 
 
 def test_a_network_that_is_not_there_is_tried_again_the_ordinary_number_of_times() -> None:
@@ -2571,7 +3303,7 @@ def test_a_network_that_is_not_there_is_tried_again_the_ordinary_number_of_times
             sleep=lambda s: None,
         )
 
-    assert len([url for url in asked if url.endswith("pytest.ini")]) == ATTEMPTS, asked
+    assert len([url for url in asked if url.endswith("/pytest.ini")]) == ATTEMPTS, asked
 
 
 def test_a_network_that_is_not_there_of_a_configuration_file_is_a_failure_in_ci() -> None:

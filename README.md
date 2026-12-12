@@ -848,10 +848,15 @@ invariants".
 
 Every file of a consumer is asked for with the SAME machinery, the same
 retry policy and the same budget: the test files, the `pyproject.toml` that
-says how the consumer collects its tests, and the `pytest.ini`, `tox.ini`
-and `setup.cfg` that would take that job away from it. The absence of one
-of those last three is an answer and not a failure, and an error while
-asking for one is a failure and not an absence.
+says how the consumer collects its tests, and every other file that may
+hold the configuration of pytest beside it - a `pytest.toml`, a
+`.pytest.toml`, a `pytest.ini`, a `.pytest.ini`, a `tox.ini` or a
+`setup.cfg`. pytest reads ONE of those files, the first that matches, and
+the checker reads the same one: the absence of any of them is an answer and
+not a failure, and an error while asking for one is a failure and not an
+absence. A configuration the checker cannot read faithfully - a setting of
+a shape pytest itself refuses, or one that depends on a version of pytest
+the consumer does not pin - is a failure and not a set of defaults.
 
 ## The experiments
 

@@ -16,6 +16,33 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Fixed
+
+- THE CONFIGURATION OF PYTEST IS DISCOVERED IN FULL. The checker of the
+  contract matrix asked for a `pytest.ini`, a `tox.ini` and a
+  `setup.cfg` beside the `pyproject.toml` of a consumer, and it did not
+  ask for the `pytest.toml` and the `.pytest.toml` of pytest 9, nor for
+  the hidden `.pytest.ini`: a consumer whose configuration pytest reads in
+  one of those files was read with the WRONG settings, and the check did
+  not know it. The checker now asks for EVERY file pytest may read at the
+  root of a consumer - `pytest.toml`, `.pytest.toml`, `pytest.ini`,
+  `.pytest.ini`, `pyproject.toml`, `tox.ini` and `setup.cfg` - and it
+  reads the settings from the file pytest reads, with the priority of
+  pytest: the FIRST file that matches is the configuration, and a file that
+  does not match - a `tox.ini` without a `[pytest]` section - is a file
+  pytest ignores and not a reason to refuse. The native `[tool.pytest]`
+  table of pytest 9 is read beside the `[tool.pytest.ini_options]` of
+  pytest 6, the version of pytest a consumer may be using is read from the
+  dependency metadata of that consumer, and a configuration the checker
+  cannot read faithfully - a setting of a shape pytest itself refuses, or
+  one that depends on a version of pytest the consumer does not pin - is a
+  FAILURE and not a set of defaults. The checker is still not a simulator
+  of pytest: it reads a limited subset of the settings, it runs no code of
+  a consumer, and it reproduces neither the plugins nor the hooks nor the
+  `conftest.py` of a consumer. The budget of the whole check is a MINUTE
+  now, and not half a minute: the check asks for seven files beside every
+  consumer, and it is still ONE budget that both consumers share.
+
 ### Added
 
 - THE CGROUP V2 EXPERIMENT, AND IT IS OUTSIDE THE PACKAGE. The directory
@@ -103,10 +130,11 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   is never a skip, and an error the checker does not know is a failure too.
   Every file of a consumer is asked for with that one machinery and that one
   budget: the test files, the `pyproject.toml` that says how the consumer
-  collects its tests, and the `pytest.ini`, `tox.ini` and `setup.cfg` that
-  would take that job away from it. The absence of one of those last three
-  is an answer and not a failure, and an error while asking for one is a
-  failure and not an absence.
+  collects its tests, and every other file that may hold the configuration
+  of pytest beside it - a `pytest.toml`, a `.pytest.toml`, a
+  `pytest.ini`, a `.pytest.ini`, a `tox.ini` or a `setup.cfg`. The
+  absence of any of them is an answer and not a failure, and an error while
+  asking for one is a failure and not an absence.
   The nine rules of the gate are written out in
   `docs/contract-matrix.md` under "The invariants".
   What the check proves is that a name EXISTS and not that it MEANS what the
