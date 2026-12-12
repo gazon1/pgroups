@@ -72,6 +72,16 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   attack surface and the limits are in `experiments/host_root/README.md`,
   and the history of the review rounds that shaped the experiment is in
   `experiments/host_root/DEVELOPMENT.md`.
+- THE CONTRACT MATRIX, FOR THE TWO CONSUMERS. `docs/contract-matrix.md`
+  maps every contract of this package to the library's own proof of it and
+  to the test in `chatgpt-use` and in `agent-isolation` that checks the same
+  promise - and it names the gaps, where a consumer checks nothing about a
+  contract yet. Both consumers pin a RELEASED wheel of this package and
+  check the library against the mechanics they already run, so a change to a
+  contract has to reach them as a broken test and not as a surprise. The map
+  is CHECKED by `tests/test_contract_matrix.py`: a library test that was
+  renamed, or a consumer test that is not there at the pinned commit, fails
+  the suite of this package. Nothing in `src/process_kit` changed.
 
 ## [0.3.0] - 2026-12-11
 

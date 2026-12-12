@@ -809,6 +809,21 @@ mechanics, and the consumer keeps the policy. A port that changes a
 consumer's promise is not a port, and each adapter gets a parity test
 before the old implementation is removed.
 
+## The contract matrix
+
+The rules above are the contract, and the two consumers check them against
+the library they pin. `docs/contract-matrix.md` is the MAP: every contract,
+the library's own proof of it, and the test in `chatgpt-use` and in
+`agent-isolation` that checks the same promise - and the gaps, where a
+consumer checks nothing about it yet.
+
+The map is CHECKED, not written and forgotten: `tests/test_contract_matrix.py`
+reads it, and a name in it that does not exist - a library test that was
+renamed, or a consumer test that is not there at the pinned commit - fails
+the library's own suite. A change to a contract therefore shows up as a
+broken test, in the library and in the consumer it belongs to, and not as a
+surprise in a consumer nobody connected to the change.
+
 ## The experiments
 
 Two directories measure things the package deliberately does NOT do. They
