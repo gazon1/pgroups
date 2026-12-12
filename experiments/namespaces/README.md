@@ -103,7 +103,16 @@ that named it.
 
 The setup order is enforced by a PROTOCOL and not by a sleep: the child
 unshares the user namespace, says so, and WAITS for the parent to write
-the maps before it enters anything else.
+the maps before it enters anything else.  Seccomp needs no namespace at
+all - it is a filter on the process - so it is measured without one.
+
+### The baseline is mandatory, and it is not a layer
+
+`no_new_privs=1` is set for EVERY profile after the layers are entered,
+including the empty one: it is the baseline of #14, and a profile that
+turned it off would be a profile that is not the one this experiment
+claims to measure.  The test reads `NoNewPrivs` back out of the status of
+every profile.
 
 ### The mapping, and why the order is a prerequisite
 
@@ -156,11 +165,15 @@ namespace "not entered", and the experiment checks `pid_for_children`.
 ### 4. The network namespace is empty, and the boundary is what makes it a policy
 
 A new network namespace has the loopback and nothing else, and egress is
-refused with `ENETUNREACH` because there is no route.  That is NOT a
-policy by itself, and the experiment says so: the second half of the
-measurement is that the process may NOT join the host's network namespace
-(`setns` refused with `EPERM`).  An empty namespace that could be left is
-not a boundary.
+refused with `ENETUNREACH` because there is no route.  The loopback is
+brought UP on purpose (`IFF_UP` is set on top of its flags, and the flags
+are read back), so that "the interface exists" and "the interface is up"
+are not confused: an interface that exists and is down is not a network
+the workload could use.  Even with the loopback up, egress is refused, and
+that is NOT a policy by itself - the experiment says so: the second half of
+the measurement is that the process may NOT join the host's network
+namespace (`setns` refused with `EPERM`).  An empty namespace that could be
+left is not a boundary.
 
 ### 5. The mount namespace: the root is private, the bind works, the read-only does not
 

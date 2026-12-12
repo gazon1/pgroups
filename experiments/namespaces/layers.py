@@ -28,6 +28,7 @@ required for the root Supervisor of #14 - it is not measured here.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import json
 import os
@@ -501,7 +502,15 @@ def spawn(profile: Profile, spec: dict, scratch: Path, argv: list[str] | None = 
 
 
 def reap(pid: int, timeout: float = 10.0) -> str:
-    """Wait for a child, bounded, and say what happened: REAPED/GONE/TIMED OUT."""
+    """Wait for a child, bounded, and say what happened: REAPED/GONE/TIMED OUT.
+
+    The wait is bounded on both sides: a child that does not end within the
+    timeout is killed, and the kill is followed by another BOUNDED wait - a
+    blocking `waitpid` after the kill would be a wait without a deadline
+    again, on a child that a signal may not end (an uninterruptible sleep
+    of the kernel).  A child that is still there after both is TIMED OUT
+    and not cleaned up.
+    """
 
     deadline = time.monotonic() + timeout
     while True:
@@ -512,28 +521,49 @@ def reap(pid: int, timeout: float = 10.0) -> str:
         if waited == pid:
             return "REAPED"
         if time.monotonic() >= deadline:
-            os.kill(pid, 9)
-            os.waitpid(pid, 0)
-            return "TIMED OUT"
+            break
         time.sleep(0.01)
+    with contextlib.suppress(OSError):
+        os.kill(pid, 9)
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        try:
+            waited, _status = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            return "GONE"
+        if waited == pid:
+            return "REAPED"
+        time.sleep(0.01)
+    return "TIMED OUT"
 
 
 def set_lo_up() -> dict:
-    """Bring the loopback interface up, and say what the ioctl answered."""
+    """Bring the loopback interface up, and say what the kernel did.
+
+    The flags of `lo` are read, `IFF_UP` is set on top of them, and the flags
+    are read back: a write of the flags that are already there changes
+    nothing, and the up interface is the one with `IFF_UP` in its flags after
+    the write - not the one whose ioctl returned zero.
+    """
 
     import fcntl
 
     flags_before = _lo_flags()
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        request = struct.pack("16sH", b"lo", flags_before) + b"\x00" * 22
+        request = struct.pack("16sH", b"lo", flags_before | IFF_UP) + b"\x00" * 22
         try:
             fcntl.ioctl(sock, 0x8914, request)  # SIOCSIFFLAGS
         except OSError as exc:
             return {"before": flags_before, "up": False, "errno": exc.errno, "error": exc.strerror}
-        return {"before": flags_before, "after": _lo_flags(), "up": True}
+        after = _lo_flags()
+        return {"before": flags_before, "after": after, "up": bool(after & IFF_UP)}
     finally:
         sock.close()
+
+
+IFF_UP = 0x1
+IFF_LOOPBACK = 0x8
 
 
 def _lo_flags() -> int:
@@ -681,6 +711,19 @@ def lsm_label() -> str:
         return f"<unreadable: {exc}>"
 
 
+class SeccompRefused(Exception):
+    """A seccomp filter that was asked for could not be installed.
+
+    It carries the errno of the kernel, so that the report can say WHY the
+    profile was refused - and it is an exception and not a silent skip:
+    a profile that cannot be installed fails CLOSED.
+    """
+
+    def __init__(self, errno: int, message: str) -> None:
+        super().__init__(message)
+        self.errno = errno
+
+
 def install_seccomp(profile: str) -> int:
     """Install the seccomp filter a profile names, and return the prctl answer.
 
@@ -688,15 +731,20 @@ def install_seccomp(profile: str) -> int:
     filter that permits everything, "deny" refuses `mount` and `unshare`
     with EPERM and permits everything else, and "invalid" is a program the
     kernel cannot install - the FAIL CLOSED case.
+
+    `no_new_privs=1` is set first, and it is what a filter needs: a process
+    that may gain privileges through an exec may not install one.  It is a
+    property of the process, not a layer, and it is the baseline of #14.
     """
 
     handle = libc()
     if handle.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
-        return -1
+        err = ctypes.get_errno()
+        raise SeccompRefused(err, f"no_new_privs was refused: {os.strerror(err)}")
     if profile == "allow":
         program = _bpf([(0x06, 0, 0, SECCOMP_RET_ALLOW)])
     elif profile == "deny":
-        denied = (os.SYS_mount if hasattr(os, "SYS_mount") else 165, 272)  # mount, unshare
+        denied = (SYS_mount, SYS_unshare)
         instructions: list[tuple[int, int, int, int]] = [(0x20, 0, 0, 0)]  # ld nr
         for number in denied:
             instructions.append((0x15, 0, 1, number))  # jeq nr, skip ret
@@ -707,4 +755,19 @@ def install_seccomp(profile: str) -> int:
         program = _bpf([(0xFF, 0, 0, 0)])  # an opcode the kernel does not know
     else:
         raise ValueError(f"unknown seccomp profile: {profile!r}")
-    return _install(program)
+    answer = _install(program)
+    if answer != 0:
+        err = ctypes.get_errno()
+        raise SeccompRefused(err, f"the filter was refused: {os.strerror(err)}")
+    return answer
+
+
+SYS_mount = 165
+SYS_unshare = 272
+"""The syscall numbers of x86_64, which is the architecture this experiment supports.
+
+The deny filter names them, and a seccomp filter is per-architecture: on
+another architecture the numbers would name other calls, so the experiment
+says which architecture it is written for instead of pretending to be
+portable.
+"""
