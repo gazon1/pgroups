@@ -623,7 +623,11 @@ def scenario_pid_paths() -> dict:
             except OSError as exc:
                 result["stop"] = f"refused {exc.errno}: {exc.strerror}"
         result["runner_reaped"] = layers.reap(pid)
-        pid = 0  # reaped: the finally has nothing left to do
+        # Only a reaped (or already gone) runner is one this process no longer
+        # owns: a reap that TIMED OUT leaves a live child, and the finally gets
+        # one more bounded attempt instead of being skipped.
+        if result["runner_reaped"] in ("REAPED", "GONE"):
+            pid = 0
         return result
     finally:
         # The runner is a child of this process and it is reaped on EVERY
