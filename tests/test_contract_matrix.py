@@ -680,6 +680,76 @@ def test_the_table_of_the_matrix_is_in_the_check_of_the_document() -> None:
             assert _key(reference) in {_key(one) for one in everything[repo]}, reference
 
 
+def test_the_whole_chain_of_the_check_walks_the_names_of_the_prose() -> None:
+    """The PUBLIC way in - `consumer_check` - walks the names of the
+    prose as well as the names of the table.
+
+    This is the whole chain in one test: the document is read, the names
+    of the table and of the prose become ONE set of names, the file is
+    asked for at the pinned commit ONCE, and a name of the prose that is
+    not there is a FAILURE that says WHERE the name stands. A wiring
+    that loses the prose between the reading of the document and this
+    entry point would leave the document green with a stale name in it.
+    """
+    asked: list[str] = []
+
+    def fetch(url: str, timeout: float) -> str:
+        asked.append(url)
+        return "def test_a_thing():\n    pass\n\ndef test_another_thing():\n    pass\n"
+
+    # A name of the prose ALONE, that is there, passes.
+    only_prose = _document_with_prose(
+        [["A contract", _library_reference(), "-", "-"]],
+        ["- The tree is " + _consumer_reference("chatgpt-use", "test_a_thing") + "."],
+    )
+
+    checker.consumer_check(only_prose, fetch=fetch, ci=False)
+
+    assert len(asked) == 1, asked
+    assert PINS["chatgpt-use"] in asked[0], asked
+
+    # A file that the table names and the prose names too is asked for
+    # ONCE, and every name of it is looked for in what came back.
+    asked.clear()
+    both = _document_with_prose(
+        [
+            [
+                "A contract",
+                _library_reference(),
+                _consumer_reference("chatgpt-use", "test_a_thing"),
+                "-",
+            ]
+        ],
+        ["- The tree is " + _consumer_reference("chatgpt-use", "test_another_thing") + "."],
+    )
+
+    checker.consumer_check(both, fetch=fetch, ci=False)
+
+    assert len(asked) == 1, asked
+
+    # A name of the prose that is NOT at the pinned commit is a failure,
+    # and the error says where the name stands, which consumer it is,
+    # which file it names and which name it names.
+    stale = _document_with_prose(
+        [["A contract", _library_reference(), "-", "-"]],
+        [
+            "- The tree is "
+            + _consumer_reference("chatgpt-use", "test_a_name_that_is_not_there")
+            + "."
+        ],
+    )
+
+    with pytest.raises(pytest.fail.Exception) as failure:
+        checker.consumer_check(stale, fetch=fetch, ci=False)
+
+    message = str(failure.value)
+    assert "The differences" in message, message
+    assert "line" in message, message
+    assert "chatgpt-use" in message, message
+    assert "tests/python/test_process_kit.py" in message, message
+    assert "test_a_name_that_is_not_there" in message, message
+
+
 def test_a_reference_of_the_prose_is_checked_the_way_a_reference_of_the_table_is() -> None:
     """A name of the prose is a name: it is asked for of the server and
     the declaration is looked for in the file it names."""
