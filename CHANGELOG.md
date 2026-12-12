@@ -16,6 +16,85 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Changed
+
+- THE CHECKER OF THE CONTRACT MATRIX IS A STATIC INVENTORY, AND NOT A
+  SIMULATOR OF PYTEST. The checker used to read the configuration of
+  pytest of a consumer - the `pytest.ini`, the `tox.ini`, the
+  `setup.cfg`, the `pyproject.toml` and the newer `pytest.toml` files -
+  and to work out the version of pytest the consumer RUNS out of its lock
+  file, so that it could refuse a name that the consumer would not
+  collect. That promise was not kept and could not be: a `conftest.py`,
+  a plugin, a hook, a decorator, a `testpaths`, a `norecursedirs` and the
+  command line of the consumer take part in the collection, and none of
+  them is knowable from a static reading of another repository. The
+  checker now proves what it CAN prove: that the row of the matrix is well
+  formed, that a reference names ONE file and ONE declaration in it, that
+  a DECLARATION with that name is in that file at the pinned commit under
+  the naming convention of the two repositories, that the contract tests
+  of the library are named in the rows of their contracts, that the gap
+  lists are the gap lists of the table, and that the references of the
+  table and of the differences are not stale. It reads NO configuration
+  of pytest, it opens NO lock file, it parses nothing but Python, and it
+  runs no code of a consumer. The naming convention of the repository is
+  the convention and not a promise: a class with an `__init__` or a
+  `__test__ = False` still holds a declaration, and the checker does not
+  pretend to know what pytest would do with it. The proving of the
+  collection is the work of the CI of the consumers themselves, with their
+  own pytest and their own environment, and it is the work of
+  `chatgpt-use` #85 and `agent-isolation` #86.
+- THE NETWORK OF THE CHECK IS SMALLER. Only the files the matrix NAMES
+  are asked for, and no other file of a consumer is fetched at all: no
+  configuration file of pytest and no lock file. Every file that is asked
+  for must be there, and its absence - a 404, a 410 - is a FAILURE and
+  not an answer, because a file that is not there at the pinned commit is
+  a name of the map that points at nothing. The rules of the transport
+  are the same: the pinned SHA and no other, a permanent answer without a
+  second try, a transient answer with a bounded number of tries and the
+  `Retry-After` in both of its forms, a network that is not there a skip
+  on a developer's machine and a failure in CI, a server that answered and
+  stayed down a failure in both, a TLS failure and an error the checker
+  does not know always failures, and ONE budget that the two consumers
+  share and that no request starts after.
+
+- A SERVER THAT ANSWERED IS NOT A NETWORK THAT IS NOT THERE. The checker
+  of the contract matrix turned a 503 that stayed down into a local SKIP,
+  next to a network that is not there: the server WAS there and said no,
+  and a skip hid an unwell GitHub behind an offline run. A service that
+  stayed down is a FAILURE now, locally and in CI, and the offline skip
+  is for a network and for nothing else - a name that does not resolve, a
+  refused connection, a timeout.
+
+- THE PATH OF A REFERENCE STAYS INSIDE THE TESTS. The path of a reference
+  was checked with a prefix, so `tests/../../src/test_fake.py` was a path
+  of the tests: the checker proved that a declaration was there and named
+  a file that is not one. The path is now read by its SEGMENTS: a `..`,
+  an absolute path, a backslash, an empty segment and a character that
+  says "this is a URL and not a path" are all refusals, and they are
+  refused BEFORE anything is asked of a server. The references of the
+  library, of the consumers and of the prose of the document go through
+  the same check.
+
+- THE MATRIX IS THE SET OF CONTRACTS THAT WAS CHOSEN. A contract that was
+  twice in the table overwrote the first one silently, and a row that was
+  added by hand was a contract nobody watches. The contracts of the table
+  ARE now the contracts that were chosen: a contract that is twice, a
+  contract that was not chosen and a contract that is missing are all
+  failures, and the error names the lines and the contract.
+
+- THE REFERENCES OF THE PROSE ARE CHECKED TOO. The differences section
+  named the tests of the consumers, and the checker read the names of the
+  TABLE only: a name of the prose that was renamed or removed left the CI
+  green, and a document that promises its references are fresh did not
+  keep the promise. The document is ONE document now: the names of the
+  table and the names of the prose are ONE set of names, they are read the
+  same way, they are refused the same way before anything is asked of a
+  server, and they are asked for of the server the same way. A file that
+  is named in two places is asked for ONCE, and every name of it is looked
+  for in what came back. The error about a name that is not there says
+  WHERE the name stands: the section and the line of the document, the
+  consumer, the path and the name.
+
 ### Added
 
 - THE CGROUP V2 EXPERIMENT, AND IT IS OUTSIDE THE PACKAGE. The directory
@@ -72,6 +151,50 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   attack surface and the limits are in `experiments/host_root/README.md`,
   and the history of the review rounds that shaped the experiment is in
   `experiments/host_root/DEVELOPMENT.md`.
+- THE CONTRACT MATRIX, FOR THE TWO CONSUMERS. `docs/contract-matrix.md`
+  maps every contract of this package to the library's own proof of it and
+  to the test in `chatgpt-use` and in `agent-isolation` that checks the same
+  promise - and it names the gaps, where a consumer checks nothing about a
+  contract yet. Both consumers pin a RELEASED wheel of this package and
+  check the library against the mechanics they already run, so a change made
+  here reaches a consumer when it is released and the consumer bumps its
+  pin, and not before. The map is CHECKED by
+  `tests/test_contract_matrix.py`: a library test that was
+  renamed, or a consumer test that is not there at the pinned commit, fails
+  the suite of this package. The checker is STRICT: a malformed row, a row
+  with the wrong number of cells, a wrong header, a reference that is twice
+  in one cell, a reference of the wrong consumer, a reference that names a
+  FILE and not a test, a cell that carries text around its references, a gap
+  list that is not the gap list of the table and a consumer file that answers
+  404 or 410 at the pinned commit all FAIL, and a broken row is refused and
+  not dropped. A reference names ONE test under the naming convention of the
+  two repositories: a function of the module or a method of a class, and
+  not a nested function and not a name that only looks like a test. The
+  checker proves that the DECLARATION with that name is there, and it does
+  not prove that pytest collects it: the collection of a consumer is the
+  business of the pytest of the consumer, in the environment of the
+  consumer, and the checker reads no configuration of pytest and opens no
+  lock file.
+  A network that is not there at all is a skip on a developer's own machine
+  and a FAILURE in CI, and the two are told apart from a PERMANENT answer
+  and from a TEMPORARY one: a 404 and a 410 fail at once, and a 408, a 429
+  and a 5xx are tried again a bounded number of times. The `Retry-After`
+  header is read in both of its forms - a number of seconds and a date - and
+  a wait may not carry the work past the budget of the WHOLE check, which the
+  two consumers SHARE. A TLS failure is not a network that is not there and
+  is never a skip, and an error the checker does not know is a failure too.
+  Only the files the matrix NAMES are asked for, with that one machinery
+  and that one budget, and no other file of a consumer is fetched at all:
+  no configuration file of pytest and no lock file. Every file that is
+  asked for must be there, and its absence is a failure.
+  The nine rules of the gate are written out in
+  `docs/contract-matrix.md` under "The invariants".
+  What the check proves is that a name EXISTS and not that it MEANS what the
+  row says, nor that the test runs this library. The map is an INVENTORY of
+  the contracts and their proofs, and it is not yet a cross-repository
+  compatibility gate: the enforcement across the repositories is the work
+  of `chatgpt-use` #85 and `agent-isolation` #86, and this map is the
+  inventory they are built on. Nothing in `src/process_kit` changed.
 
 ## [0.3.0] - 2026-12-11
 
