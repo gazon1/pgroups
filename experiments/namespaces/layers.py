@@ -489,14 +489,23 @@ def spawn(profile: Profile, spec: dict, scratch: Path, argv: list[str] | None = 
     os.close(go_read)
     if "user" in profile.layers:
         os.read(up_read, 1)
+        os.close(up_read)
         try:
             _map_user_namespace(pid, profile.uid_map)
-        except (LayerUnavailable, LayerBroken, OSError) as exc:
+        except (LayerUnavailable, LayerBroken, OSError, subprocess.TimeoutExpired) as exc:
             os.write(2, f"the map was not written: {exc}\n".encode())
+            # The child is blocked on the handshake: the pipe is closed so it
+            # may leave, and it is killed and REAPED whatever it does - a
+            # child that stays is a corpse of this process and a leaked pipe.
             os.close(go_write)
-            os.waitpid(pid, 0)
+            with contextlib.suppress(OSError):
+                os.kill(pid, 9)
+            with contextlib.suppress(ChildProcessError):
+                os.waitpid(pid, 0)
             raise
         os.write(go_write, b"G")
+    else:
+        os.close(up_read)
     os.close(go_write)
     return pid
 
