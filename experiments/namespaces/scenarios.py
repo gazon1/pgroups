@@ -567,6 +567,9 @@ def scenario_pid_paths() -> dict:
             local = child.get("pid_in_namespace")
             result["local_equals_host"] = local == child_pid
             result["a_host_kill_by_the_local_pid_would_reach"] = _what_pid_is(local)
+            # The name of the workload itself, so that the test compares the
+            # local pid with the workload and not with a name of this host.
+            result["workload_comm"] = _what_pid_is(child_pid)
         # The stop path: the host kills the workload by its HOST pid, and the
         # runner (its parent) reaps it.
         if child_pid:
