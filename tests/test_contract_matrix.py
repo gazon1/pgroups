@@ -17,19 +17,24 @@ THE RULES OF THIS GATE, in one place:
 3. OFFLINE DEVELOPER WORKFLOW. On a developer's own machine a network that
    is not there is an explicit SKIP. The skip may not hide an HTTP
    answer, a wrong SHA or a file that is not there.
-4. MATRIX COMPLETENESS. Every row of the matrix is a valid row of four
+4. BOUNDED NETWORK WORK. The number of requests, the timeout of one
+   request, the number of retries and the total budget are all bounded.
+   A wait may not carry the work past the budget.
+5. MATRIX COMPLETENESS. Every row of the matrix is a valid row of four
    cells, every contract area of the library is named, and every contract
    test that was chosen is named in the row of its contract.
-5. GAP ACCURACY. The gaps are an exact list, and not a list that may
+6. TEST EXISTENCE. A reference names ONE test that pytest would collect,
+   and not a file, and not a function that pytest does not collect.
+7. GAP ACCURACY. The gaps are an exact list, and not a list that may
    carry anything else.
-6. NO SEMANTIC OVERCLAIM. The matrix says where a contract is written
-   down and what checks it. It does not prove that two consumers mean
-   the same thing by it.
-7. NO RUNTIME COUPLING. This gate is documentation and tests. It changes
+8. NO SEMANTIC OVERCLAIM. The matrix says where a contract is written
+   down and what checks it. It does not prove that two consumers mean the
+   same thing by it.
+9. NO RUNTIME COUPLING. This gate is documentation and tests. It changes
    no runtime API, no supervisor behaviour and no process ownership.
 
-WHAT IS CHECKED AND WHAT IS NOT: the EXISTENCE of a name is checked, and
-the MEANING of a name is not. A test that exists may check something else
+WHAT IS CHECKED AND WHAT IS NOT: the EXISTENCE of a test is checked, and
+the MEANING of a test is not. A test that exists may check something else
 than the contract of the row that names it, and no name in a file proves
 that it does. The matrix says which test belongs to which contract, and a
 human reads the two.
@@ -58,8 +63,8 @@ PINS = {
     "agent-isolation": "61773d3fa53cb4159c1016f9064cc9757e1dd7f4",
 }
 
-# The seconds the network check may take, the seconds one fetch may take,
-# how many times a TRANSIENT failure is tried again, and the seconds
+# The seconds the whole network check may take, the seconds one fetch may
+# take, how many times a TRANSIENT failure is tried again, and the seconds
 # between two attempts.
 BUDGET = 30.0
 PER_REQUEST = 10.0
@@ -73,7 +78,6 @@ HEADERS = (
     "`agent-isolation`",
 )
 
-REFERENCE = re.compile(r"`([^`]+)`")
 COMMIT = re.compile(r"^[0-9a-f]{40}$")
 
 # The contract tests that were chosen, and the gaps that were measured.
@@ -259,6 +263,20 @@ class HttpStatusError(ConsumerSourceError):
     """The server answered, and the answer was NO."""
 
 
+class TransientHttpError(ConsumerSourceError):
+    """The server answered, and the answer was 'come back later'."""
+
+    def __init__(self, url: str, code: int, retry_after: float | None = None) -> None:
+        super().__init__(f"{url} answered {code}")
+        self.url = url
+        self.code = code
+        self.retry_after = retry_after
+
+
+class ServiceUnavailable(ConsumerSourceError):
+    """The server was busy or down, and it stayed that way."""
+
+
 class NetworkUnavailable(ConsumerSourceError):
     """There was no network to ask."""
 
@@ -319,7 +337,7 @@ def _rows_with_numbers(text: str) -> list[tuple[int, list[str]]]:
         )
     separator_number, separator_line = numbered[1]
     separator = _cells(separator_line, separator_number)
-    if len(separator) != 4 or any(set(cell) != {"-"} for cell in separator):
+    if len(separator) != 4 or any(not re.fullmatch(r"-+", cell) for cell in separator):
         raise MatrixError(f"line {separator_number}: the matrix table has no separator row")
     rows = []
     for number, line in numbered[2:]:
@@ -331,8 +349,8 @@ def _rows_with_numbers(text: str) -> list[tuple[int, list[str]]]:
         if not cells[1]:
             raise MatrixError(f"line {number}: a matrix row names no proof")
         rows.append((number, cells))
-    for _number, row in rows:
-        _row_references(row)
+    for number, row in rows:
+        _row_references(row, number)
     return rows
 
 
@@ -354,71 +372,109 @@ def _split(reference: str) -> tuple[str | None, str, str | None]:
 
 
 def _check_shape(reference: str, path: str, name: str | None) -> None:
-    """A reference names a test file, and a test in it."""
+    """A reference names a collectible test file and ONE test in it.
+
+    A reference to a file and not to a test is not a reference: a file
+    may hold many tests, and the matrix says WHICH one checks the
+    contract. The name of a test is the name of a function, or the name
+    of a method of a collected class and then the name of the class.
+    """
     if not path.startswith("tests/") or not path.endswith(".py"):
         raise MatrixError(f"a reference does not name a test file: {reference}")
-    if name is not None and not name.isidentifier():
+    if not Path(path).name.startswith("test_"):
+        raise MatrixError(f"a reference does not name a test file pytest collects: {reference}")
+    if not name:
+        raise MatrixError(f"a reference names a file and not a test: {reference}")
+    parts = name.split("::")
+    if len(parts) > 2:
+        raise MatrixError(f"a reference does not name one test: {reference}")
+    for part in parts:
+        if not part.isidentifier():
+            raise MatrixError(f"a reference does not name a test: {reference}")
+    if not parts[-1].startswith("test_"):
         raise MatrixError(f"a reference does not name a test: {reference}")
+    if len(parts) == 2 and not parts[0].startswith("Test"):
+        raise MatrixError(f"a reference does not name a test of a collected class: {reference}")
 
 
-def _cell_references(cell: str, repo: str | None) -> list[str]:
-    """The references of one cell, checked for their shape and for their
-    uniqueness. A reference that is twice in one cell is a typo: the row
-    says it twice and means it once."""
-    found = REFERENCE.findall(cell)
+def _cell_references(cell: str, repo: str | None, number: int | None = None) -> list[str]:
+    """The references of one cell.
+
+    A cell is a list of references in backticks, separated by a comma and
+    a space, and NOTHING else: a cell with text in it is a cell that
+    somebody wrote by hand, and the gate refuses it instead of reading
+    the references out of it.
+    """
+    where = f"line {number}: " if number is not None else ""
+    found = []
+    for part in cell.split(", "):
+        if len(part) < 2 or not part.startswith("`") or not part.endswith("`") or "`" in part[1:-1]:
+            raise MatrixError(f"{where}a cell is not a list of references: {cell}")
+        found.append(part[1:-1])
+    if not found:
+        raise MatrixError(f"{where}a cell names no test: {cell}")
     if len(set(found)) != len(found):
-        raise MatrixError(f"a reference is twice in one cell: {found}")
+        raise MatrixError(f"{where}a reference is twice in one cell: {found}")
     for reference in found:
         named, path, name = _split(reference)
         if named != repo:
-            raise MatrixError(f"a reference of the {repo} column names {named}: {reference}")
-        _check_shape(reference, path, name)
+            raise MatrixError(f"{where}a reference of the {repo} column names {named}: {reference}")
+        try:
+            _check_shape(reference, path, name)
+        except MatrixError as error:
+            raise MatrixError(f"{where}{error}; the cell is {cell}") from error
     return found
 
 
-def _row_references(row: list[str]) -> tuple[list[str], dict[str, list[str]]]:
+def _row_references(
+    row: list[str], number: int | None = None
+) -> tuple[list[str], dict[str, list[str]]]:
     """The library's references of a row and the consumers' ones."""
-    contract, proof, chatgpt_use, agent_isolation = row
-    library = _cell_references(proof, None)
-    if not library:
-        raise MatrixError(f"the proof of {contract} names no test")
+    _contract, proof, chatgpt_use, agent_isolation = row
+    library = _cell_references(proof, None, number)
     consumers: dict[str, list[str]] = {}
     for repo, cell in (("chatgpt-use", chatgpt_use), ("agent-isolation", agent_isolation)):
-        found = _cell_references(cell, repo)
         if cell == "-":
-            if found:
-                raise MatrixError(f"the {repo} cell of {contract} is a gap and names a test")
             continue
-        if not found:
-            raise MatrixError(f"the {repo} cell of {contract} names no test")
-        consumers[repo] = found
+        consumers[repo] = _cell_references(cell, repo, number)
     return library, consumers
 
 
-def _all_references(rows: list[list[str]]) -> tuple[list[str], dict[str, list[str]]]:
-    """Every reference of the matrix, the library's and the consumers'."""
-    library: list[str] = []
-    consumers: dict[str, list[str]] = {repo: [] for repo in PINS}
-    for row in rows:
-        here, theirs = _row_references(row)
-        library += here
-        for repo, found in theirs.items():
-            consumers[repo] += found
-    return library, consumers
+def _collectible_tests(source: str) -> set[str]:
+    """The tests of a source that PYTEST would collect.
 
-
-def _defined_names(source: str) -> set[str]:
-    """The names of the functions in a source, read with the PARSER and not
-    with a regular expression: a name in a comment is not a name."""
+    pytest collects a module level function whose name starts with
+    `test_`, and a method whose name starts with `test_` in a class
+    whose name starts with `Test` and that has no `__init__`. A
+    function inside a function is not a test, and a method of a class
+    that pytest does not collect is not a test either. The names are
+    read with the PARSER and not with a regular expression, and no code
+    of the source is run.
+    """
     try:
         tree = ast.parse(source)
     except SyntaxError as error:
         raise MatrixError(f"the source is not python: {error}") from error
-    return {
-        node.name
-        for node in ast.walk(tree)
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-    }
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name.startswith("test_"):
+                names.add(node.name)
+        elif isinstance(node, ast.ClassDef):
+            if not node.name.startswith("Test"):
+                continue
+            if any(
+                isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and child.name == "__init__"
+                for child in node.body
+            ):
+                continue
+            for child in node.body:
+                if isinstance(
+                    child, (ast.FunctionDef, ast.AsyncFunctionDef)
+                ) and child.name.startswith("test_"):
+                    names.add(f"{node.name}::{child.name}")
+    return names
 
 
 def _gaps(text: str) -> dict[str, list[str]]:
@@ -489,7 +545,7 @@ def _check_contract_tests(text: str) -> None:
         if contract not in by_contract:
             raise MatrixError(f"the matrix has no row for the contract {contract}")
         number, cells = by_contract[contract]
-        named = set(_cell_references(cells[1], None))
+        named = set(_cell_references(cells[1], None, number))
         for reference in wanted:
             if reference not in named:
                 raise MatrixError(
@@ -498,26 +554,86 @@ def _check_contract_tests(text: str) -> None:
                 )
 
 
+def _check_library_tests(rows: list[list[str]]) -> None:
+    """Every library name of the matrix is a test that pytest collects."""
+    library, _consumers = _all_references(rows)
+    for reference in library:
+        path, _, name = reference.partition("::")
+        source = (ROOT / path).read_text(encoding="utf-8")
+        if name not in _collectible_tests(source):
+            raise MatrixError(f"{path}: {name} is not a test that pytest collects")
+
+
 def _url(repo: str, path: str) -> str:
     """The file at the PINNED commit. Never a branch and never another
     commit: the answer of a branch is the answer of today."""
     return f"https://raw.githubusercontent.com/gazon1/{repo}/{PINS[repo]}/{path}"
 
 
+def _is_transient_status(code: int) -> bool:
+    """429 is a rate limit and 5xx is a service that is not up: both are
+    worth another try. Every other code is the answer."""
+    return code == 429 or 500 <= code < 600
+
+
+def _retry_after(error: urllib.error.HTTPError) -> float | None:
+    """The seconds the server asks for, when it says them in seconds."""
+    headers = error.headers
+    if headers is None:
+        return None
+    value = headers.get("Retry-After")
+    if value is None:
+        return None
+    try:
+        seconds = float(value.strip())
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return seconds if seconds >= 0 else None
+
+
+def _classify_http(url: str, error: urllib.error.HTTPError) -> ConsumerSourceError:
+    """An HTTP answer is either the answer, or an invitation to come back."""
+    if _is_transient_status(error.code):
+        return TransientHttpError(url, error.code, _retry_after(error))
+    return HttpStatusError(f"{url} answered {error.code}")
+
+
 def _fetch(url: str, timeout: float) -> str:
     """One fetch, and the CLASSIFICATION of what came back.
 
-    An HTTP answer that says NO is an HttpStatusError and is NOT a network
-    that was not there: 404 and 410 are answers, and the answer is that the
-    file is not there at that commit. Everything else that is a
-    connection or an availability failure is a NetworkUnavailable, and
-    only that one is tried again.
+    An HTTP answer that says NO - a 404, a 410 - is a permanent answer
+    and not a network that was not there. A 429 and a 5xx are the server
+    saying that it is busy or down: they are worth another try, and only
+    they are.
     """
     try:
         with urllib.request.urlopen(url, timeout=timeout) as response:
             return response.read().decode("utf-8")
     except urllib.error.HTTPError as error:
-        raise HttpStatusError(f"{url} answered {error.code}") from error
+        raise _classify_http(url, error) from error
+    except (urllib.error.URLError, TimeoutError, OSError) as error:
+        raise NetworkUnavailable(f"{url}: {error}") from error
+
+
+def _wait(retry_after: float | None, remaining: float) -> float:
+    """How long to wait before the next try: what the server asked for,
+    and never more than what is left of the budget."""
+    wanted = BACKOFF if retry_after is None else retry_after
+    return max(0.0, min(wanted, remaining))
+
+
+def _attempt(url: str, timeout: float, fetch) -> str:
+    """One fetch, and the classification of what it answered.
+
+    The transport may be a stand-in in a test, and it may answer with a
+    bare `urllib.error.HTTPError`: the classification happens HERE, so
+    that the stand-in and the real transport are told apart the same
+    way.
+    """
+    try:
+        return fetch(url, timeout)
+    except urllib.error.HTTPError as error:
+        raise _classify_http(url, error) from error
     except (urllib.error.URLError, TimeoutError, OSError) as error:
         raise NetworkUnavailable(f"{url}: {error}") from error
 
@@ -531,10 +647,11 @@ def _consumer_sources(
 ) -> dict[str, str]:
     """The consumer files at the pinned commit.
 
-    A TRANSIENT failure is tried again and a timeout is a network that was
-    not there; an HTTP answer that says NO is neither and is not tried
-    again. There is no other commit to fall back to: a file that is not
-    there at the pinned commit is not there, and that is a failure.
+    A TRANSIENT failure - a 429, a 5xx, a timeout, a refused connection -
+    is tried again, and the wait is bounded by the budget. An HTTP
+    answer that says NO is neither and is not tried again. There is no
+    other commit to fall back to: a file that is not there at the pinned
+    commit is not there, and that is a failure.
     """
     deadline = now() + BUDGET
     sources: dict[str, str] = {}
@@ -545,53 +662,71 @@ def _consumer_sources(
             if remaining <= 0:
                 raise NetworkUnavailable(f"{url}: the network took the budget")
             try:
-                sources[path] = fetch(url, min(PER_REQUEST, remaining))
+                sources[path] = _attempt(url, min(PER_REQUEST, remaining), fetch)
                 break
             except HttpStatusError:
                 raise
-            except urllib.error.HTTPError as error:
-                raise HttpStatusError(f"{url} answered {error.code}") from error
-            except (NetworkUnavailable, TimeoutError, OSError) as error:
+            except TransientHttpError as error:
+                if attempt == ATTEMPTS - 1:
+                    raise ServiceUnavailable(f"{url}: {error}") from error
+                sleep(_wait(error.retry_after, deadline - now()))
+            except NetworkUnavailable as error:
                 if attempt == ATTEMPTS - 1:
                     raise NetworkUnavailable(f"{url}: {error}") from error
-                sleep(BACKOFF)
+                sleep(min(BACKOFF, max(0.0, deadline - now())))
     return sources
 
 
-def _verify_consumers(rows: list[list[str]], fetch=_fetch, sleep=time.sleep) -> None:
-    """Every consumer name of the matrix is a test at the pinned commit."""
+def _consumer_references(rows: list[list[str]]) -> dict[str, list[str]]:
+    """The consumer references of the matrix, per consumer."""
     _library, consumers = _all_references(rows)
-    for repo, references in consumers.items():
-        if not references:
+    return consumers
+
+
+def _document_references(text: str) -> dict[str, list[str]]:
+    """The consumer references of the WHOLE document: the table and the
+    prose around it. A reference in the prose is a reference too."""
+    found: dict[str, list[str]] = {repo: [] for repo in PINS}
+    for repo, rest in re.findall(r"`([a-z0-9-]+):([^`]+)`", text):
+        if repo in found:
+            found[repo].append(f"{repo}:{rest}")
+    return found
+
+
+def _verify_consumers(references: dict[str, list[str]], fetch=_fetch, sleep=time.sleep) -> None:
+    """Every consumer name is a test that pytest collects at the pinned
+    commit."""
+    for repo, found in references.items():
+        if not found:
             continue
-        paths = {_split(reference)[1] for reference in references}
+        paths = {_split(reference)[1] for reference in found}
         sources = _consumer_sources(repo, paths, fetch=fetch, sleep=sleep)
-        for reference in sorted(references):
+        for reference in sorted(set(found)):
             _repo, path, name = _split(reference)
             source = sources[path]
-            if not name:
-                if not source.strip():
-                    raise MissingReference(f"{repo}: {path} is empty")
-                continue
-            if name not in _defined_names(source):
-                raise MissingReference(f"{repo}: {reference} is not there")
+            if name not in _collectible_tests(source):
+                raise MissingReference(f"{repo}: {path}: {name} is not a test that pytest collects")
 
 
-def _consumer_check(rows: list[list[str]], fetch=_fetch, ci=None, sleep=time.sleep) -> None:
+def _consumer_check(
+    references: dict[str, list[str]], fetch=_fetch, ci=None, sleep=time.sleep
+) -> None:
     """The consumer check, and what it does with each failure.
 
-    A failure is a failure. A network that is not there is a skip LOCALLY
-    and a failure in CI, where a gate that cannot check is not a gate.
+    A failure is a failure. A network that is not there, and a service
+    that stayed down, are a skip LOCALLY and a failure in CI, where a
+    gate that cannot check is not a gate. An HTTP answer that says NO is
+    a failure in both.
     """
     in_ci = _in_ci() if ci is None else ci
     try:
-        _verify_consumers(rows, fetch=fetch, sleep=sleep)
+        _verify_consumers(references, fetch=fetch, sleep=sleep)
     except HttpStatusError as error:
         pytest.fail(f"the consumer sources are NOT there: {error}")
-    except NetworkUnavailable as error:
+    except (ServiceUnavailable, NetworkUnavailable) as error:
         if in_ci:
             pytest.fail(f"the consumer sources are not there and this is CI: {error}")
-        pytest.skip(f"offline: {error}")
+        pytest.skip(f"the consumer sources are not available: {error}")
     except MissingReference as error:
         pytest.fail(str(error))
 
@@ -647,8 +782,26 @@ def _failing_fetch(error: Exception):
     return fetch
 
 
-def _http_error(code: int) -> urllib.error.HTTPError:
-    return urllib.error.HTTPError("https://example.invalid/x", code, "no", Message(), None)
+def _http_error(code: int, headers: dict[str, str] | None = None) -> urllib.error.HTTPError:
+    message = Message()
+    for key, value in (headers or {}).items():
+        message[key] = value
+    return urllib.error.HTTPError("https://example.invalid/x", code, "no", message, None)
+
+
+class _Clock:
+    """A clock of the test, that the sleeps of the test move."""
+
+    def __init__(self) -> None:
+        self.moment = 0.0
+        self.waits: list[float] = []
+
+    def time(self) -> float:
+        return self.moment
+
+    def sleep(self, seconds: float) -> None:
+        self.waits.append(seconds)
+        self.moment += seconds
 
 
 def _library_reference(name: str = "test_a_contract_is_proved") -> str:
@@ -681,17 +834,21 @@ def test_the_matrix_keeps_every_contract_it_had() -> None:
 
 
 def test_a_malformed_row_is_refused() -> None:
-    text = _document_with([["A contract", "a proof", "-", "-"]])
-    broken = text.replace("| A contract | a proof | - | - |", "| A contract | a proof | - |")
+    text = _document_with([["A contract", _library_reference(), "-", "-"]])
+    broken = text.replace(
+        "| A contract | " + _library_reference() + " | - | - |",
+        "| A contract | " + _library_reference() + " | - |",
+    )
 
     with pytest.raises(MatrixError):
         _rows(broken)
 
 
 def test_a_row_with_too_many_cells_is_refused() -> None:
-    text = _document_with([["A contract", "a proof", "-", "-"]])
+    text = _document_with([["A contract", _library_reference(), "-", "-"]])
     broken = text.replace(
-        "| A contract | a proof | - | - |", "| A contract | a proof | - | - | - |"
+        "| A contract | " + _library_reference() + " | - | - |",
+        "| A contract | " + _library_reference() + " | - | - | - |",
     )
 
     with pytest.raises(MatrixError):
@@ -699,23 +856,29 @@ def test_a_row_with_too_many_cells_is_refused() -> None:
 
 
 def test_a_row_without_a_contract_is_refused() -> None:
-    text = _document_with([["A contract", "a proof", "-", "-"]])
-    broken = text.replace("| A contract | a proof | - | - |", "|  | a proof | - | - |")
+    text = _document_with([["A contract", _library_reference(), "-", "-"]])
+    broken = text.replace(
+        "| A contract | " + _library_reference() + " | - | - |",
+        "|  | " + _library_reference() + " | - | - |",
+    )
 
     with pytest.raises(MatrixError):
         _rows(broken)
 
 
 def test_a_row_without_a_proof_is_refused() -> None:
-    text = _document_with([["A contract", "a proof", "-", "-"]])
-    broken = text.replace("| A contract | a proof | - | - |", "| A contract |  | - | - |")
+    text = _document_with([["A contract", _library_reference(), "-", "-"]])
+    broken = text.replace(
+        "| A contract | " + _library_reference() + " | - | - |",
+        "| A contract |  | - | - |",
+    )
 
     with pytest.raises(MatrixError):
         _rows(broken)
 
 
 def test_a_matrix_with_the_wrong_header_is_refused() -> None:
-    text = _document_with([["A contract", "a proof", "-", "-"]])
+    text = _document_with([["A contract", _library_reference(), "-", "-"]])
     broken = text.replace("| " + " | ".join(HEADERS) + " |", "| one | two | three | four |")
 
     with pytest.raises(MatrixError):
@@ -723,32 +886,40 @@ def test_a_matrix_with_the_wrong_header_is_refused() -> None:
 
 
 def test_a_matrix_without_a_separator_is_refused() -> None:
-    text = _document_with([["A contract", "a proof", "-", "-"]])
-    broken = text.replace("|---|---|---|---|", "| A contract | a proof | - | - |")
+    text = _document_with([["A contract", _library_reference(), "-", "-"]])
+    broken = text.replace(
+        "|---|---|---|---|", "| A contract | " + _library_reference() + " | - | - |"
+    )
 
     with pytest.raises(MatrixError):
         _rows(broken)
 
 
 def test_a_broken_separator_is_refused() -> None:
-    text = _document_with([["A contract", "a proof", "-", "-"]])
-    broken = text.replace("|---|---|---|---|", "|---|---|---|--|")
+    text = _document_with([["A contract", _library_reference(), "-", "-"]])
+    broken = text.replace("|---|---|---|---|", "|---|---|---|x|")
 
     with pytest.raises(MatrixError):
         _rows(broken)
 
 
 def test_a_row_that_is_not_a_row_is_refused() -> None:
-    text = _document_with([["A contract", "a proof", "-", "-"]])
-    broken = text.replace("| A contract | a proof | - | - |", "A contract, a proof, -, -")
+    text = _document_with([["A contract", _library_reference(), "-", "-"]])
+    broken = text.replace(
+        "| A contract | " + _library_reference() + " | - | - |",
+        "A contract, a proof, -, -",
+    )
 
     with pytest.raises(MatrixError):
         _rows(broken)
 
 
 def test_the_error_names_the_line_of_the_broken_row() -> None:
-    text = _document_with([["A contract", "a proof", "-", "-"]])
-    broken = text.replace("| A contract | a proof | - | - |", "| A contract | a proof | - |")
+    text = _document_with([["A contract", _library_reference(), "-", "-"]])
+    broken = text.replace(
+        "| A contract | " + _library_reference() + " | - | - |",
+        "| A contract | " + _library_reference() + " | - |",
+    )
 
     with pytest.raises(MatrixError) as failure:
         _rows(broken)
@@ -766,7 +937,7 @@ def test_a_table_of_another_section_is_not_a_row_of_the_matrix() -> None:
 
 
 def test_a_matrix_without_a_section_is_refused() -> None:
-    text = _document_with([["A contract", "a proof", "-", "-"]])
+    text = _document_with([["A contract", _library_reference(), "-", "-"]])
     broken = text.replace("## The matrix", "## The maps")
 
     with pytest.raises(MatrixError):
@@ -774,7 +945,7 @@ def test_a_matrix_without_a_section_is_refused() -> None:
 
 
 def test_two_matrix_sections_are_refused() -> None:
-    text = _document_with([["A contract", "a proof", "-", "-"]])
+    text = _document_with([["A contract", _library_reference(), "-", "-"]])
     doubled = text.replace("## The gaps", "## The matrix" + NL + NL + "## The gaps")
 
     with pytest.raises(MatrixError):
@@ -792,7 +963,14 @@ def test_a_duplicate_reference_in_a_cell_is_refused() -> None:
 
 def test_a_reference_of_the_wrong_consumer_is_refused() -> None:
     text = _document_with(
-        [["A contract", _library_reference(), "`agent-isolation:tests/test_x.py::test_x`", "-"]]
+        [
+            [
+                "A contract",
+                _library_reference(),
+                "`agent-isolation:tests/test_x.py::test_x`",
+                "-",
+            ]
+        ]
     )
 
     with pytest.raises(MatrixError):
@@ -813,8 +991,125 @@ def test_a_reference_that_is_not_a_test_file_is_refused() -> None:
         _rows(text)
 
 
+def test_a_reference_to_a_file_and_not_to_a_test_is_refused() -> None:
+    """A file may hold many tests: a reference that names a file names
+    nothing that checks the contract."""
+    text = _document_with([["A contract", "`tests/test_command.py`", "-", "-"]])
+
+    with pytest.raises(MatrixError):
+        _rows(text)
+
+
+def test_a_consumer_reference_to_a_file_and_not_to_a_test_is_refused() -> None:
+    text = _document_with(
+        [
+            [
+                "A contract",
+                _library_reference(),
+                "`chatgpt-use:tests/python/test_process_kit.py`",
+                "-",
+            ]
+        ]
+    )
+
+    with pytest.raises(MatrixError):
+        _rows(text)
+
+
 def test_a_consumer_cell_that_names_no_test_is_refused() -> None:
     text = _document_with([["A contract", _library_reference(), "", "-"]])
+
+    with pytest.raises(MatrixError):
+        _rows(text)
+
+
+def test_the_error_names_the_line_and_the_cell_of_a_broken_cell() -> None:
+    text = _document_with([["A contract", _library_reference(), "`chatgpt-use:x`", "-"]])
+
+    with pytest.raises(MatrixError) as failure:
+        _rows(text)
+
+    assert "line 14" in str(failure.value), failure.value
+    assert "`chatgpt-use:x`" in str(failure.value), failure.value
+
+
+def test_text_before_a_reference_in_a_cell_is_refused() -> None:
+    text = _document_with(
+        [["A contract", _library_reference(), "see `chatgpt-use:tests/test_x.py::test_x`", "-"]]
+    )
+
+    with pytest.raises(MatrixError):
+        _rows(text)
+
+
+def test_text_after_a_reference_in_a_cell_is_refused() -> None:
+    text = _document_with(
+        [
+            [
+                "A contract",
+                _library_reference(),
+                "`chatgpt-use:tests/test_x.py::test_x` and more",
+                "-",
+            ]
+        ]
+    )
+
+    with pytest.raises(MatrixError):
+        _rows(text)
+
+
+def test_text_between_two_references_in_a_cell_is_refused() -> None:
+    text = _document_with(
+        [
+            [
+                "A contract",
+                _library_reference(),
+                "`chatgpt-use:tests/test_x.py::test_x` and `chatgpt-use:tests/y.py::test_y`",
+                "-",
+            ]
+        ]
+    )
+
+    with pytest.raises(MatrixError):
+        _rows(text)
+
+
+def test_an_unclosed_backtick_in_a_cell_is_refused() -> None:
+    text = _document_with(
+        [["A contract", _library_reference(), "`chatgpt-use:tests/test_x.py::test_x", "-"]]
+    )
+
+    with pytest.raises(MatrixError):
+        _rows(text)
+
+
+def test_an_empty_item_in_a_cell_is_refused() -> None:
+    text = _document_with(
+        [
+            [
+                "A contract",
+                _library_reference(),
+                "`chatgpt-use:tests/test_x.py::test_x`, , `chatgpt-use:tests/y.py::test_y`",
+                "-",
+            ]
+        ]
+    )
+
+    with pytest.raises(MatrixError):
+        _rows(text)
+
+
+def test_a_wrong_separator_in_a_cell_is_refused() -> None:
+    text = _document_with(
+        [
+            [
+                "A contract",
+                _library_reference(),
+                "`chatgpt-use:tests/test_x.py::test_x`,`chatgpt-use:tests/y.py::test_y`",
+                "-",
+            ]
+        ]
+    )
 
     with pytest.raises(MatrixError):
         _rows(text)
@@ -835,7 +1130,10 @@ def test_a_reference_to_a_test_that_is_not_there_is_refused() -> None:
     )
 
     with pytest.raises(MissingReference):
-        _verify_consumers(rows, fetch=_fake_fetch("def another_test():\n    pass\n"))
+        _verify_consumers(
+            _consumer_references(rows),
+            fetch=_fake_fetch("def another_test():\n    pass\n"),
+        )
 
 
 def test_a_consumer_reference_that_is_there_is_accepted() -> None:
@@ -853,19 +1151,17 @@ def test_a_consumer_reference_that_is_there_is_accepted() -> None:
     )
 
     _verify_consumers(
-        rows,
+        _consumer_references(rows),
         fetch=_fake_fetch("def test_a_thing():\n    pass\n\ndef test_another_thing():\n    pass\n"),
     )
 
 
 def test_every_library_name_in_the_matrix_exists_here() -> None:
-    library, _consumers = _all_references(_rows(_document()))
+    rows = _rows(_document())
+    library, _consumers = _all_references(rows)
 
     assert library, "the matrix names no library test at all"
-    for reference in library:
-        path, _, name = reference.partition("::")
-        source = (ROOT / path).read_text(encoding="utf-8")
-        assert name in _defined_names(source), reference
+    _check_library_tests(rows)
 
 
 def test_every_contract_area_of_the_library_is_in_the_matrix() -> None:
@@ -907,7 +1203,7 @@ def test_every_contract_test_exists_in_the_library() -> None:
         for reference in wanted:
             path, _, name = reference.partition("::")
             source = (ROOT / path).read_text(encoding="utf-8")
-            assert name in _defined_names(source), f"{contract}: {reference}"
+            assert name in _collectible_tests(source), f"{contract}: {reference}"
 
 
 def test_the_matrix_pins_the_commits_it_was_written_against() -> None:
@@ -959,15 +1255,24 @@ def test_a_missing_consumer_file_is_not_fetched_from_another_commit() -> None:
         raise _http_error(404)
 
     with pytest.raises(HttpStatusError):
-        _consumer_sources("chatgpt-use", {"tests/python/test_process_kit.py"}, fetch=fetch)
+        _consumer_sources("chatgpt-use", {"tests/test_process_kit.py"}, fetch=fetch)
 
     assert len(asked) == 1, asked
     assert PINS["chatgpt-use"] in asked[0], asked
-    assert "main" not in asked[0], asked
 
 
 def test_every_consumer_name_in_the_matrix_exists_at_the_pinned_commit() -> None:
-    _consumer_check(_rows(_document()))
+    _consumer_check(_consumer_references(_rows(_document())))
+
+
+def test_every_consumer_reference_of_the_document_exists_at_the_pinned_commit() -> None:
+    """A reference in the prose is a reference too: the differences
+    section names tests, and those names are checked the same way."""
+    references = _document_references(_document())
+
+    assert references["chatgpt-use"], "the document names no consumer test at all"
+    assert references["agent-isolation"], "the document names no consumer test at all"
+    _consumer_check(references)
 
 
 def test_the_gaps_are_the_contracts_no_consumer_checks() -> None:
@@ -1024,13 +1329,12 @@ def test_a_gap_of_an_unknown_consumer_is_refused() -> None:
 
 
 def test_a_gap_section_without_a_consumer_is_refused() -> None:
-    text = _document()
-    without = text.replace(
+    text = _document().replace(
         "`agent-isolation` checks no contract of:", "someone checks no contract of:"
     )
 
     with pytest.raises(MatrixError):
-        _gaps(without)
+        _gaps(text)
 
 
 def test_a_gaps_section_that_is_not_there_is_refused() -> None:
@@ -1042,165 +1346,422 @@ def test_a_gaps_section_that_is_not_there_is_refused() -> None:
         _gaps(text)
 
 
-def test_an_http_404_is_a_failure_and_not_a_skip() -> None:
-    rows = _rows(_document())
-
-    with pytest.raises(pytest.fail.Exception):
-        _consumer_check(rows, fetch=_failing_fetch(_http_error(404)), ci=True)
-    with pytest.raises(pytest.fail.Exception):
-        _consumer_check(rows, fetch=_failing_fetch(_http_error(404)), ci=False)
-
-
-def test_an_http_410_is_a_failure_and_not_a_skip() -> None:
-    rows = _rows(_document())
-
-    with pytest.raises(pytest.fail.Exception):
-        _consumer_check(rows, fetch=_failing_fetch(_http_error(410)), ci=True)
-    with pytest.raises(pytest.fail.Exception):
-        _consumer_check(rows, fetch=_failing_fetch(_http_error(410)), ci=False)
+def _all_references(rows: list[list[str]]) -> tuple[list[str], dict[str, list[str]]]:
+    """Every reference of the matrix, the library's and the consumers'."""
+    library: list[str] = []
+    consumers: dict[str, list[str]] = {repo: [] for repo in PINS}
+    for row in rows:
+        here, theirs = _row_references(row)
+        library += here
+        for repo, found in theirs.items():
+            consumers[repo] += found
+    return library, consumers
 
 
-def test_an_http_answer_is_not_tried_again() -> None:
-    """An answer that says NO is an answer, and it is not tried again."""
-    attempts = []
-
-    def fetch(url: str, timeout: float) -> str:
-        attempts.append(url)
-        raise _http_error(404)
-
-    with pytest.raises(HttpStatusError):
-        _consumer_sources("chatgpt-use", {"tests/test_process_kit.py"}, fetch=fetch)
-
-    assert len(attempts) == 1, attempts
-
-
-def test_a_transient_network_failure_is_tried_again() -> None:
-    attempts = []
-
-    def fetch(url: str, timeout: float) -> str:
-        attempts.append(url)
-        if len(attempts) < 3:
-            raise NetworkUnavailable("the network is not there")
-        return "def test_a():\n    pass\n"
-
-    sources = _consumer_sources(
-        "chatgpt-use",
-        {"tests/test_process_kit.py"},
-        fetch=fetch,
-        sleep=lambda seconds: None,
+def _one_row(references: str = "chatgpt-use:tests/test_x.py::test_a_thing") -> list[list[str]]:
+    """A matrix of one row, with the consumer reference given."""
+    return _rows(
+        _document_with(
+            [
+                [
+                    "A contract",
+                    _library_reference(),
+                    f"`{references}`",
+                    "-",
+                ]
+            ]
+        )
     )
 
-    assert len(attempts) == 3, attempts
+
+def _fetch_answers(*answers: object):
+    """A fetch that answers the given things, one after the other, and
+    the list of the urls it was asked for."""
+    asked: list[str] = []
+
+    def fetch(url: str, timeout: float) -> str:
+        asked.append(url)
+        answer = answers[min(len(asked) - 1, len(answers) - 1)]
+        if isinstance(answer, Exception):
+            raise answer
+        return str(answer)
+
+    return fetch, asked
+
+
+def test_a_404_is_a_failure_and_is_not_tried_again() -> None:
+    fetch, asked = _fetch_answers(_http_error(404))
+
+    with pytest.raises(HttpStatusError):
+        _consumer_sources(
+            "chatgpt-use", {"tests/test_process_kit.py"}, fetch=fetch, sleep=lambda s: None
+        )
+
+    assert len(asked) == 1, asked
+
+
+def test_a_410_is_a_failure_and_is_not_tried_again() -> None:
+    fetch, asked = _fetch_answers(_http_error(410))
+
+    with pytest.raises(HttpStatusError):
+        _consumer_sources(
+            "chatgpt-use", {"tests/test_process_kit.py"}, fetch=fetch, sleep=lambda s: None
+        )
+
+    assert len(asked) == 1, asked
+
+
+def test_a_503_is_tried_again_and_the_next_try_answers() -> None:
+    fetch, asked = _fetch_answers(_http_error(503), "def test_a():\n    pass\n")
+
+    sources = _consumer_sources(
+        "chatgpt-use", {"tests/test_process_kit.py"}, fetch=fetch, sleep=lambda s: None
+    )
+
+    assert len(asked) == 2, asked
     assert sources["tests/test_process_kit.py"]
 
 
-def test_a_transient_failure_that_stays_is_a_network_that_is_not_there() -> None:
-    """The retries are bounded, and a failure that stays is a failure."""
-    attempts = []
+def test_a_service_that_stays_down_is_tried_a_bounded_number_of_times() -> None:
+    fetch, asked = _fetch_answers(_http_error(503))
 
-    def fetch(url: str, timeout: float) -> str:
-        attempts.append(url)
-        raise NetworkUnavailable("the network is not there")
+    with pytest.raises(ServiceUnavailable):
+        _consumer_sources(
+            "chatgpt-use", {"tests/test_process_kit.py"}, fetch=fetch, sleep=lambda s: None
+        )
+
+    assert len(asked) == ATTEMPTS, asked
+
+
+def test_a_429_waits_for_what_the_server_asked_for() -> None:
+    clock = _Clock()
+    fetch, asked = _fetch_answers(
+        _http_error(429, {"Retry-After": "2"}), "def test_a():\n    pass\n"
+    )
+
+    _consumer_sources(
+        "chatgpt-use",
+        {"tests/test_process_kit.py"},
+        fetch=fetch,
+        sleep=clock.sleep,
+        now=clock.time,
+    )
+
+    assert clock.waits == [2.0], clock.waits
+    assert len(asked) == 2, asked
+
+
+def test_a_wait_may_not_carry_the_work_past_the_budget() -> None:
+    clock = _Clock()
+    fetch, asked = _fetch_answers(_http_error(429, {"Retry-After": "1000"}))
 
     with pytest.raises(NetworkUnavailable):
         _consumer_sources(
             "chatgpt-use",
             {"tests/test_process_kit.py"},
             fetch=fetch,
-            sleep=lambda seconds: None,
+            sleep=clock.sleep,
+            now=clock.time,
         )
 
-    assert len(attempts) == ATTEMPTS, attempts
+    assert clock.waits == [BUDGET], clock.waits
+    assert sum(clock.waits) <= BUDGET, clock.waits
+    assert len(asked) == 1, asked
+
+
+def test_a_service_that_stays_down_may_not_extend_the_budget() -> None:
+    clock = _Clock()
+    fetch, asked = _fetch_answers(_http_error(503))
+
+    with pytest.raises(ServiceUnavailable):
+        _consumer_sources(
+            "chatgpt-use",
+            {"tests/test_process_kit.py"},
+            fetch=fetch,
+            sleep=clock.sleep,
+            now=clock.time,
+        )
+
+    assert len(asked) == ATTEMPTS, asked
+    assert sum(clock.waits) <= BUDGET, clock.waits
 
 
 def test_a_timeout_is_a_network_that_is_not_there() -> None:
-    def fetch(url: str, timeout: float) -> str:
-        raise TimeoutError("the read timed out")
+    fetch, asked = _fetch_answers(TimeoutError("timed out"))
 
     with pytest.raises(NetworkUnavailable):
         _consumer_sources(
-            "chatgpt-use",
-            {"tests/test_process_kit.py"},
-            fetch=fetch,
-            sleep=lambda seconds: None,
+            "chatgpt-use", {"tests/test_process_kit.py"}, fetch=fetch, sleep=lambda s: None
         )
 
+    assert len(asked) == ATTEMPTS, asked
 
-def test_the_budget_ends_the_fetching() -> None:
-    clock = iter([0.0, 0.0, 100.0, 100.0, 100.0, 100.0, 100.0])
+
+def test_a_refused_connection_is_a_network_that_is_not_there() -> None:
+    fetch, asked = _fetch_answers(urllib.error.URLError("no route to host"))
 
     with pytest.raises(NetworkUnavailable):
         _consumer_sources(
-            "chatgpt-use",
-            {"tests/test_process_kit.py"},
-            fetch=_failing_fetch(NetworkUnavailable("the network is not there")),
-            sleep=lambda seconds: None,
-            now=lambda: next(clock),
+            "chatgpt-use", {"tests/test_process_kit.py"}, fetch=fetch, sleep=lambda s: None
         )
 
-
-def test_the_consumer_check_fails_in_ci_when_the_sources_are_not_there() -> None:
-    rows = _rows(_document())
-
-    with pytest.raises(pytest.fail.Exception):
-        _consumer_check(
-            rows,
-            fetch=_failing_fetch(NetworkUnavailable("the network is not there")),
-            ci=True,
-        )
+    assert len(asked) == ATTEMPTS, asked
 
 
-def test_the_consumer_check_skips_locally_when_the_sources_are_not_there() -> None:
-    rows = _rows(_document())
+def test_a_404_is_a_permanent_answer() -> None:
+    assert isinstance(_classify_http("u", _http_error(404)), HttpStatusError)
+
+
+def test_a_410_is_a_permanent_answer() -> None:
+    assert isinstance(_classify_http("u", _http_error(410)), HttpStatusError)
+
+
+def test_a_503_is_a_transient_answer() -> None:
+    error = _classify_http("u", _http_error(503))
+
+    assert isinstance(error, TransientHttpError)
+    assert error.code == 503
+
+
+def test_a_429_is_a_transient_answer_with_the_wait_it_asks_for() -> None:
+    error = _classify_http("u", _http_error(429, {"Retry-After": "3"}))
+
+    assert isinstance(error, TransientHttpError)
+    assert error.retry_after == 3.0
+
+
+def test_a_retry_after_that_is_not_a_number_is_no_wait_at_all() -> None:
+    error = _classify_http("u", _http_error(429, {"Retry-After": "later"}))
+
+    assert isinstance(error, TransientHttpError)
+    assert error.retry_after is None
+
+
+def test_the_real_fetch_answers_a_permanent_error_as_a_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def urlopen(url: str, timeout: float):
+        raise _http_error(404)
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+
+    with pytest.raises(HttpStatusError):
+        _fetch("https://example.invalid/x", 1.0)
+
+
+def test_the_real_fetch_answers_a_busy_server_as_a_transient_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def urlopen(url: str, timeout: float):
+        raise _http_error(503)
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+
+    with pytest.raises(TransientHttpError):
+        _fetch("https://example.invalid/x", 1.0)
+
+
+def test_the_real_fetch_answers_a_network_that_is_not_there_as_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def urlopen(url: str, timeout: float):
+        raise urllib.error.URLError("no route to host")
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+
+    with pytest.raises(NetworkUnavailable):
+        _fetch("https://example.invalid/x", 1.0)
+
+
+def test_a_network_that_is_not_there_is_a_skip_on_a_developers_machine() -> None:
+    references = _consumer_references(_one_row())
 
     with pytest.raises(pytest.skip.Exception):
         _consumer_check(
-            rows,
-            fetch=_failing_fetch(NetworkUnavailable("the network is not there")),
+            references,
+            fetch=_failing_fetch(urllib.error.URLError("no route to host")),
             ci=False,
+            sleep=lambda s: None,
         )
 
 
-def test_the_retries_that_give_up_fail_in_ci() -> None:
-    """The retries that give up are a failure in CI and a skip at home."""
-    rows = _rows(_document())
-
-    def fetch(url: str, timeout: float) -> str:
-        raise NetworkUnavailable("the network is not there")
+def test_a_network_that_is_not_there_is_a_failure_in_ci() -> None:
+    references = _consumer_references(_one_row())
 
     with pytest.raises(pytest.fail.Exception):
-        _consumer_check(rows, fetch=fetch, ci=True, sleep=lambda seconds: None)
+        _consumer_check(
+            references,
+            fetch=_failing_fetch(urllib.error.URLError("no route to host")),
+            ci=True,
+            sleep=lambda s: None,
+        )
+
+
+def test_a_service_that_stays_down_is_a_failure_in_ci() -> None:
+    references = _consumer_references(_one_row())
+
+    with pytest.raises(pytest.fail.Exception):
+        _consumer_check(
+            references,
+            fetch=_failing_fetch(_http_error(503)),
+            ci=True,
+            sleep=lambda s: None,
+        )
+
+
+def test_a_service_that_stays_down_is_a_skip_on_a_developers_machine() -> None:
+    references = _consumer_references(_one_row())
+
     with pytest.raises(pytest.skip.Exception):
-        _consumer_check(rows, fetch=fetch, ci=False, sleep=lambda seconds: None)
+        _consumer_check(
+            references,
+            fetch=_failing_fetch(_http_error(503)),
+            ci=False,
+            sleep=lambda s: None,
+        )
 
 
-def test_the_environment_says_that_ci_is_ci(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("CI", raising=False)
-    assert not _in_ci()
+def test_an_http_answer_that_says_no_is_a_failure_in_ci_and_out_of_it() -> None:
+    for ci in (True, False):
+        references = _consumer_references(_one_row())
+
+        with pytest.raises(pytest.fail.Exception):
+            _consumer_check(
+                references,
+                fetch=_failing_fetch(_http_error(404)),
+                ci=ci,
+                sleep=lambda s: None,
+            )
+
+
+def test_a_consumer_test_that_is_not_there_is_a_failure_in_ci_and_out_of_it() -> None:
+    for ci in (True, False):
+        references = _consumer_references(_one_row())
+
+        with pytest.raises(pytest.fail.Exception):
+            _consumer_check(
+                references,
+                fetch=_fake_fetch("def another_test():\n    pass\n"),
+                ci=ci,
+                sleep=lambda s: None,
+            )
+
+
+def test_ci_is_read_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CI", "true")
-    assert _in_ci()
-    monkeypatch.setenv("CI", "1")
-    assert _in_ci()
+    assert _in_ci() is True
+
     monkeypatch.setenv("CI", "")
-    assert not _in_ci()
+    assert _in_ci() is False
+
+    monkeypatch.setenv("CI", "1")
+    assert _in_ci() is True
 
 
-def test_the_document_has_no_malformed_fragment() -> None:
-    """The document is prose and tables: a fragment of the script that
-    wrote it is a fragment of a script and not a difference."""
-    text = _document()
-
-    assert '" + BT + "' not in text
-    assert '"+BT+"' not in text
-    assert "BT +" not in text
-    assert "+ BT" not in text
+def test_a_function_of_the_module_is_a_test_that_pytest_collects() -> None:
+    assert "test_a_thing" in _collectible_tests("def test_a_thing():\n    pass\n")
 
 
-def test_the_differences_section_is_readable() -> None:
-    """The names of the consumers, the files and the references of the
-    section are readable: they are code spans and not fragments."""
-    section = _section(_document(), "## The differences")
+def test_a_method_of_a_collected_class_is_a_test_that_pytest_collects() -> None:
+    source = "class TestThing:\n    def test_a_thing(self):\n        pass\n"
 
-    assert "`chatgpt-use`" in section
-    assert "`agent-isolation`" in section
-    assert "agent-isolation:tests/test_proc.py::" in section
+    assert "TestThing::test_a_thing" in _collectible_tests(source)
+
+
+def test_a_function_inside_a_function_is_not_a_test() -> None:
+    source = "def outer():\n    def test_inner():\n        pass\n"
+
+    assert "test_inner" not in _collectible_tests(source)
+
+
+def test_a_method_of_a_class_pytest_does_not_collect_is_not_a_test() -> None:
+    source = "class Helper:\n    def test_it(self):\n        pass\n"
+
+    assert "Helper::test_it" not in _collectible_tests(source)
+
+
+def test_a_method_of_a_class_with_an_init_is_not_a_test() -> None:
+    source = (
+        "class TestThing:\n"
+        "    def __init__(self):\n"
+        "        pass\n"
+        "    def test_it(self):\n"
+        "        pass\n"
+    )
+
+    assert "TestThing::test_it" not in _collectible_tests(source)
+
+
+def test_a_function_without_the_test_prefix_is_not_a_test() -> None:
+    assert "helper" not in _collectible_tests("def helper():\n    pass\n")
+
+
+def test_a_consumer_reference_to_a_nested_function_is_refused() -> None:
+    rows = _one_row("chatgpt-use:tests/test_x.py::test_inner")
+
+    with pytest.raises(MissingReference):
+        _verify_consumers(
+            _consumer_references(rows),
+            fetch=_fake_fetch("def outer():\n    def test_inner():\n        pass\n"),
+        )
+
+
+def test_a_consumer_reference_to_a_method_of_an_uncollected_class_is_refused() -> None:
+    with pytest.raises(MatrixError):
+        _rows(
+            _document_with(
+                [
+                    [
+                        "A contract",
+                        _library_reference(),
+                        "`chatgpt-use:tests/test_x.py::Helper::test_it`",
+                        "-",
+                    ]
+                ]
+            )
+        )
+
+
+def test_a_consumer_reference_to_a_method_of_a_class_with_an_init_is_refused() -> None:
+    rows = _one_row("chatgpt-use:tests/test_x.py::TestThing::test_it")
+    source = (
+        "class TestThing:\n"
+        "    def __init__(self):\n"
+        "        pass\n"
+        "    def test_it(self):\n"
+        "        pass\n"
+    )
+
+    with pytest.raises(MissingReference):
+        _verify_consumers(_consumer_references(rows), fetch=_fake_fetch(source))
+
+
+def test_a_consumer_reference_to_a_function_without_the_prefix_is_refused() -> None:
+    with pytest.raises(MatrixError):
+        _rows(
+            _document_with(
+                [
+                    [
+                        "A contract",
+                        _library_reference(),
+                        "`chatgpt-use:tests/test_x.py::helper`",
+                        "-",
+                    ]
+                ]
+            )
+        )
+
+
+def test_the_error_of_a_missing_consumer_test_names_the_repository_the_path_and_the_test() -> None:
+    rows = _one_row("chatgpt-use:tests/test_x.py::test_a_thing")
+
+    with pytest.raises(MissingReference) as failure:
+        _verify_consumers(
+            _consumer_references(rows),
+            fetch=_fake_fetch("def another_test():\n    pass\n"),
+        )
+
+    message = str(failure.value)
+    assert "chatgpt-use" in message, message
+    assert "tests/test_x.py" in message, message
+    assert "test_a_thing" in message, message

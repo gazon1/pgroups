@@ -821,15 +821,17 @@ The map is CHECKED, not written and forgotten: `tests/test_contract_matrix.py`
 reads it, and a name in it that does not exist - a library test that was
 renamed, or a consumer test that is not there at the pinned commit - fails
 the library's own suite. A malformed row, a reference that is twice in one
-cell and a gap list that is not the gap list of the table fail it too. A
-change to a contract therefore shows up as a broken test, in the library and
-in the consumer it belongs to, and not as a surprise in a consumer nobody
-connected to the change.
+cell, a reference that names a file and not a test, a cell that carries text
+around its references and a gap list that is not the gap list of the table
+fail it too. A change to a contract therefore shows up as a broken test, in
+the library and in the consumer it belongs to, and not as a surprise in a
+consumer nobody connected to the change.
 
-The gate has seven rules - the pinned commit and nothing else, fail closed
-in CI, an explicit offline skip for a developer and never for a wrong
-answer, a complete matrix, exact gaps, no claim of semantic equivalence and
-no runtime coupling - and they are written out one by one in
+The gate has nine rules - the pinned commit and nothing else, fail closed in
+CI, an explicit offline skip for a developer and never for a wrong answer,
+bounded network work, a complete matrix, a reference that names a test
+pytest collects, exact gaps, no claim of semantic equivalence and no runtime
+coupling - and they are written out one by one in
 `docs/contract-matrix.md` under "The invariants".
 
 ## The experiments
