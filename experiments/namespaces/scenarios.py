@@ -169,9 +169,18 @@ def _profile(*names: str) -> Profile:
     privileged host that can create the namespaces directly, asking for a
     user namespace it does not permit would turn a measurement the host
     supports into a failure.
+
+    Every requested layer is checked, and a layer the host refuses is a
+    REFUSAL with its reason - not a child that dies entering the profile.
+    A host that gives `mount` and refuses `pid` is a host that cannot measure
+    the PID scenario, and it says so instead of failing the run.
     """
 
     host = layers.detect()
+    for name in names:
+        ok, why = host.layers[name]
+        if not ok:
+            raise LayerUnavailable(f"this host gives no {name} namespace: {why}")
     wanted = ["user"] if host.layers["user"][0] else []
     wanted += [name for name in names if name not in wanted]
     return Profile(layers=tuple(wanted))
@@ -381,7 +390,7 @@ def scenario_lsm() -> dict:
         "apparmor": host.apparmor,
         "host_label": layers.lsm_label(),
     }
-    if host.layers["user"][0]:
+    if host.layers["mount"][0]:
         profile = _profile("mount")
         record = _run(profile)
         result["label_in_a_profile"] = record["lsm"]
