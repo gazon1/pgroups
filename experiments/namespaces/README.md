@@ -1,0 +1,238 @@
+# The optional namespace and security layers: an experiment
+
+This directory is an EXPERIMENT, not a package and not a part of
+`process-kit`.  The contract of the package says that it knows nothing
+about cgroups, namespaces or service managers, and that stays true:
+nothing in `src/process_kit` knows this directory exists, and nothing here
+imports the package.
+
+The question is the one of issue #8 of this repository: **which Linux
+isolation layers can be enabled independently around an already-owned
+workload, without imposing a rootfs/container image model or breaking
+host-side lifecycle accounting?**  The baseline is the root-owned cgroup
+boundary of #14 (`experiments/host_root`), and the credential drop, the
+removal of the supplementary groups and capabilities, the descriptor
+hygiene and `no_new_privs` are MANDATORY properties of every profile - not
+optional layers.  They are measured by #14 and are not repeated here.
+
+The short answer this experiment gives is measured, not argued:
+
+- every layer the issue names - user, mount, PID, network, IPC, UTS - is an
+  INDEPENDENT option on this host: a profile enters exactly the layers it
+  names and no others, and the measurement is the INODE of each namespace
+  before and after, not a claim of the code;
+- on an UNPRIVILEGED host the other namespaces exist only INSIDE a user
+  namespace: `unshare(CLONE_NEWNS)` alone is refused with `EPERM`, and the
+  same call after `CLONE_NEWUSER` succeeds.  That is a property of this
+  host and this privilege model: it is NOT a proof that the root Supervisor
+  of #14 needs a user namespace, and this experiment does not claim it;
+- the PID namespace gives the workload pid 1 and a procfs of its own, and
+  the HOST pid and the namespace-local pid are DIFFERENT numbers: a host
+  kill by the local pid would reach ANOTHER process (on this host, the
+  process that has that pid - `systemd` was what the local pid 1 named);
+- an empty network namespace is NOT an enforced deny policy by itself, and
+  the experiment measures both halves: egress is refused for want of a
+  route, and the process may NOT join the host's network namespace
+  (`setns` is refused with `EPERM`);
+- seccomp is an independent layer as well: an allow filter, a deny filter,
+  and a profile that CANNOT be installed - which fails CLOSED;
+- the LSM label is carried into the namespace unchanged, and the
+  experiment records it instead of claiming an isolation it does not have.
+
+Everything below was MEASURED on the host of the next section.  Every
+MEASUREMENT comes out of a scenario that prints one line of JSON, and every
+scenario is read by a test that says what the measurement means.
+
+## The host it was measured on
+
+- Linux `7.2.10-200.fc44.x86_64`, x86_64, glibc 2.43, SELinux ENFORCING
+  (`unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023`), AppArmor absent.
+- The process runs as uid `1000` (unprivileged), with unprivileged user
+  namespaces ENABLED.  Everything else is entered inside a user namespace.
+- A subordinate id range is available for this user
+  (`/etc/subuid`, `/etc/subgid`: `524288:65536`), with `newuidmap` and
+  `newgidmap` installed - so a RANGE of uids can be mapped, not only one.
+- `bwrap` is installed, and it is the Bubblewrap that `agent-isolation`
+  uses today - the comparison is against it.
+
+The same suite runs anywhere: on a host without unprivileged user
+namespaces the tests SKIP with the reason "unshare was refused (...)" and
+the count of the tests that ran is the count of the host.  A host that CAN
+do it and does not is a FAILURE, and never a skip.
+
+## How to run it
+
+```bash
+uv run pytest experiments/namespaces          # the proofs
+uv run python experiments/namespaces/scenarios.py host    # one scenario, one line of JSON
+```
+
+The scenarios are:
+
+| Scenario | What it measures |
+| --- | --- |
+| `host` | what the host is, and what each layer needs from it |
+| `user` | the mapping, the range mapping, and the setgroups order |
+| `mount` | the root made private, a bind mount, a symlink, a fresh procfs |
+| `pid` | the child as pid 1, `NSpid`, the procfs, and the host pid |
+| `net` | the empty namespace, the loopback, egress, and joining the host |
+| `ipc` | a System V segment, and the host's listing unchanged by it |
+| `uts` | the hostname of the namespace |
+| `seccomp` | allow, deny, and a profile the kernel cannot install |
+| `lsm` | the LSM label the workload carries |
+| `bwrap` | what Bubblewrap gives with `--unshare-all` and with a subset |
+| `profiles` | the named profiles, and no layer enabled that was not asked |
+| `pid-paths` | the host pid lookup and the stop path across the PID namespace |
+
+## The matrix
+
+For each layer: the prerequisite, the privilege model, the setup order,
+what is observable, and the cleanup.  "Independent option" means the layer
+changed the inode of exactly its namespace, and no other, in a profile
+that named it.
+
+| Layer | Prerequisite | Privilege model | Setup order | Observable | Cleanup | Independent? |
+| --- | --- | --- | --- | --- | --- | --- |
+| **user** | unprivileged userns enabled; a range needs subuid/subgid + `newuidmap` | uid 0 inside, the caller mapped; no capability over the host | FIRST - it is what lets the others be created | `/proc/self/uid_map`, the identity, the setgroups refusal | the mapping dies with the process | YES |
+| **mount** | a user namespace here | the caller's mounts, private root | AFTER user, BEFORE any mount: `mount --make-rprivate /` | `/proc/self/mountinfo` propagation, the bind, the procfs | the namespace dies; nothing reaches the host | YES |
+| **pid** | a user namespace here | the child is pid 1 | unshare before the FORK | `NSpid`, `/proc/<pid>/status`, a fresh procfs | the namespace dies when its last process does | YES (via `pid_for_children`) |
+| **net** | a user namespace here | a new, empty netns | AFTER user | `if_nameindex`, egress, `setns` to the host | the namespace dies | YES |
+| **ipc** | a user namespace here | a new IPC namespace | AFTER user | `/proc/sysvipc/shm`, a segment local to it | the namespace dies | YES |
+| **uts** | a user namespace here | a new UTS namespace | AFTER user | `gethostname(2)` | the namespace dies | YES |
+| **seccomp** | none extra | `no_new_privs=1` then the filter | LAST, after the namespaces | `Seccomp` in the status, the effect on a syscall | the filter dies with the process | YES |
+
+The setup order is enforced by a PROTOCOL and not by a sleep: the child
+unshares the user namespace, says so, and WAITS for the parent to write
+the maps before it enters anything else.
+
+### The mapping, and why the order is a prerequisite
+
+The uid and gid maps are written by the PARENT, and `setgroups` has to be
+written to `deny` BEFORE the gid map: the kernel refuses the gid map of an
+unprivileged writer while `setgroups` is still allowed.  This is measured
+and not assumed - the `user` scenario tries the writes in the wrong order
+and records the kernel's `EPERM`.
+
+## What the experiment found
+
+### 1. Every layer is an independent option
+
+A profile names the layers it wants, and the measurement is the INODE of
+every namespace of the process before and after.  In the `profiles`
+scenario each named profile changed exactly its own namespaces: the
+`baseline` changed NONE, `user+uts` changed `user` and `uts` and nothing
+else, and `all-six` changed all six.  A layer enabled behind the caller's
+back would show up as a second changed inode, and a layer that was asked
+and did not happen as a changed inode that is missing - and the test
+refuses both.
+
+### 2. On this host the other namespaces need a user namespace
+
+Measured: `unshare(CLONE_NEWNS)`, `CLONE_NEWPID`, `CLONE_NEWNET`,
+`CLONE_NEWIPC` and `CLONE_NEWUTS` are each REFUSED with `EPERM` outside a
+user namespace, and each SUCCEEDS right after `CLONE_NEWUSER`.  This is a
+fact about an UNPRIVILEGED host.  A root Supervisor (the model of #14)
+does not need a user namespace to create them, and this experiment does
+NOT claim it does: the question of whether the selected backend needs one
+is answered by the backend decision of #6, and here the answer is only
+"on this host, for this privilege model, yes".
+
+### 3. The PID namespace: two numbers, and the host uses its own
+
+The child is pid 1 inside the namespace and its parent is pid 0 - the
+process outside the namespace is not visible in it.  `NSpid` is the CHAIN
+of pids, the host one first and the local one last.  Measured on this
+host: the workload's host pid was e.g. `1602558`, its local pid `1`, and a
+host kill by the LOCAL pid `1` would have reached `systemd`.  So the
+namespace-local pid is NEVER passed to a host kill or to a systemd API,
+and the stop path was measured by killing the workload with its HOST pid -
+the runner (its parent) reaped it.
+
+The `pid` namespace is entered for the CHILDREN of the process that
+unshared it: the process itself keeps its `pid` namespace and only
+`pid_for_children` changes.  A check of `pid` alone would call a real PID
+namespace "not entered", and the experiment checks `pid_for_children`.
+
+### 4. The network namespace is empty, and the boundary is what makes it a policy
+
+A new network namespace has the loopback and nothing else, and egress is
+refused with `ENETUNREACH` because there is no route.  That is NOT a
+policy by itself, and the experiment says so: the second half of the
+measurement is that the process may NOT join the host's network namespace
+(`setns` refused with `EPERM`).  An empty namespace that could be left is
+not a boundary.
+
+### 5. The mount namespace: the root is private, the bind works, the read-only does not
+
+The root of the namespace is SHARED with the host when the namespace is
+made (`shared:1` on this host), and `mount --make-rprivate /` makes it
+private - which is the FIRST thing a mount namespace does, or a mount made
+in it propagates back to the host.  A bind mount succeeds in a user
+namespace, and a symlink in it resolves against the tree the mount is made
+from.  The REMOUNT to read-only is REFUSED with `EPERM` on this kernel in
+a user namespace, and that is recorded as its own fact: the bind that
+worked is not reported as a failed one.
+
+### 6. Seccomp: allow, deny, and fail closed
+
+An allow filter is installed and permits the mount (which fails for a
+reason of its own - a path that does not exist).  A deny filter is
+installed and refuses the mount with `EPERM`.  A profile the kernel cannot
+install is REFUSED with `EINVAL` - the experiment fails CLOSED and does not
+silently skip a profile that was asked for.
+
+### 7. The LSM label is carried, not changed
+
+The workload carries the SELinux label it inherited
+(`unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023`, ENFORCING on this
+host), and a namespace does not change it.  The experiment records the
+label instead of claiming an isolation it does not have: a policy that
+needs a different label needs a policy change, and that is outside a
+namespace.
+
+## The named profiles
+
+None of them is a DEFAULT.  The issue says that no named profile is defined
+until the individual capabilities are measured, and this table is the
+measurement and not the decision:
+
+| Profile | Layers |
+| --- | --- |
+| `baseline` | none (the host's own namespaces) |
+| `user` | user |
+| `user+uts` | user, uts |
+| `user+ipc` | user, ipc |
+| `user+pid` | user, pid |
+| `user+net` | user, net |
+| `user+mount` | user, mount |
+| `all-six` | user, mount, pid, net, ipc, uts |
+
+## What this experiment does NOT prove
+
+- **It is not a security boundary between two workloads.**  A namespace is
+  an isolation of a VIEW, and the kernel is the boundary: a workload that
+  finds a kernel bug is not stopped by a namespace.
+- **It does not measure the privilege model of a ROOT Supervisor.**  This
+  host is unprivileged, and the claim "the other namespaces need a user
+  namespace" is a claim about THIS host.  Whether the root Supervisor of
+  #14 needs one is not answered here.
+- **The baseline of #14 is not repeated.**  The credential drop, the
+  capability removal, the descriptor hygiene and `no_new_privs` are
+  measured by `experiments/host_root`, and this experiment assumes them.
+- **The filesystem is not a namespace guarantee.**  A mount namespace
+  changes what a process SEES, not what it may write: a bind that is not
+  read-only is writable, and on this kernel the read-only remount is
+  refused in a user namespace.
+- **The list of layers is the list of the issue**, and a layer it does not
+  name (time, cgroup) is not measured here.
+- **One host, one kernel, one privilege model.**  The numbers are the
+  numbers of that host.
+
+## The files
+
+| file | what it is |
+| --- | --- |
+| `layers.py` | the layers, the host detection, the profile, the spawn handshake, seccomp |
+| `runner.py` | the program inside a profile: it measures what it sees and writes one report |
+| `scenarios.py` | the scenarios, one line of JSON each |
+| `test_experiment.py` | the tests that read the records and say what they mean |
