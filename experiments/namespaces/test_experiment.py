@@ -14,6 +14,7 @@ other reason is a failure.
 
 from __future__ import annotations
 
+import errno
 import json
 import subprocess
 import sys
@@ -190,9 +191,12 @@ def test_the_mount_namespace_makes_the_root_private_and_mounts() -> None:
         assert bind["writable"] is False, bind
     else:
         assert bind["writable"] is True, bind
-    # A symlink in the source resolves inside the bind, against the tree the
-    # mount is made from.
-    assert bind["symlink_source"]["created"], bind["symlink_source"]
+    # A symlink in the source is SEEN through the bind and RESOLVES inside it,
+    # against the tree the mount is made from.
+    link = bind["symlink_source"]
+    assert link["created"], link
+    assert link["target"] == "one", link
+    assert link["resolves_to"] is not None and link["resolves_to"].endswith("/one"), link
     # The procfs mounted by the child shows the child as pid 1.
     assert setup["pid-child"]["proc"]["entries"] == ["1"], setup["pid-child"]
 
@@ -237,11 +241,11 @@ def test_the_network_namespace_is_empty_and_egress_is_refused() -> None:
     # carry IFF_UP, and the ioctl returning zero is not the proof.
     assert record["lo"]["up"] is True, record["lo"]
     assert record["lo"]["after"] & 0x1, record["lo"]
-    # The egress is REFUSED because there is no route, and the loopback
-    # exists: an empty namespace is not a policy, and the absence of a
-    # route is what makes egress fail.  This is the honest answer the
-    # issue asks for.
+    # The egress is REFUSED because there is no route - the errno is
+    # ENETUNREACH, and not any other failure that would hide behind
+    # "connected is false" (a policy, an LSM, a permission).
     assert record["egress"]["connected"] is False, record["egress"]
+    assert record["egress"]["errno"] == errno.ENETUNREACH, record["egress"]
     # The namespace is a BOUNDARY: the process may not join the host's
     # network namespace.  An empty namespace that could be left is not an
     # enforced deny policy.
@@ -346,8 +350,9 @@ def test_the_host_pid_is_the_one_the_host_side_uses() -> None:
     # The namespace-local pid is NOT the workload on the host: a host kill by
     # the local pid would reach ANOTHER process - the experiment records
     # which one - and that is why the local pid is never passed to a host
-    # kill or to systemd.
-    assert record["a_host_kill_by_the_local_pid_would_reach"] != "python3", record
+    # kill or to systemd.  The comparison is against the workload's own
+    # name, so it does not depend on what holds that pid on this host.
+    assert record["a_host_kill_by_the_local_pid_would_reach"] != record["workload_comm"], record
     # The stop is by the host pid and it works.
     assert record["stop"] == "killed by the host pid", record
     assert record["runner_reaped"] == "REAPED", record
