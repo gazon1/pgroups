@@ -236,6 +236,7 @@ class Host:
     userns: bool
     userns_reason: str
     layers: dict[str, tuple[bool, str]]
+    direct: dict[str, tuple[bool, str]]
     subuid: tuple[int, int] | None
     subgid: tuple[int, int] | None
     mappers: bool
@@ -256,6 +257,9 @@ class Host:
             "userns_reason": self.userns_reason,
             "layers": {
                 name: {"available": ok, "reason": why} for name, (ok, why) in self.layers.items()
+            },
+            "layers_direct": {
+                name: {"available": ok, "reason": why} for name, (ok, why) in self.direct.items()
             },
             "subuid": list(self.subuid) if self.subuid else None,
             "subgid": list(self.subgid) if self.subgid else None,
@@ -302,22 +306,34 @@ def detect() -> Host:
     The prerequisites are MEASURED and not assumed: a layer is "available"
     when a child of this process could actually create its namespace, and
     the reason it is not is kept for the report.
+
+    BOTH ways are measured for every layer - directly, and inside a user
+    namespace - and the two are reported apart: a host that can create a
+    namespace directly is not the same host as one that only can inside a
+    user namespace, and treating the second as the first would describe the
+    wrong privilege model.  `layers` is the way the experiment will use (the
+    direct one when it works), `direct` is the direct answer on its own.
     """
 
     userns_ok, userns_reason = _can_unshare(os.CLONE_NEWUSER)
     layers: dict[str, tuple[bool, str]] = {}
+    direct: dict[str, tuple[bool, str]] = {}
     for name in ENTER_ORDER:
         if name == "user":
             layers[name] = (userns_ok, userns_reason)
+            direct[name] = (userns_ok, userns_reason)
             continue
-        if userns_ok:
-            # Inside a user namespace, this host gives the other namespaces.
-            # The measurement is still by DOING: a child that unshares the
-            # user namespace first and then the layer.
-            ok, why = _can_unshare_in_userns(CLONE[name])
+        direct_ok, direct_why = _can_unshare(CLONE[name])
+        direct[name] = (direct_ok, direct_why)
+        if direct_ok:
+            layers[name] = (True, "")
+        elif userns_ok:
+            # Not directly, but inside a user namespace.  The measurement is
+            # still by DOING: a child that unshares the user namespace first
+            # and then the layer.
+            layers[name] = _can_unshare_in_userns(CLONE[name])
         else:
-            ok, why = _can_unshare(CLONE[name])
-        layers[name] = (ok, why)
+            layers[name] = (direct_ok, direct_why)
     seccomp_ok, seccomp_reason = _can_seccomp()
     return Host(
         kernel=os.uname().release,
@@ -327,6 +343,7 @@ def detect() -> Host:
         userns=userns_ok,
         userns_reason=userns_reason,
         layers=layers,
+        direct=direct,
         subuid=_subid("/etc/subuid"),
         subgid=_subid("/etc/subgid"),
         mappers=bool(shutil.which("newuidmap") and shutil.which("newgidmap")),
@@ -502,7 +519,17 @@ def spawn(profile: Profile, spec: dict, scratch: Path, argv: list[str] | None = 
             os.close(go_write)
             reap(pid)
             raise
-        os.write(go_write, b"G")
+        try:
+            os.write(go_write, b"G")
+        except OSError as exc:
+            # The child left between the handshake and the release: there is
+            # nobody to wait for the release, and the child is still OURS - a
+            # child that is not reaped is a corpse of this process.  So it is
+            # reaped (bounded) before the error travels, and the descriptors
+            # are closed whatever happens.
+            os.close(go_write)
+            reap(pid)
+            raise LayerBroken(f"the profile was not released to the child: {exc}") from exc
     else:
         os.close(up_read)
     os.close(go_write)

@@ -105,24 +105,31 @@ def test_the_host_is_reported_with_what_it_gives() -> None:
 
 
 def test_a_layer_is_available_only_if_it_can_really_be_entered() -> None:
-    # The report is measured by DOING, and this test repeats the measurement
-    # with the SAME privilege model the detect() of the host uses: inside a
-    # user namespace when the host gives one, and directly otherwise (a
-    # privileged host with CAP_SYS_ADMIN but no unprivileged user namespaces
-    # can create the layers without one).  A host that reports a layer as
-    # available and then refuses it would be a report that lies.
-    host = _host()
-    userns = host.layers["user"][0]
-    for name, answer in _run("host")["layers"].items():
+    # The report is measured by DOING, and this test repeats the measurement:
+    # a layer reported available is one this child can really create - either
+    # DIRECTLY, or inside a user namespace when the host gives one.  The two
+    # ways are reported apart, so a privileged host that can do it directly is
+    # not described as one that needs a user namespace.  A host that reports a
+    # layer as available and then refuses both would be a report that lies.
+    record = _run("host")
+    userns = record["unprivileged_userns"]
+    for name, answer in record["layers"].items():
         if not answer["available"]:
             continue
         if name == "user":
             ok, why = layers._can_unshare(layers.CLONE[name])
-        elif userns:
-            ok, why = layers._can_unshare_in_userns(layers.CLONE[name])
         else:
             ok, why = layers._can_unshare(layers.CLONE[name])
+            if not ok and userns:
+                ok, why = layers._can_unshare_in_userns(layers.CLONE[name])
         assert ok, f"the host reported {name} as available, and it is not: {why}"
+    # The two privilege models are in the record, and the direct one is a
+    # subset of the one actually used: a layer that works directly is never
+    # reported as unavailable.
+    assert set(record["layers_direct"]) == set(layers.ENTER_ORDER)
+    for name, direct in record["layers_direct"].items():
+        if direct["available"]:
+            assert record["layers"][name]["available"], name
 
 
 # --- The layers, one at a time ---------------------------------------------

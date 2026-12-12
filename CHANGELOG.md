@@ -28,6 +28,9 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   changed inode. On an unprivileged host the other namespaces exist only
   inside a user namespace, and the experiment says that is a property of
   THIS host - not a claim that the root Supervisor of #14 needs one. The
+  direct and the inside-a-user-namespace answers are measured apart, so a
+  host that can create a namespace directly is not described as one that
+  needs a user namespace. The
   PID layer is measured through `pid_for_children`, because a PID
   namespace is entered for the CHILDREN of the process that unshared it;
   the host pid and the namespace-local pid are different numbers, and a
