@@ -495,13 +495,12 @@ def spawn(profile: Profile, spec: dict, scratch: Path, argv: list[str] | None = 
         except (LayerUnavailable, LayerBroken, OSError, subprocess.TimeoutExpired) as exc:
             os.write(2, f"the map was not written: {exc}\n".encode())
             # The child is blocked on the handshake: the pipe is closed so it
-            # may leave, and it is killed and REAPED whatever it does - a
+            # may leave, and it is stopped and REAPED whatever it does - a
             # child that stays is a corpse of this process and a leaked pipe.
+            # The wait is BOUNDED: a blocking waitpid after the kill would be a
+            # wait without a deadline on a child a signal may not end.
             os.close(go_write)
-            with contextlib.suppress(OSError):
-                os.kill(pid, 9)
-            with contextlib.suppress(ChildProcessError):
-                os.waitpid(pid, 0)
+            reap(pid)
             raise
         os.write(go_write, b"G")
     else:
@@ -778,5 +777,24 @@ SYS_unshare = 272
 The deny filter names them, and a seccomp filter is per-architecture: on
 another architecture the numbers would name other calls, so the experiment
 says which architecture it is written for instead of pretending to be
-portable.
+portable.  The numbers are only used under `seccomp_supported()`, which
+refuses another architecture before a filter is installed.
 """
+
+SECCOMP_ARCH = "x86_64"
+
+
+def seccomp_supported() -> tuple[bool, str]:
+    """Whether this architecture is the one the seccomp numbers are written for.
+
+    The syscall numbers of the deny filter are x86_64 numbers, and a filter
+    built from them on another architecture would install and then deny the
+    WRONG calls - a measurement that says "denied" about a call nobody asked
+    about.  So the seccomp scenario is refused on another architecture
+    instead of being measured wrongly.
+    """
+
+    machine = os.uname().machine
+    if machine == SECCOMP_ARCH:
+        return True, ""
+    return False, f"the seccomp filter is written for {SECCOMP_ARCH}, not {machine}"

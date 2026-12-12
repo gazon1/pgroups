@@ -220,11 +220,52 @@ def scenario_user() -> dict:
             "status": range_record["status"],
         }
     result["report"] = record
+    # The OWNERSHIP of a file made inside the mapping, read from both sides:
+    # a file created in the user namespace is owned by namespace uid 0, and
+    # the HOST sees it owned by the uid that 0 is mapped to.  A mapping that
+    # only looks right in /proc/self/uid_map can still hand a consumer a file
+    # it does not own.
+    result["file_ownership"] = _file_ownership()
     # The ORDER of the mapping: setgroups before the gid map.  Measured by
     # a child that tries the two writes in the wrong order and reports the
     # kernel's answer.
     result["setgroups_before_gid_map"] = _setgroups_order()
     return result
+
+
+def _file_ownership() -> dict:
+    """The owner of a file made inside the user namespace, as the HOST sees it.
+
+    Inside the namespace the writer is uid 0; the host reads the owner of the
+    file and it must be the uid that 0 is MAPPED to - the caller's own - and
+    not 0.  That is the translation a consumer depends on, and a mapping that
+    only looks right in /proc/self/uid_map can still hand it a file owned by
+    somebody else.
+    """
+
+    directory = Path(tempfile.mkdtemp(prefix="poc-ns-owner-"))
+    try:
+        directory.chmod(0o777)
+        target = directory / "owned"
+        profile = Profile(layers=("user",))
+        script_path = directory / "make.py"
+        script_path.write_text(
+            "import os, pathlib\n"
+            f"path = pathlib.Path({str(target)!r})\n"
+            "path.write_text('x')\n"
+            "print('inside', os.getuid(), os.stat(path).st_uid)\n"
+        )
+        spec = {"report": str(directory / "report.json"), "setup": {}, "profile": profile.record()}
+        pid = layers.spawn(profile, spec, directory, argv=[sys.executable, "-I", str(script_path)])
+        answer = layers.reap(pid)
+        owner = target.stat().st_uid if target.exists() else None
+        return {
+            "reaped": answer,
+            "host_uid": os.getuid(),
+            "host_sees_uid": owner,
+        }
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
 
 
 def _setgroups_order() -> dict:
@@ -313,7 +354,9 @@ def scenario_pid() -> dict:
         record = _run(profile, {"pid-child": str(proc_target)}, scratch)
         result = _profile_record(profile, record)
         child = record["setup"].get("pid-child", {})
-        result["host_pid"] = child.get("host_pid")
+        # The HOST pid of the workload is the fork's answer in this process -
+        # the runner is inside the namespace and its own pid is the local one.
+        result["host_pid"] = child.get("child_pid")
         result["nspid"] = child.get("nspid")
         result["pid_in_namespace"] = child.get("pid_in_namespace")
         result["ppid_in_namespace"] = child.get("ppid_in_namespace")
@@ -407,6 +450,9 @@ def scenario_seccomp() -> dict:
     host = layers.detect()
     if not host.seccomp:
         raise LayerUnavailable(host.seccomp_reason or "this host gives no seccomp")
+    arch_ok, arch_why = layers.seccomp_supported()
+    if not arch_ok:
+        raise LayerUnavailable(arch_why)
     result: dict = {"profiles": {}}
     for name in ("allow", "deny", "invalid"):
         # No layer is asked for: seccomp is a filter and not a namespace, and
@@ -419,7 +465,16 @@ def scenario_seccomp() -> dict:
 
 
 def scenario_lsm() -> dict:
-    """The LSM label the workload carries, and where it comes from."""
+    """The LSM label the workload carries, and where it comes from.
+
+    The label is measured INSIDE a profile and beside the LAYER it was asked
+    for: a host with an enforcing policy can refuse a namespace operation,
+    and the record then carries the label of the process that was refused -
+    so an EPERM is read with the policy it happened under, and an LSM refusal
+    is not silently reported as an ordinary permission failure.  The
+    experiment does not install or change a policy: it records what the host
+    does to the workload.
+    """
 
     host = layers.detect()
     result = {
@@ -427,11 +482,20 @@ def scenario_lsm() -> dict:
         "selinux": host.selinux,
         "apparmor": host.apparmor,
         "host_label": layers.lsm_label(),
+        "per_layer": {},
     }
-    if host.layers["mount"][0]:
-        profile = _profile("mount")
+    for name in layers.ENTER_ORDER:
+        ok, why = host.layers[name]
+        if not ok:
+            result["per_layer"][name] = {"measured": False, "reason": why}
+            continue
+        profile = _profile(name)
         record = _run(profile)
-        result["label_in_a_profile"] = record["lsm"]
+        result["per_layer"][name] = {
+            "measured": True,
+            "label": record.get("lsm"),
+            "layers": _profile_record(profile, record)["layers"],
+        }
     return result
 
 
@@ -482,8 +546,12 @@ def scenario_bwrap() -> dict:
         "stdout": done.stdout,
         "stderr": done.stderr.strip(),
     }
-    # A bwrap that asks for ONE thing: the mount namespace only.  The
-    # comparison is what bwrap gives when it is asked for a single layer.
+    # A bwrap that asks for the user and the mount namespace only, and the
+    # FILESYSTEM guarantees are measured in it beside the namespaces: the
+    # issue asks that the ro-bind, the propagation and the symlink handling
+    # not be weakened, and a run that made the namespaces but left a bind
+    # writable would be exactly that weakening.  `--proc` is there because the
+    # measurement reads /proc/self/mountinfo INSIDE the sandbox.
     command = [
         host.bwrap,
         "--ro-bind",
@@ -495,8 +563,21 @@ def scenario_bwrap() -> dict:
         "--ro-bind",
         "/lib",
         "/lib",
+        "--ro-bind",
+        "/etc/passwd",
+        "/etc/passwd",
+        "--symlink",
+        "usr/bin",
+        "/bin",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        # bwrap ALWAYS makes the mount namespace; the subset asks for the user
+        # namespace and the IPC one, and NOT the network, the PID or the UTS
+        # one - the record says which namespaces the run really made.
         "--unshare-user",
-        "--unshare-mount",
+        "--unshare-ipc",
         "--",
         "/usr/bin/sh",
         "-c",
@@ -515,9 +596,116 @@ def scenario_bwrap() -> dict:
         # The namespaces the run really made, read from its own output: the
         # exit code alone cannot tell a subset from a refusal.
         "namespaces": namespaces,
+        # The HOST's inodes, so a namespace the run did NOT ask for is read as
+        # "still the host's" and not as "absent from the listing" - bwrap lists
+        # every namespace of the process, inherited ones included.
+        "host_namespaces": host.namespaces,
         "refused": done.returncode != 0,
+        # A refusal is only read as one when bwrap SAID it refused: an
+        # unrelated failure - a missing file, a bad flag - also exits nonzero,
+        # and reading it as "the host refused the subset" would hide it.
+        "refusal_reason": _bwrap_refusal(done),
     }
+    result["filesystem"] = _bwrap_filesystem(host) if done.returncode == 0 else {"measured": False}
     return result
+
+
+def _bwrap_refusal(done: subprocess.CompletedProcess) -> str:
+    """The reason bwrap gave for a nonzero exit, and whether it is a REFUSAL.
+
+    A namespace refusal names the namespace or the privilege ("setting up
+    uid/gid", "Can't create new user namespace", "not permitted"); anything
+    else is an execution failure and not a fact about the host.
+    """
+
+    if done.returncode == 0:
+        return ""
+    message = done.stderr.strip()
+    markers = (
+        "not permitted",
+        "Operation not permitted",
+        "Can't create",
+        "setting up",
+        "No permissions to create",
+    )
+    return message if any(marker in message for marker in markers) else f"unexpected: {message}"
+
+
+def _bwrap_filesystem(host: layers.Host) -> dict:
+    """The filesystem guarantees of bwrap, measured: ro-bind, propagation, symlink.
+
+    The probe runs INSIDE the sandbox and reads the kernel's own answers: the
+    options of the `/usr` mount (a read-only bind is `ro`), the write to it
+    (EROFS is the proof, any other errno is not), the propagation of the root
+    (a private root has none), and the resolution of a symlink bwrap made.
+    """
+
+    command = [
+        host.bwrap,
+        "--ro-bind",
+        "/usr",
+        "/usr",
+        "--ro-bind",
+        "/lib64",
+        "/lib64",
+        "--ro-bind",
+        "/lib",
+        "/lib",
+        "--ro-bind",
+        "/etc/passwd",
+        "/etc/passwd",
+        "--symlink",
+        "usr/bin",
+        "/bin",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--unshare-user",
+        "--",
+        # `/usr` is what is bound, so the interpreter has to be the one under
+        # it: the venv's python resolves outside the sandbox.
+        "/usr/bin/python3",
+        "-I",
+        "-c",
+        _BWrap_FS_PROBE,
+    ]
+    done = subprocess.run(command, capture_output=True, text=True, timeout=30)
+    if done.returncode != 0:
+        return {"measured": False, "returncode": done.returncode, "stderr": done.stderr.strip()}
+    try:
+        return {"measured": True, **json.loads(done.stdout)}
+    except ValueError:
+        return {"measured": False, "stdout": done.stdout, "stderr": done.stderr.strip()}
+
+
+_BWrap_FS_PROBE = """
+import errno, json, os
+
+result = {}
+try:
+    with open("/usr/.poc-bwrap-write", "w") as handle:
+        handle.write("x")
+except OSError as exc:
+    result["write_errno"] = exc.errno
+    result["write_errno_name"] = errno.errorcode.get(exc.errno, "?")
+else:
+    result["write_errno"] = None
+    os.unlink("/usr/.poc-bwrap-write")
+
+rows = [line.split() for line in open("/proc/self/mountinfo")]
+root = [row for row in rows if row[4] == "/"][0]
+optional = root[6:root.index("-")]
+result["root_propagation"] = [
+    field for field in optional
+    if field.split(":")[0] in ("shared", "master", "propagate_from", "unbindable")
+]
+usr = [row for row in rows if row[4] == "/usr"][0]
+result["usr_options"] = usr[5]
+result["bin_is_symlink"] = os.path.islink("/bin")
+result["bin_resolves_to"] = os.path.realpath("/bin") if os.path.islink("/bin") else None
+print(json.dumps(result))
+"""
 
 
 PROFILES = {

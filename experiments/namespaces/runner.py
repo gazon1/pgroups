@@ -276,7 +276,11 @@ def _pid_child(proc_target: str, linger: bool = False) -> dict:
     pid = os.fork()
     if pid == 0:  # pragma: no cover - the child never returns
         os.close(read_fd)
-        report: dict = {"host_pid": os.getpid()}
+        # The pid of THIS process is the one of the namespace, not the host's:
+        # the host pid of the workload is the fork's answer in the PARENT, and
+        # the scenario records it as `child_pid`.  A field named `host_pid`
+        # here would carry the local number under the host's name.
+        report: dict = {}
         status = _status()
         report["nspid"] = status.get("NSpid", "")
         # The workload's OWN no_new_privs, not the runner's: the flag is
