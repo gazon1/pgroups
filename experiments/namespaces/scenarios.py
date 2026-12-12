@@ -162,19 +162,19 @@ def scenario_host() -> dict:
     return layers.detect().record()
 
 
-def _one_layer(name: str, setup: dict | None = None) -> dict:
-    """A profile with the user namespace and ONE layer, and what it shows."""
+def _profile(*names: str) -> Profile:
+    """A profile of the given layers, in the privilege model of this host.
+
+    The user namespace is asked for only when the host gives it: on a
+    privileged host that can create the namespaces directly, asking for a
+    user namespace it does not permit would turn a measurement the host
+    supports into a failure.
+    """
 
     host = layers.detect()
-    if not host.layers["user"][0]:
-        raise LayerUnavailable(host.layers["user"][1] or "this host gives no user namespace")
-    if not host.layers[name][0]:
-        raise LayerUnavailable(host.layers[name][1] or f"this host gives no {name} namespace")
-    profile = Profile(layers=("user", name))
-    record = _run(profile, setup)
-    result = _profile_record(profile, record)
-    result["report"] = record
-    return result
+    wanted = ["user"] if host.layers["user"][0] else []
+    wanted += [name for name in names if name not in wanted]
+    return Profile(layers=tuple(wanted))
 
 
 def scenario_user() -> dict:
@@ -270,7 +270,7 @@ def scenario_mount() -> dict:
         "pid-child": str(proc_target),
     }
     try:
-        profile = Profile(layers=("user", "mount", "pid"))
+        profile = _profile("mount", "pid")
         record = _run(profile, setup, scratch)
         result = _profile_record(profile, record)
         result["report"] = record
@@ -287,7 +287,7 @@ def scenario_pid() -> dict:
     scratch = _Scratch()
     proc_target = scratch.directory / "proc"
     try:
-        profile = Profile(layers=("user", "pid", "mount"))
+        profile = _profile("pid", "mount")
         record = _run(profile, {"pid-child": str(proc_target)}, scratch)
         result = _profile_record(profile, record)
         child = record["setup"].get("pid-child", {})
@@ -308,7 +308,7 @@ def scenario_pid() -> dict:
 def scenario_net() -> dict:
     """The network namespace: an empty one, the loopback, and egress."""
 
-    profile = Profile(layers=("user", "net"))
+    profile = _profile("net")
     record = _run(profile, {"lo-up": True})
     result = _profile_record(profile, record)
     result["interfaces"] = record["interfaces"]
@@ -333,7 +333,7 @@ def scenario_ipc() -> dict:
     """The IPC namespace: a System V segment is local to it."""
 
     host_before = layers.sysvipc("shm")
-    profile = Profile(layers=("user", "ipc"))
+    profile = _profile("ipc")
     record = _run(profile, {"shm": True})
     host_after = layers.sysvipc("shm")
     result = _profile_record(profile, record)
@@ -346,7 +346,7 @@ def scenario_ipc() -> dict:
 def scenario_uts() -> dict:
     """The UTS namespace: the hostname is local to it."""
 
-    profile = Profile(layers=("user", "uts"))
+    profile = _profile("uts")
     record = _run(profile, {"hostname": "poc-uts"})
     result = _profile_record(profile, record)
     result["hostname"] = record["setup"].get("hostname")
@@ -382,7 +382,7 @@ def scenario_lsm() -> dict:
         "host_label": layers.lsm_label(),
     }
     if host.layers["user"][0]:
-        profile = Profile(layers=("user", "mount"))
+        profile = _profile("mount")
         record = _run(profile)
         result["label_in_a_profile"] = record["lsm"]
     return result
@@ -520,7 +520,7 @@ def scenario_pid_paths() -> dict:
     scratch = _Scratch()
     proc_target = scratch.directory / "proc"
     try:
-        profile = Profile(layers=("user", "pid", "mount"))
+        profile = _profile("pid", "mount")
         report_path = scratch.report("pid-paths")
         spec = {
             "report": str(report_path),
