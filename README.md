@@ -851,12 +851,20 @@ retry policy and the same budget: the test files, the `pyproject.toml` that
 says how the consumer collects its tests, and every other file that may
 hold the configuration of pytest beside it - a `pytest.toml`, a
 `.pytest.toml`, a `pytest.ini`, a `.pytest.ini`, a `tox.ini` or a
-`setup.cfg`. pytest reads ONE of those files, the first that matches, and
-the checker reads the same one: the absence of any of them is an answer and
-not a failure, and an error while asking for one is a failure and not an
-absence. A configuration the checker cannot read faithfully - a setting of
-a shape pytest itself refuses, or one that depends on a version of pytest
-the consumer does not pin - is a failure and not a set of defaults.
+`setup.cfg` - and the LOCK FILE that says which pytest the consumer runs,
+`uv.lock`, `poetry.lock` or `pdm.lock`. pytest reads ONE of the
+configuration files, the first that matches, and the checker reads the
+same one: the absence of any of them is an answer and not a failure, and
+an error while asking for one is a failure and not an absence. The INI
+files are read with `iniconfig`, the parser pytest reads its own INI files
+with, and the TOML files with `tomllib` of the standard library. A
+configuration the checker cannot read faithfully - a setting of a shape
+pytest itself refuses, a `pyproject.toml` that declares both
+`[tool.pytest]` and `[tool.pytest.ini_options]`, or one that depends on a
+version of pytest the checker does not know - is a failure and not a set
+of defaults. The two tables of a `pyproject.toml` are DECLARED or they are
+not: a table that is declared and empty is a table that is declared, and a
+file that declares both of them is refused.
 
 ## The experiments
 

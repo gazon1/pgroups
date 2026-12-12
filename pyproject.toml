@@ -22,6 +22,14 @@ classifiers = [
 
 [dependency-groups]
 dev = [
+    # The checker of the contract matrix reads the INI files of a consumer
+    # with the parser pytest itself reads them with, and compares the
+    # versions of pytest with the one that tells a version from another.
+    # Both are TEST dependencies of the tooling and not runtime
+    # dependencies of the package: the package imports nothing but the
+    # standard library.
+    "iniconfig>=2",
+    "packaging>=24",
     "pytest>=8",
     "pytest-timeout>=2.4,<3",
     "ruff>=0.17,<0.18",
@@ -38,7 +46,7 @@ packages = ["src/process_kit"]
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-src = ["src", "tests"]
+src = ["src", "tests", "tools"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "S"]
@@ -50,19 +58,26 @@ select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "S"]
 # The experiment starts real processes on purpose and asserts what they did;
 # the findings there are the fixture, not a defect.
 "experiments/*" = ["S"]
+# The checker of the contract matrix asks a server for a file on purpose;
+# the finding there is the fixture, not a defect.
+"tools/*" = ["S"]
 
 [tool.ty.src]
-include = ["src", "tests"]
+include = ["src", "tests", "tools"]
 
 [tool.ty.environment]
 python-version = "3.12"
+# The checker of the contract matrix lives in `tools`, and the package
+# itself in `src`: the type checker has to see both of them the way the
+# tests import them.
+extra-paths = ["src", "tools"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 # The package is not installed in the environment that runs its own suite:
 # the tests import it from its own source tree. The wheel smoke test proves
 # the installed case.
-pythonpath = ["src"]
+pythonpath = ["src", "tools"]
 addopts = "--strict-config --strict-markers -ra"
 xfail_strict = true
 filterwarnings = ["error"]

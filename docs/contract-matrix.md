@@ -100,15 +100,35 @@ refuse.
 THE VERSION OF PYTEST MATTERS. pytest 9 added `pytest.toml` and
 `.pytest.toml`, and the native `[tool.pytest]` table of a
 `pyproject.toml` beside the `[tool.pytest.ini_options]` of pytest 6, and
-a pytest before 9 does not read them at all. The checker reads the range
-of the pytest a consumer may be using from the dependency metadata of that
-consumer, and a configuration that depends on a version the checker cannot
-know is a FAILURE and not a guess.
+a pytest before 9 does not read them at all. The version that decides is
+the version the consumer RUNS, and it is read from the LOCK FILE of that
+consumer - `uv.lock`, `poetry.lock` or `pdm.lock` - at its pinned commit.
+The dependency METADATA of a consumer says a RANGE, and a range that
+optional dependencies and independent dependency groups do not even
+install together says nothing about the version that runs. A consumer
+without a lock file, a lock file without pytest in it, lock files that
+disagree and a PRERELEASE of the version that added the native table
+leave the version UNKNOWN, and a configuration that depends on the
+version is then a FAILURE and not a set of defaults.
 
-Every one of those seven files is asked for with the SAME machinery, the
-SAME retry policy and the SAME budget as the test files of the consumer:
-their absence is an answer and not a failure, and an error while asking
-for them is a failure and not an absence.
+A `pyproject.toml` that declares BOTH `[tool.pytest]` and
+`[tool.pytest.ini_options]` is a file pytest does not allow, and the
+checker refuses it too. The two tables are DECLARED or they are not: a
+table that is declared and EMPTY is a table that is declared, and all four
+combinations - both empty, the first empty, the second empty, both full -
+are refusals. The checker is stricter than pytest here, and in the safe
+direction: a file it cannot read faithfully is a refusal and never a
+guess.
+
+The INI files are read with `iniconfig`, the parser pytest reads its own
+INI files with, and the TOML files with `tomllib` of the standard
+library. A file the parser cannot read is a FAILURE and not a guess.
+
+Every one of those seven files, and every lock file that says which pytest
+the consumer runs, is asked for with the SAME machinery, the SAME retry
+policy and the SAME budget as the test files of the consumer: their
+absence is an answer and not a failure, and an error while asking for them
+is a failure and not an absence.
 
 The checker is STRICT, and it fails where it cannot answer. A row that is
 malformed is refused and not dropped, a reference that is twice in one cell
@@ -158,19 +178,21 @@ server is a gate that answers wrongly.
   know is a failure too, because a gate that does not know what happened
   may not skip. An HTTP answer is never a skip either.
 - A file that MAY NOT BE THERE - a `pytest.toml`, a `.pytest.toml`, a
-  `pytest.ini`, a `.pytest.ini`, a `tox.ini` or a `setup.cfg` at the
-  root of a consumer - is asked for with the same machinery as every
-  other file. Its absence - a 404, a 410 - is an answer and not a failure,
-  and every other failure of it is a failure and not an absence: a TLS
-  failure, an error the checker does not know and a server that stays
-  down are all failures of the fetch.
+  `pytest.ini`, a `.pytest.ini`, a `tox.ini`, a `setup.cfg` or a lock file
+  - `uv.lock`, `poetry.lock`, `pdm.lock` - at the root of a consumer - is
+  asked for with the same machinery as every other file. Its absence - a
+  404, a 410 - is an answer and not a failure, and every other failure of
+  it is a failure and not an absence: a TLS failure, an error the checker
+  does not know and a server that stays down are all failures of the
+  fetch.
 - The whole check is bounded: the requests, the timeout of one request, the
   number of the tries and ONE budget for the whole check - the two
   consumers share that budget, and the second one does not get a fresh one
   after the first has spent it. A wait may not carry the work past the
   budget, and no request starts after the budget is spent. The budget is a
   MINUTE, and the check asks for the seven files that may hold the
-  configuration of pytest beside EVERY consumer.
+  configuration of pytest AND the lock file that says which pytest the
+  consumer runs beside EVERY consumer.
 - WHAT THE BUDGET IS, PRECISELY: it bounds the WAITING - the timeouts of
   the requests and the waits between them. It is not an absolute deadline
   of the machine: `urllib` limits the time of a blocking network operation,
@@ -323,10 +345,10 @@ them.
    all bounded, and the two consumers share that budget. A transient answer
    is tried again, and the wait may not carry the work past the budget. The
    budget bounds the waiting, and not the clock of the machine. Every file
-   of a consumer - its tests, its `pyproject.toml` and every other file
-   that may hold the configuration of pytest beside it - is asked for with
-   that one budget, and none of them starts a request after the budget is
-   spent.
+   of a consumer - its tests, its `pyproject.toml`, every other file that
+   may hold the configuration of pytest beside it and the lock file that
+   says which pytest it runs - is asked for with that one budget, and none
+   of them starts a request after the budget is spent.
 5. MATRIX COMPLETENESS. Every row of the matrix is a row of four cells with
    a contract and a proof in it, a broken row is refused and not dropped,
    every contract area of the library is named, and every contract test that
@@ -343,9 +365,14 @@ them.
    The settings are read from the file pytest reads at the root of the
    consumer - the first of `pytest.toml`, `.pytest.toml`, `pytest.ini`,
    `.pytest.ini`, `pyproject.toml`, `tox.ini` and `setup.cfg` that
-   matches - and with the version of pytest that consumer may be using, and
-   a configuration the checker cannot read faithfully is a failure and not
-   a set of defaults.
+   matches - and with the version of pytest that consumer RUNS, read from
+   the lock file of that consumer - `uv.lock`, `poetry.lock` or `pdm.lock`
+   - and a configuration the checker cannot read faithfully, or one that
+   depends on a version the checker does not know, is a failure and not a
+   set of defaults. The INI files are read with `iniconfig`, the parser
+   pytest reads its own INI files with, and a `pyproject.toml` that
+   declares both `[tool.pytest]` and `[tool.pytest.ini_options]` is a
+   failure, because pytest does not allow both tables in one file.
 7. GAP ACCURACY. The gaps are an exact list, not a list that may carry
    anything else. A gap that is not a gap, a gap that is missing, a gap that
    is twice and a missing consumer section are all failures.

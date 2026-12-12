@@ -45,6 +45,8 @@ source = { editable = "." }
 
 [package.dev-dependencies]
 dev = [
+    { name = "iniconfig" },
+    { name = "packaging" },
     { name = "pytest" },
     { name = "pytest-timeout" },
     { name = "ruff" },
@@ -55,6 +57,8 @@ dev = [
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "iniconfig", specifier = ">=2" },
+    { name = "packaging", specifier = ">=24" },
     { name = "pytest", specifier = ">=8" },
     { name = "pytest-timeout", specifier = ">=2.4,<3" },
     { name = "ruff", specifier = ">=0.17,<0.18" },

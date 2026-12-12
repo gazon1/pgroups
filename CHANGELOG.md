@@ -32,16 +32,51 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   does not match - a `tox.ini` without a `[pytest]` section - is a file
   pytest ignores and not a reason to refuse. The native `[tool.pytest]`
   table of pytest 9 is read beside the `[tool.pytest.ini_options]` of
-  pytest 6, the version of pytest a consumer may be using is read from the
-  dependency metadata of that consumer, and a configuration the checker
-  cannot read faithfully - a setting of a shape pytest itself refuses, or
-  one that depends on a version of pytest the consumer does not pin - is a
-  FAILURE and not a set of defaults. The checker is still not a simulator
-  of pytest: it reads a limited subset of the settings, it runs no code of
-  a consumer, and it reproduces neither the plugins nor the hooks nor the
-  `conftest.py` of a consumer. The budget of the whole check is a MINUTE
-  now, and not half a minute: the check asks for seven files beside every
-  consumer, and it is still ONE budget that both consumers share.
+  pytest 6, and a configuration the checker cannot read faithfully - a
+  setting of a shape pytest itself refuses, or one that depends on a
+  version of pytest the checker does not know - is a FAILURE and not a set
+  of defaults. The checker is still not a simulator of pytest: it reads a
+  limited subset of the settings, it runs no code of a consumer, and it
+  reproduces neither the plugins nor the hooks nor the `conftest.py` of a
+  consumer. The budget of the whole check is a MINUTE now, and not half a
+  minute: the check asks for ten files beside every consumer, and it is
+  still ONE budget that both consumers share.
+
+- THE VERSION OF PYTEST IS READ FROM THE LOCK FILE, AND NOT FROM THE
+  METADATA. The checker of the contract matrix read the range of pytest a
+  consumer may be using out of the dependency metadata of that consumer,
+  and it parsed the ranges itself. That answer was wrong in two ways: the
+  optional dependencies and the dependency groups of a consumer do not
+  install together, so their ranges are not one range, and a parser of the
+  PEP 440 written by hand may call a version lower than it is. The
+  checker now reads the version that RUNS out of the lock file of the
+  consumer - `uv.lock`, `poetry.lock` or `pdm.lock` - at its pinned commit,
+  and it reads the versions with `packaging`, the library that knows what a
+  version is. A consumer without a lock file, a lock file without pytest
+  in it, lock files that disagree and a prerelease of the version that
+  added the native table leave the version UNKNOWN, and a configuration
+  that depends on the version is then a REFUSAL and not a set of defaults.
+
+- THE CONFIGURATION OF PYTEST IS READ WITH THE PARSER OF PYTEST. The
+  checker of the contract matrix read the INI files of a consumer with
+  `configparser`, and that is not the parser pytest reads its own INI
+  files with: the two answer a section whose name carries a space, an
+  option whose name is not in lower case, an inline comment and a value
+  that continues on the lines under it in different ways. The checker now
+  reads them with `iniconfig`, the library pytest reads its INI files with,
+  and it reads the TOML files with `tomllib` of the standard library. A
+  file that cannot be read is a FAILURE and not a guess. `iniconfig` and
+  `packaging` are dependencies of the TOOLS of this repository, and not
+  runtime dependencies of the package: `process-kit` still imports nothing
+  but the standard library.
+
+- A `pyproject.toml` THAT DECLARES BOTH TABLES OF PYTEST IS REFUSED. The
+  checker of the contract matrix looked for `[tool.pytest]` and
+  `[tool.pytest.ini_options]` with a question about their CONTENT, and a
+  table that was declared and EMPTY was not seen at all. pytest does not
+  allow both tables in one `pyproject.toml`, and so does the checker now:
+  the tables are DECLARED or they are not, and all four combinations - both
+  empty, the first empty, the second empty, both full - are refusals.
 
 ### Added
 
