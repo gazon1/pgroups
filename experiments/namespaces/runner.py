@@ -332,10 +332,16 @@ def main(argv: list[str]) -> int:
     # too: setting it twice is setting it once.
     handle = layers.libc()
     if handle.prctl(layers.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+        # FAIL CLOSED: without the baseline, nothing of the profile is
+        # measured - the setup is not run and no workload is created.  The
+        # report is written anyway, so that the reason is a record and not a
+        # child that dies without a word.
         err = layers.ctypes.get_errno()
         report["no_new_privs"] = {"set": False, "errno": err, "error": os.strerror(err)}
-    else:
-        report["no_new_privs"] = {"set": True}
+        report["refused"] = "no_new_privs could not be set: the profile is not measured"
+        Path(spec["report"]).write_text(json.dumps(report))
+        return 1
+    report["no_new_privs"] = {"set": True}
 
     if "mount-private" in setup:
         report["setup"]["mount-private"] = _setup_mount_private()
