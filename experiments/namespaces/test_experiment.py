@@ -256,8 +256,13 @@ def test_the_network_namespace_is_empty_and_egress_is_refused() -> None:
     assert record["egress"]["errno"] == errno.ENETUNREACH, record["egress"]
     # The namespace is a BOUNDARY: the process may not join the host's
     # network namespace.  An empty namespace that could be left is not an
-    # enforced deny policy.
-    assert record["join_the_host"]["joined"] is False, record["join_the_host"]
+    # enforced deny policy.  The descriptor is opened by the scenario, on the
+    # host, so the setns() itself is what is measured - and it is refused.
+    join = record["join_the_host"]
+    assert join["opened"] is True, join
+    assert join["setns_attempted"] is True, join
+    assert join["joined"] is False, join
+    assert join["errno"] == errno.EPERM, join
 
 
 def test_the_ipc_namespace_holds_its_own_segments() -> None:
