@@ -1,0 +1,710 @@
+"""The isolation layers, as independent options around an owned workload.
+
+This module is the PRIVILEGE MODEL of the experiment, and it is the answer
+to one question of issue #8: can a layer be turned on WITHOUT turning on the
+others, or does a backend enable them behind the caller's back?
+
+The layers are the six namespaces the issue names - user, mount, PID,
+network, IPC and UTS - and seccomp is measured beside them because it is a
+filter and not a namespace.  Every layer is entered by its OWN flag and by
+nothing else: there is no "all" in this module, and a profile that omits a
+layer is a profile in which that namespace of the process is the one it
+inherited.
+
+The baseline of issue #14 - the credential drop, the removal of the
+supplementary groups and the capabilities, the descriptor hygiene and
+`no_new_privs` - is a MANDATORY property of every profile and not a layer.
+It is measured by the host-root experiment (#14), and it is NOT repeated
+here: this experiment measures what the optional layers add AROUND it, and
+the runner applies `no_new_privs` after the layers are entered.
+
+On this host the process is unprivileged (uid 1000), and the kernel gives
+the other namespaces only INSIDE a user namespace: unshare(CLONE_NEWNS)
+alone is refused with EPERM, and the same call after CLONE_NEWUSER
+succeeds.  That is a property of THIS host and THIS privilege model, and
+the experiment says so instead of assuming that a user namespace is
+required for the root Supervisor of #14 - it is not measured here.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import pwd
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+ENTER_ORDER = ("user", "mount", "pid", "net", "ipc", "uts")
+"""The order the layers are entered in.
+
+The user namespace is FIRST: on an unprivileged host it is the thing that
+gives the process the capability to create the others.  The PID namespace
+is entered before the fork that runs the workload, because a PID namespace
+applies to the CHILDREN of the process that unshared it.
+"""
+
+CLONE = {
+    "user": os.CLONE_NEWUSER,
+    "mount": os.CLONE_NEWNS,
+    "pid": os.CLONE_NEWPID,
+    "net": os.CLONE_NEWNET,
+    "ipc": os.CLONE_NEWIPC,
+    "uts": os.CLONE_NEWUTS,
+}
+
+NS_FILE = {
+    "user": "user",
+    "mount": "mnt",
+    "pid": "pid",
+    "net": "net",
+    "ipc": "ipc",
+    "uts": "uts",
+}
+
+MS_BIND = 4096
+MS_REMOUNT = 32
+MS_RDONLY = 1
+MS_REC = 16384
+MS_PRIVATE = 1 << 18
+"""mount(2): the flags of a private mount, recursively.
+
+A mount namespace whose root is SHARED propagates its mounts BACK to the
+host: the setup order is `mount --make-rprivate /` BEFORE anything is
+mounted, and the experiment measures the propagation it inherits instead of
+assuming it.
+"""
+
+PR_SET_NO_NEW_PRIVS = 38
+PR_SET_SECCOMP = 22
+SECCOMP_MODE_FILTER = 2
+SECCOMP_RET_ALLOW = 0x7FFF0000
+SECCOMP_RET_ERRNO = 0x00050000
+
+
+class LayerUnavailable(Exception):
+    """The host will not give this layer, and the reason is the message."""
+
+
+class LayerBroken(Exception):
+    """The layer was entered and cannot be used."""
+
+
+def libc() -> ctypes.CDLL:
+    handle = ctypes.CDLL(None, use_errno=True)
+    handle.mount.restype = ctypes.c_int
+    handle.umount2.restype = ctypes.c_int
+    handle.prctl.restype = ctypes.c_int
+    handle.sethostname.restype = ctypes.c_int
+    return handle
+
+
+def ns_inodes(prefix: str = "/proc/self/ns") -> dict[str, str]:
+    """The inode of every namespace of a process, by name.
+
+    The inode is the IDENTITY of a namespace and not its path: a process
+    that shares a namespace with another one has the same inode, and a
+    process in a new namespace has a new one.  The comparison of two
+    inodes is the whole measurement of "is this layer on or off".
+    """
+
+    found: dict[str, str] = {}
+    try:
+        entries = sorted(os.listdir(prefix))
+    except OSError:
+        return found
+    for name in entries:
+        try:
+            found[name] = os.readlink(f"{prefix}/{name}")
+        except OSError:
+            continue
+    return found
+
+
+def _subid(path: str) -> tuple[int, int] | None:
+    """The subordinate id range the host gives this user, if it gives one."""
+
+    try:
+        name = pwd.getpwuid(os.getuid()).pw_name
+    except KeyError:
+        return None
+    try:
+        lines = Path(path).read_text().splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        fields = line.split(":")
+        if len(fields) == 3 and fields[0] == name:
+            try:
+                return int(fields[1]), int(fields[2])
+            except ValueError:
+                return None
+    return None
+
+
+def _can_unshare(flag: int) -> tuple[bool, str]:
+    """Whether this host gives this process a namespace, measured by doing it.
+
+    The probe runs in a CHILD: a namespace cannot be undone, and a probe
+    that unshared in the experiment process would take it with it.
+    """
+
+    read_fd, write_fd = os.pipe()
+    pid = os.fork()
+    if pid == 0:  # pragma: no cover - the child never returns
+        os.close(read_fd)
+        try:
+            os.unshare(flag)
+        except OSError as exc:
+            os.write(write_fd, f"{exc.errno}:{exc.strerror}".encode())
+        else:
+            os.write(write_fd, b"ok")
+        os.close(write_fd)
+        os._exit(0)
+    os.close(write_fd)
+    answer = os.read(read_fd, 200).decode(errors="replace")
+    os.close(read_fd)
+    os.waitpid(pid, 0)
+    if answer == "ok":
+        return True, ""
+    return False, f"unshare was refused ({answer})"
+
+
+def _can_seccomp() -> tuple[bool, str]:
+    """Whether a seccomp filter can be installed here, measured by doing it."""
+
+    read_fd, write_fd = os.pipe()
+    pid = os.fork()
+    if pid == 0:  # pragma: no cover - the child never returns
+        os.close(read_fd)
+        handle = libc()
+        try:
+            if handle.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+                raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
+            program = _bpf([(0x06, 0, 0, SECCOMP_RET_ALLOW)])
+            if _install(program) != 0:
+                raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
+        except OSError as exc:
+            os.write(write_fd, f"{exc.errno}:{exc.strerror}".encode())
+        else:
+            os.write(write_fd, b"ok")
+        os.close(write_fd)
+        os._exit(0)
+    os.close(write_fd)
+    answer = os.read(read_fd, 200).decode(errors="replace")
+    os.close(read_fd)
+    os.waitpid(pid, 0)
+    if answer == "ok":
+        return True, ""
+    return False, f"a seccomp filter was refused ({answer})"
+
+
+def _bpf(instructions: list[tuple[int, int, int, int]]) -> bytes:
+    """Assemble a classic BPF program from (code, jt, jf, k) tuples."""
+
+    return b"".join(struct.pack("HBBI", *instruction) for instruction in instructions)
+
+
+class _SockFprog(ctypes.Structure):
+    _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
+
+
+def _install(program: bytes) -> int:
+    """Install a BPF program as a seccomp filter, and return the prctl answer."""
+
+    handle = libc()
+    buffer = ctypes.create_string_buffer(program)
+    sock_fprog = _SockFprog(len(program) // 8, ctypes.cast(buffer, ctypes.c_void_p))
+    return handle.prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ctypes.byref(sock_fprog), 0, 0)
+
+
+@dataclass
+class Host:
+    """What this host is, what it gives, and the reason it may not give it."""
+
+    kernel: str
+    uid: int
+    gid: int
+    namespaces: dict[str, str]
+    userns: bool
+    userns_reason: str
+    layers: dict[str, tuple[bool, str]]
+    subuid: tuple[int, int] | None
+    subgid: tuple[int, int] | None
+    mappers: bool
+    bwrap: str | None
+    seccomp: bool
+    seccomp_reason: str
+    lsm: list[str]
+    selinux: str
+    apparmor: str
+
+    def record(self) -> dict:
+        return {
+            "kernel": self.kernel,
+            "uid": self.uid,
+            "gid": self.gid,
+            "host_namespaces": dict(self.namespaces),
+            "unprivileged_userns": self.userns,
+            "userns_reason": self.userns_reason,
+            "layers": {
+                name: {"available": ok, "reason": why} for name, (ok, why) in self.layers.items()
+            },
+            "subuid": list(self.subuid) if self.subuid else None,
+            "subgid": list(self.subgid) if self.subgid else None,
+            "newuidmap": self.mappers,
+            "bwrap": self.bwrap,
+            "seccomp": self.seccomp,
+            "seccomp_reason": self.seccomp_reason,
+            "lsm": self.lsm,
+            "selinux": self.selinux,
+            "apparmor": self.apparmor,
+        }
+
+
+def _selinux() -> str:
+    try:
+        enforce = Path("/sys/fs/selinux/enforce").read_text().strip()
+    except OSError:
+        return "absent"
+    if enforce == "1":
+        return "enforcing"
+    if enforce == "0":
+        return "permissive"
+    return f"unknown({enforce!r})"
+
+
+def _apparmor() -> str:
+    try:
+        enabled = Path("/sys/module/apparmor/parameters/enabled").read_text().strip()
+    except OSError:
+        return "absent"
+    return "enabled" if enabled.upper().startswith("Y") else "disabled"
+
+
+def _lsm() -> list[str]:
+    try:
+        return Path("/sys/kernel/security/lsm").read_text().strip().split(",")
+    except OSError:
+        return []
+
+
+def detect() -> Host:
+    """What this host is, and what each layer needs from it.
+
+    The prerequisites are MEASURED and not assumed: a layer is "available"
+    when a child of this process could actually create its namespace, and
+    the reason it is not is kept for the report.
+    """
+
+    userns_ok, userns_reason = _can_unshare(os.CLONE_NEWUSER)
+    layers: dict[str, tuple[bool, str]] = {}
+    for name in ENTER_ORDER:
+        if name == "user":
+            layers[name] = (userns_ok, userns_reason)
+            continue
+        if userns_ok:
+            # Inside a user namespace, this host gives the other namespaces.
+            # The measurement is still by DOING: a child that unshares the
+            # user namespace first and then the layer.
+            ok, why = _can_unshare_in_userns(CLONE[name])
+        else:
+            ok, why = _can_unshare(CLONE[name])
+        layers[name] = (ok, why)
+    seccomp_ok, seccomp_reason = _can_seccomp()
+    return Host(
+        kernel=os.uname().release,
+        uid=os.getuid(),
+        gid=os.getgid(),
+        namespaces=ns_inodes(),
+        userns=userns_ok,
+        userns_reason=userns_reason,
+        layers=layers,
+        subuid=_subid("/etc/subuid"),
+        subgid=_subid("/etc/subgid"),
+        mappers=bool(shutil.which("newuidmap") and shutil.which("newgidmap")),
+        bwrap=shutil.which("bwrap"),
+        seccomp=seccomp_ok,
+        seccomp_reason=seccomp_reason,
+        lsm=_lsm(),
+        selinux=_selinux(),
+        apparmor=_apparmor(),
+    )
+
+
+def _can_unshare_in_userns(flag: int) -> tuple[bool, str]:
+    """Whether a layer can be entered inside a user namespace, by doing it."""
+
+    read_fd, write_fd = os.pipe()
+    pid = os.fork()
+    if pid == 0:  # pragma: no cover - the child never returns
+        os.close(read_fd)
+        try:
+            os.unshare(os.CLONE_NEWUSER)
+            os.unshare(flag)
+        except OSError as exc:
+            os.write(write_fd, f"{exc.errno}:{exc.strerror}".encode())
+        else:
+            os.write(write_fd, b"ok")
+        os.close(write_fd)
+        os._exit(0)
+    os.close(write_fd)
+    answer = os.read(read_fd, 200).decode(errors="replace")
+    os.close(read_fd)
+    os.waitpid(pid, 0)
+    if answer == "ok":
+        return True, ""
+    return False, f"unshare inside a user namespace was refused ({answer})"
+
+
+@dataclass
+class Profile:
+    """A named set of layers, and the mapping the user namespace gets.
+
+    There is no default layer: an empty profile is the host's own
+    namespaces, and a profile names every layer it wants.  That is the
+    property the issue asks for - a profile can omit a layer without the
+    backend enabling it.
+    """
+
+    layers: tuple[str, ...] = ()
+    uid_map: str = "single"  # "single" or "range"
+    seccomp: str | None = None  # None, "allow", "deny", "invalid"
+
+    def __post_init__(self) -> None:
+        unknown = [layer for layer in self.layers if layer not in CLONE]
+        if unknown:
+            raise ValueError(f"unknown layers: {unknown}")
+        if self.uid_map not in ("single", "range"):
+            raise ValueError(f"unknown uid_map: {self.uid_map!r}")
+        if self.seccomp not in (None, "allow", "deny", "invalid"):
+            raise ValueError(f"unknown seccomp profile: {self.seccomp!r}")
+        if self.uid_map == "range" and "user" not in self.layers:
+            raise ValueError("a uid range needs a user namespace")
+
+    def record(self) -> dict:
+        return {"layers": list(self.layers), "uid_map": self.uid_map, "seccomp": self.seccomp}
+
+
+def _write(path: str, text: str) -> None:
+    Path(path).write_text(text)
+
+
+def _map_user_namespace(pid: int, mode: str) -> str:
+    """Write the uid and gid maps of a child's user namespace.
+
+    The parent is the process that may write them, and the ORDER is a
+    prerequisite the issue names: `setgroups` has to be written to "deny"
+    BEFORE the gid map, or the kernel refuses the gid map to an
+    unprivileged writer.  The measurement of that refusal is in the user
+    scenario; here the order is the one that works.
+    """
+
+    _write(f"/proc/{pid}/setgroups", "deny")
+    if mode == "range":
+        uid_range = _subid("/etc/subuid")
+        gid_range = _subid("/etc/subgid")
+        if (
+            uid_range is None
+            or gid_range is None
+            or not (shutil.which("newuidmap") and shutil.which("newgidmap"))
+        ):
+            raise LayerUnavailable(
+                "the range mapping needs a subordinate id range and newuidmap/newgidmap"
+            )
+        start, count = uid_range
+        result = subprocess.run(
+            ["newuidmap", str(pid), "0", str(os.getuid()), "1", "1", str(start), str(count)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if result.returncode != 0:
+            raise LayerBroken(f"newuidmap failed: {result.stderr.strip()}")
+        start, count = gid_range
+        result = subprocess.run(
+            ["newgidmap", str(pid), "0", str(os.getgid()), "1", "1", str(start), str(count)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if result.returncode != 0:
+            raise LayerBroken(f"newgidmap failed: {result.stderr.strip()}")
+        return "range"
+    _write(f"/proc/{pid}/uid_map", f"0 {os.getuid()} 1")
+    _write(f"/proc/{pid}/gid_map", f"0 {os.getgid()} 1")
+    return "single"
+
+
+def spawn(profile: Profile, spec: dict, scratch: Path, argv: list[str] | None = None) -> int:
+    """Fork a child, enter the profile in it, and run the runner there.
+
+    The parent writes the maps of the user namespace during the handshake:
+    the child unshares the user namespace, says so, and WAITS for the parent
+    to say that the maps are written before it enters anything else.  That
+    wait is the setup order the issue asks about, and it is enforced by the
+    protocol and not by a sleep.
+
+    The child returns the runner's pid, and the runner writes the report.
+    """
+
+    spec_path = scratch / f"spec-{os.getpid()}-{time.monotonic_ns()}.json"
+    spec_path.write_text(json.dumps(spec))
+    runner = str(Path(__file__).resolve().parent / "runner.py")
+    command = argv or [sys.executable, "-I", runner, str(spec_path)]
+
+    up_read, up_write = os.pipe()
+    go_read, go_write = os.pipe()
+    pid = os.fork()
+    if pid == 0:  # pragma: no cover - the child never returns
+        os.close(up_read)
+        os.close(go_write)
+        try:
+            if "user" in profile.layers:
+                os.unshare(os.CLONE_NEWUSER)
+                os.write(up_write, b"U")
+                if os.read(go_read, 1) != b"G":
+                    os._exit(70)
+            flags = 0
+            for name in ENTER_ORDER:
+                if name != "user" and name in profile.layers:
+                    flags |= CLONE[name]
+            if flags:
+                os.unshare(flags)
+        except OSError as exc:
+            os.write(2, f"the child could not enter the profile: {exc}\n".encode())
+            os._exit(71)
+        finally:
+            os.close(up_write)
+            os.close(go_read)
+        os.execv(command[0], command)
+    os.close(up_write)
+    os.close(go_read)
+    if "user" in profile.layers:
+        os.read(up_read, 1)
+        try:
+            _map_user_namespace(pid, profile.uid_map)
+        except (LayerUnavailable, LayerBroken, OSError) as exc:
+            os.write(2, f"the map was not written: {exc}\n".encode())
+            os.close(go_write)
+            os.waitpid(pid, 0)
+            raise
+        os.write(go_write, b"G")
+    os.close(go_write)
+    return pid
+
+
+def reap(pid: int, timeout: float = 10.0) -> str:
+    """Wait for a child, bounded, and say what happened: REAPED/GONE/TIMED OUT."""
+
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            waited, _status = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            return "GONE"
+        if waited == pid:
+            return "REAPED"
+        if time.monotonic() >= deadline:
+            os.kill(pid, 9)
+            os.waitpid(pid, 0)
+            return "TIMED OUT"
+        time.sleep(0.01)
+
+
+def set_lo_up() -> dict:
+    """Bring the loopback interface up, and say what the ioctl answered."""
+
+    import fcntl
+
+    flags_before = _lo_flags()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        request = struct.pack("16sH", b"lo", flags_before) + b"\x00" * 22
+        try:
+            fcntl.ioctl(sock, 0x8914, request)  # SIOCSIFFLAGS
+        except OSError as exc:
+            return {"before": flags_before, "up": False, "errno": exc.errno, "error": exc.strerror}
+        return {"before": flags_before, "after": _lo_flags(), "up": True}
+    finally:
+        sock.close()
+
+
+def _lo_flags() -> int:
+    import fcntl
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        request = struct.pack("16sH", b"lo", 0) + b"\x00" * 22
+        answer = fcntl.ioctl(sock, 0x8913, request)  # SIOCGIFFLAGS
+        return struct.unpack("16sH", answer[:18])[1]
+    finally:
+        sock.close()
+
+
+def egress_probe(address: tuple[str, int] = ("8.8.8.8", 53)) -> dict:
+    """Whether a datagram socket could be connected, and why not.
+
+    A UDP connect sends nothing: it asks the routing table.  That is the
+    difference between "an empty namespace" and "an enforced deny policy":
+    an empty namespace has no route, and a namespace that can still join
+    the host's would route.
+    """
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(address)
+        return {"connected": True}
+    except OSError as exc:
+        return {"connected": False, "errno": exc.errno, "error": exc.strerror}
+    finally:
+        sock.close()
+
+
+def interfaces() -> list[str]:
+    """The network interfaces of THIS process, as the socket layer names them.
+
+    `/sys/class/net` is NOT used on purpose: sysfs is a mount of the host
+    and it keeps showing the host's interfaces inside a new network
+    namespace unless it is remounted, so a listing of it would say that an
+    empty namespace still has every interface of the host.  The kernel's
+    own answer about this process is `if_nameindex(3)`.
+    """
+
+    try:
+        return sorted(name for _index, name in socket.if_nameindex())
+    except OSError:
+        return []
+
+
+def mountinfo() -> list[dict]:
+    """The mount table of this process, parsed enough to read propagation.
+
+    Each row says the mount point and the PROPAGATION fields of the entry:
+    `shared:N`, `master:N` and `propagate_from:N` are the optional fields
+    between the mount options and the separator, and an entry with none of
+    them is private.
+    """
+
+    rows: list[dict] = []
+    try:
+        lines = Path("/proc/self/mountinfo").read_text().splitlines()
+    except OSError:
+        return rows
+    for line in lines:
+        left, _, right = line.partition(" - ")
+        fields = left.split()
+        if len(fields) < 6:
+            continue
+        optional = fields[6:]
+        propagation = [
+            field
+            for field in optional
+            if field.split(":")[0] in ("shared", "master", "propagate_from", "unbindable")
+        ]
+        rows.append(
+            {
+                "mount_point": fields[4],
+                "propagation": propagation,
+                "fstype": right.split()[0] if right else "",
+                "options": fields[5],
+            }
+        )
+    return rows
+
+
+def mount(
+    source: str | None, target: str, fstype: str | None, flags: int, data: str | None = None
+) -> None:
+    """mount(2), with the errno raised as an OSError."""
+
+    handle = libc()
+    result = handle.mount(
+        source.encode() if source else None,
+        target.encode(),
+        fstype.encode() if fstype else None,
+        flags,
+        data.encode() if data else None,
+    )
+    if result != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+
+
+def make_root_private() -> None:
+    """Make the mount namespace's root private, recursively.
+
+    This is the FIRST thing a mount namespace does, or a mount made in it
+    can propagate back to the host's shared mount.
+    """
+
+    mount(None, "/", None, MS_REC | MS_PRIVATE)
+
+
+def sethostname(name: str) -> None:
+    handle = libc()
+    if handle.sethostname(name.encode(), len(name)) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+
+
+def shmget(size: int = 4096) -> int:
+    """Create a System V shared memory segment in this IPC namespace."""
+
+    handle = libc()
+    handle.shmget.restype = ctypes.c_int
+    identifier = handle.shmget(0, ctypes.c_size_t(size), 0o1000 | 0o600)
+    if identifier < 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+    return identifier
+
+
+def sysvipc(kind: str = "shm") -> list[str]:
+    try:
+        lines = Path(f"/proc/sysvipc/{kind}").read_text().splitlines()
+    except OSError:
+        return []
+    return lines[1:] if lines else []
+
+
+def lsm_label() -> str:
+    try:
+        return Path("/proc/self/attr/current").read_text().strip()
+    except OSError as exc:
+        return f"<unreadable: {exc}>"
+
+
+def install_seccomp(profile: str) -> int:
+    """Install the seccomp filter a profile names, and return the prctl answer.
+
+    The profiles are the PoC of the layer and not a policy: "allow" is a
+    filter that permits everything, "deny" refuses `mount` and `unshare`
+    with EPERM and permits everything else, and "invalid" is a program the
+    kernel cannot install - the FAIL CLOSED case.
+    """
+
+    handle = libc()
+    if handle.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+        return -1
+    if profile == "allow":
+        program = _bpf([(0x06, 0, 0, SECCOMP_RET_ALLOW)])
+    elif profile == "deny":
+        denied = (os.SYS_mount if hasattr(os, "SYS_mount") else 165, 272)  # mount, unshare
+        instructions: list[tuple[int, int, int, int]] = [(0x20, 0, 0, 0)]  # ld nr
+        for number in denied:
+            instructions.append((0x15, 0, 1, number))  # jeq nr, skip ret
+            instructions.append((0x06, 0, 0, SECCOMP_RET_ERRNO | 1))  # ret EPERM
+        instructions.append((0x06, 0, 0, SECCOMP_RET_ALLOW))
+        program = _bpf(instructions)
+    elif profile == "invalid":
+        program = _bpf([(0xFF, 0, 0, 0)])  # an opcode the kernel does not know
+    else:
+        raise ValueError(f"unknown seccomp profile: {profile!r}")
+    return _install(program)

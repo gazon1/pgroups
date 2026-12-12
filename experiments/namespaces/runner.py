@@ -1,0 +1,354 @@
+"""The program that runs INSIDE a profile, and reports what it sees.
+
+It is started by `layers.spawn()` after the namespaces are entered, and it
+is handed a spec: the profile, the setup actions to perform, and the
+seccomp profile to install.  It writes ONE JSON report, and the report is
+the measurement: the test reads it and says what it means.
+
+The report is taken from TWO sides of every layer - before and after the
+setup - because the inode of a namespace is the identity of it: a layer is
+ON when its inode changed, and OFF when it did not.  A layer that a
+backend enabled behind the caller's back would show up as a changed inode
+in a profile that did not ask for it, and that is exactly the failure the
+issue asks to rule out.
+
+The runner is not part of `process-kit` and imports nothing of it.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import socket
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import layers
+
+
+def _status() -> dict[str, str]:
+    """The fields of /proc/self/status that the baseline and the layers touch."""
+
+    wanted = {
+        "NSpid",
+        "Uid",
+        "Gid",
+        "Groups",
+        "CapInh",
+        "CapPrm",
+        "CapEff",
+        "CapBnd",
+        "CapAmb",
+        "NoNewPrivs",
+        "Seccomp",
+        "Seccomp_filters",
+    }
+    found: dict[str, str] = {}
+    try:
+        for line in Path("/proc/self/status").read_text().splitlines():
+            key, _, value = line.partition(":")
+            if key in wanted:
+                found[key] = value.strip()
+    except OSError as exc:
+        found["error"] = str(exc)
+    return found
+
+
+def _identity() -> dict:
+    return {
+        "uid": [*os.getresuid(), os.stat("/proc/self").st_uid],
+        "gid": [*os.getresgid(), os.stat("/proc/self").st_gid],
+        "groups": os.getgroups(),
+    }
+
+
+def _hostname() -> str:
+    try:
+        return socket.gethostname()
+    except OSError as exc:
+        return f"<unreadable: {exc}>"
+
+
+def _setup_mount_private() -> dict:
+    """Make the root of the mount namespace private, and report the change.
+
+    The propagation of the root BEFORE this is the measurement: a shared
+    root propagates a mount back to the host, and the issue asks for the
+    minimal propagation to be proven and not assumed.
+    """
+
+    before = [row for row in layers.mountinfo() if row["mount_point"] == "/"]
+    try:
+        layers.make_root_private()
+    except OSError as exc:
+        return {"ok": False, "errno": exc.errno, "error": exc.strerror, "before": before}
+    after = [row for row in layers.mountinfo() if row["mount_point"] == "/"]
+    return {"ok": True, "before": before, "after": after}
+
+
+def _setup_mount_proc(target: str) -> dict:
+    """Mount a fresh procfs at a path, in this mount namespace.
+
+    The procfs is mounted from INSIDE the PID namespace of this process (if
+    there is one): the entries it shows are the processes of that
+    namespace, and that is what makes it a measurement of the PID layer.
+    """
+
+    Path(target).mkdir(parents=True, exist_ok=True)
+    try:
+        layers.mount("proc", target, "proc", 0)
+    except OSError as exc:
+        return {"ok": False, "errno": exc.errno, "error": exc.strerror}
+    try:
+        entries = sorted(os.listdir(target))
+    except OSError as exc:
+        return {"ok": True, "entries_error": str(exc)}
+    return {"ok": True, "entries": [entry for entry in entries if entry.isdigit()]}
+
+
+def _setup_bind(source: str, target: str, readonly: bool) -> dict:
+    """A bind mount, optionally remounted read-only, and what it shows.
+
+    The bind and the read-only remount are measured SEPARATELY: on this
+    kernel the bind succeeds in a user namespace and the REMOUNT to
+    read-only is refused with EPERM.  A bind that worked and a read-only
+    that did not are two different facts, and reporting the pair as "the
+    bind failed" would hide the one that worked.
+    """
+
+    Path(target).mkdir(parents=True, exist_ok=True)
+    result: dict = {"readonly_requested": readonly}
+    try:
+        layers.mount(source, target, None, layers.MS_BIND)
+        result["bind"] = "ok"
+    except OSError as exc:
+        result.update({"bind": "refused", "bind_errno": exc.errno, "bind_error": exc.strerror})
+        return result
+    if readonly:
+        try:
+            layers.mount(None, target, None, layers.MS_BIND | layers.MS_REMOUNT | layers.MS_RDONLY)
+            result["readonly"] = "ok"
+        except OSError as exc:
+            result.update(
+                {"readonly": "refused", "readonly_errno": exc.errno, "readonly_error": exc.strerror}
+            )
+    probe = Path(target) / "probe"
+    try:
+        probe.write_text("x")
+        result["writable"] = True
+        probe.unlink()
+    except OSError:
+        result["writable"] = False
+    result["visible"] = sorted(os.listdir(target))
+    result["symlink_source"] = _symlink_probe(source, target)
+    return result
+
+
+def _symlink_probe(source: str, target: str) -> dict:
+    """Whether a symlink inside the bind is followed the way the host does.
+
+    The issue asks that the symlink handling of Bubblewrap not be weakened:
+    a symlink in a bind-mounted tree is resolved against the tree the mount
+    is made from, and the probe records the resolution instead of assuming
+    it.
+    """
+
+    link = Path(source) / "link"
+    try:
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        link.symlink_to("one")
+    except OSError as exc:
+        return {"created": False, "error": str(exc)}
+    seen = Path(target) / "link"
+    return {
+        "created": True,
+        "target": os.readlink(seen) if seen.is_symlink() else None,
+        "resolves_to": str(seen.resolve()) if seen.exists() else None,
+    }
+
+
+def _setup_hostname(name: str) -> dict:
+    before = _hostname()
+    try:
+        layers.sethostname(name)
+    except OSError as exc:
+        return {"ok": False, "errno": exc.errno, "error": exc.strerror, "before": before}
+    return {"ok": True, "before": before, "after": _hostname()}
+
+
+def _setup_lo_up() -> dict:
+    return layers.set_lo_up()
+
+
+def _setup_shm() -> dict:
+    try:
+        identifier = layers.shmget()
+    except OSError as exc:
+        return {"ok": False, "errno": exc.errno, "error": exc.strerror}
+    return {"ok": True, "id": identifier, "sysvipc": layers.sysvipc("shm")}
+
+
+def _setns_probe(path: str) -> dict:
+    """Whether this process may JOIN the namespace at a path.
+
+    This is the difference between an EMPTY namespace and an ENFORCED deny
+    policy: if the process can join the host's network namespace, an empty
+    one it created is not a boundary.
+    """
+
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError as exc:
+        return {"joined": False, "errno": exc.errno, "error": exc.strerror}
+    try:
+        os.setns(fd, 0)
+        return {"joined": True}
+    except OSError as exc:
+        return {"joined": False, "errno": exc.errno, "error": exc.strerror}
+    finally:
+        os.close(fd)
+
+
+def _pid_child(proc_target: str, linger: bool = False) -> dict:
+    """Fork the first process of the PID namespace, and ask it what it sees.
+
+    A PID namespace is entered for the CHILDREN of the process that
+    unshared it: this process itself is still in the namespace it was
+    started in, and only a fork puts a process in the new one.
+
+    A child that LINGERS is the workload the stop paths are measured on: it
+    stays alive until the host stops it.  It RELEASES the descriptors it
+    inherited first - a child that holds the stdout of the runner open keeps
+    the experiment reading a pipe that never ends, and the run would hang
+    on a process that is waiting to be killed.
+    """
+
+    read_fd, write_fd = os.pipe()
+    pid = os.fork()
+    if pid == 0:  # pragma: no cover - the child never returns
+        os.close(read_fd)
+        report: dict = {"host_pid": os.getpid()}
+        status = _status()
+        report["nspid"] = status.get("NSpid", "")
+        report["pid_in_namespace"] = os.getpid()
+        report["ppid_in_namespace"] = os.getppid()
+        report["proc"] = _setup_mount_proc(proc_target)
+        with open("/proc/self/stat") as handle:
+            fields = handle.read().rsplit(")", 1)[1].split()
+        report["state"] = fields[0]
+        report["pgrp"] = int(fields[2])
+        report["session"] = int(fields[3])
+        os.write(write_fd, json.dumps(report).encode())
+        os.close(write_fd)
+        if linger:
+            # The descriptors of the runner are released: this process is a
+            # workload now, and it may not hold the pipes of the experiment.
+            devnull = os.open(os.devnull, os.O_RDWR)
+            for fd in (0, 1, 2):
+                os.dup2(devnull, fd)
+            if devnull > 2:
+                os.close(devnull)
+            # The workload waits to be stopped by the host, and it does not
+            # wait for ever: a stop that never comes ends here.
+            time.sleep(30)
+        os._exit(0)
+    os.close(write_fd)
+    chunks = []
+    while True:
+        chunk = os.read(read_fd, 4096)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    os.close(read_fd)
+    try:
+        report = json.loads(b"".join(chunks))
+    except ValueError:
+        report = {"error": b"".join(chunks).decode(errors="replace")}
+    report["child_pid"] = pid
+    return report
+
+
+def _seccomp(profile: str) -> dict:
+    try:
+        answer = layers.install_seccomp(profile)
+    except ValueError as exc:
+        return {"installed": False, "profile": profile, "error": str(exc)}
+    if answer != 0:
+        return {
+            "installed": False,
+            "profile": profile,
+            "errno": layers.ctypes.get_errno(),
+            "error": os.strerror(layers.ctypes.get_errno()),
+        }
+    # What the filter does to a call it names: the probe is a mount in a
+    # directory that does not exist, so a permitted call fails with ENOENT
+    # and a denied one with EPERM.
+    try:
+        layers.mount("none", "/poc-seccomp-probe", "tmpfs", 0)
+        probe = {"errno": None, "allowed": True}
+    except OSError as exc:
+        probe = {"errno": exc.errno, "allowed": exc.errno != 1}
+    return {"installed": True, "profile": profile, "probe": probe, "status": _status()}
+
+
+def main(argv: list[str]) -> int:
+    spec = json.loads(Path(argv[0]).read_text())
+    setup = spec.get("setup", {})
+    report: dict = {
+        "pid": os.getpid(),
+        "kernel": os.uname().release,
+        "ns": layers.ns_inodes(),
+        "status": _status(),
+        "identity": _identity(),
+        "hostname": _hostname(),
+        "lsm": layers.lsm_label(),
+        "mountinfo": layers.mountinfo(),
+        "interfaces": layers.interfaces(),
+        "egress": layers.egress_probe(),
+        "setup": {},
+    }
+
+    if "mount-private" in setup:
+        report["setup"]["mount-private"] = _setup_mount_private()
+    if "bind" in setup:
+        source, target, readonly = setup["bind"]
+        report["setup"]["bind"] = _setup_bind(source, target, readonly)
+    if "hostname" in setup:
+        report["setup"]["hostname"] = _setup_hostname(setup["hostname"])
+    if "lo-up" in setup:
+        report["setup"]["lo-up"] = _setup_lo_up()
+    if "shm" in setup:
+        report["setup"]["shm"] = _setup_shm()
+    if "setns" in setup:
+        report["setup"]["setns"] = _setns_probe(setup["setns"])
+    if "pid-child" in setup:
+        # The stop paths need a workload that stays alive until the HOST
+        # stops it; the layers only need the child's report.  The lingering
+        # child is reaped AFTER the report is written, so that the host side
+        # can still signal it by its host pid while the report is read.
+        child = _pid_child(setup["pid-child"], linger=bool(spec.get("linger")))
+        report["setup"]["pid-child"] = child
+    if spec.get("seccomp"):
+        report["seccomp"] = _seccomp(spec["seccomp"])
+
+    report["ns_after"] = layers.ns_inodes()
+    report["status_after"] = _status()
+    report["mountinfo_after_count"] = len(layers.mountinfo())
+    Path(spec["report"]).write_text(json.dumps(report))
+    if spec.get("linger") and report["setup"].get("pid-child", {}).get("child_pid"):
+        # The host has the report now, and it stops the workload by its HOST
+        # pid.  This runner waits for the child and reaps it: a child that
+        # is not reaped is a corpse of this process.
+        child_pid = report["setup"]["pid-child"]["child_pid"]
+        with contextlib.suppress(ChildProcessError):
+            os.waitpid(child_pid, 0)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

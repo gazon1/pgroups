@@ -1,0 +1,341 @@
+"""The proofs of the experiment, as tests.
+
+Every test runs ONE scenario and reads the one line of JSON it prints.  The
+scenario says what the kernel did; the test says what it means.  The two are
+apart on purpose: a scenario that says "it works" is a scenario that cannot
+be wrong.
+
+The tests SKIP, with a reason, on a host that cannot do the experiment: no
+user namespace, no layers, no seccomp.  They never skip on a host that CAN
+do it and does not - that is a failure, and it is the whole point.  A
+scenario that says "unsupported" is a skip; a scenario that fails for any
+other reason is a failure.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import layers  # noqa: E402
+import scenarios  # noqa: E402
+
+TIMEOUT = 120
+RECORDS: dict[str, dict] = {}
+
+HOST_ONLY = """This experiment needs unprivileged user namespaces.
+
+On a host without them it measures nothing, and the two prior experiments
+of this repository (#7, #14) already need a real host for their own
+measurements.  Run it on a host that gives them - every Fedora, Ubuntu and
+Debian host of recent years does, unless the sysctl was turned off."""
+
+
+def _run(name: str) -> dict:
+    """Run one scenario and return its record, or skip with its reason."""
+
+    if name in RECORDS:
+        return RECORDS[name]
+    result = subprocess.run(
+        [sys.executable, "-I", str(HERE / "scenarios.py"), name],
+        capture_output=True,
+        text=True,
+        timeout=TIMEOUT,
+    )
+    lines = [line for line in result.stdout.splitlines() if line.strip()]
+    if not lines:
+        pytest.fail(f"the scenario {name!r} said nothing: {result.stderr.strip()}")
+    try:
+        record = json.loads(lines[-1])
+    except ValueError:
+        pytest.fail(f"the scenario {name!r} said something that is not JSON: {lines[-1]!r}")
+    if not isinstance(record, dict):
+        pytest.fail(f"the scenario {name!r} said something that is not a record: {lines[-1]!r}")
+    if result.returncode == scenarios.UNSUPPORTED_EXIT and record.get("unsupported"):
+        pytest.skip(f"{record['unsupported']}\n\n{HOST_ONLY}")
+    if result.returncode != 0:
+        pytest.fail(
+            f"the scenario {name!r} failed ({result.returncode}): "
+            f"{record.get('broken') or lines[-1]}\n{result.stderr.strip()}"
+        )
+    RECORDS[name] = record
+    return record
+
+
+def _host() -> layers.Host:
+    return layers.detect()
+
+
+def _needs_userns() -> None:
+    host = _host()
+    if not host.layers["user"][0]:
+        pytest.skip(
+            f"{host.layers['user'][1] or 'this host gives no user namespace'}\n\n{HOST_ONLY}"
+        )
+
+
+def _needs(layer: str) -> None:
+    host = _host()
+    ok, why = host.layers[layer]
+    if not ok:
+        pytest.skip(f"this host gives no {layer} namespace: {why}\n\n{HOST_ONLY}")
+
+
+# --- The host matrix --------------------------------------------------------
+
+
+def test_the_host_is_reported_with_what_it_gives() -> None:
+    record = _run("host")
+    assert record["kernel"]
+    assert record["uid"] == __import__("os").getuid()
+    # Every layer has an answer, and the answer says whether it is available.
+    assert set(record["layers"]) == set(layers.ENTER_ORDER)
+    for name, answer in record["layers"].items():
+        assert isinstance(answer["available"], bool), name
+        if not answer["available"]:
+            assert answer["reason"], f"the layer {name} is refused without a reason"
+
+
+def test_a_layer_is_available_only_if_it_can_really_be_entered() -> None:
+    # The report is measured by DOING, and this test repeats the measurement:
+    # a host that reports a layer as available and then refuses it would be
+    # a report that lies.
+    record = _run("host")
+    for name, answer in record["layers"].items():
+        if answer["available"]:
+            ok, why = (
+                layers._can_unshare(layers.CLONE[name])
+                if name == "user"
+                else (layers._can_unshare_in_userns(layers.CLONE[name]))
+            )
+            assert ok, f"the host reported {name} as available, and it is not: {why}"
+
+
+# --- The layers, one at a time ---------------------------------------------
+
+
+def _assert_independent(record: dict, asked: set[str]) -> None:
+    """Every layer changed exactly when it was asked to, and no other."""
+
+    for name, answer in record["layers"].items():
+        assert answer["asked"] == (name in asked), name
+        assert answer["changed"] == (name in asked), (
+            f"the layer {name} changed={answer['changed']} but was asked={name in asked}: "
+            "a layer was enabled without being asked, or a layer that was asked did not happen"
+        )
+        assert answer["independent"], name
+
+
+def test_the_user_namespace_is_one_layer_and_maps_the_caller() -> None:
+    _needs_userns()
+    record = _run("user")
+    _assert_independent(record, {"user"})
+    report = record["report"]
+    # The caller is uid 0 inside the namespace, and it is the ONLY uid
+    # mapped: the identity of the caller is the one mapped.
+    assert report["identity"]["uid"][0] == 0
+    assert report["identity"]["gid"][0] == 0
+    # The range mapping is a separate prerequisite, and it is said whether
+    # the host gives it.
+    assert isinstance(record["range_mapping_available"], bool)
+    if record["range_mapping_available"]:
+        assert record["range"]["identity"]["uid"][0] == 0
+    # The ORDER of the mapping is a prerequisite and not a style: the gid
+    # map is refused before setgroups is denied.
+    order = record["setgroups_before_gid_map"]
+    assert order["gid_map_first"].startswith("refused"), order
+    assert order["setgroups_after"] == "accepted", order
+
+
+def test_the_mount_namespace_makes_the_root_private_and_mounts() -> None:
+    _needs("mount")
+    record = _run("mount")
+    _assert_independent(record, {"user", "mount", "pid"})
+    setup = record["report"]["setup"]
+    # The root of the namespace is private after the setup: it is not
+    # shared with the host any more, so a mount here cannot propagate back.
+    private = setup["mount-private"]
+    assert private["ok"], private
+    assert private["before"][0]["propagation"], "the root was already private: nothing was measured"
+    assert private["after"][0]["propagation"] == [], "the root is still shared with the host"
+    # A bind mount works, and its content is visible through it.
+    bind = setup["bind"]
+    assert bind["bind"] == "ok", bind
+    assert "one" in bind["visible"], bind
+    # The read-only REMOUNT is a separate fact: it is refused on this kernel
+    # in a user namespace, and the experiment records that instead of
+    # calling the working bind a failure.
+    assert bind["readonly"] in ("ok", "refused"), bind
+    # A symlink in the source resolves inside the bind, against the tree the
+    # mount is made from.
+    assert bind["symlink_source"]["created"], bind["symlink_source"]
+    # The procfs mounted by the child shows the child as pid 1.
+    assert setup["pid-child"]["proc"]["entries"] == ["1"], setup["pid-child"]
+
+
+def test_the_pid_namespace_gives_the_child_pid_1_and_a_procfs() -> None:
+    _needs("pid")
+    record = _run("pid")
+    _assert_independent(record, {"user", "pid", "mount"})
+    # The child is pid 1 in the namespace, and its parent is pid 0 - the
+    # process that is outside the namespace is not visible in it.
+    assert record["pid_in_namespace"] == 1, record
+    assert record["ppid_in_namespace"] == 0, record
+    # NSpid is the CHAIN of pids, the host one first and the local one last.
+    nspid = record["nspid"].split()
+    assert nspid[-1] == "1", record["nspid"]
+    assert int(nspid[0]) > 1, record["nspid"]
+    # The fresh procfs shows exactly one process: the child itself.
+    assert record["proc_entries"] == ["1"], record["proc_entries"]
+
+
+def test_the_network_namespace_is_empty_and_egress_is_refused() -> None:
+    _needs("net")
+    record = _run("net")
+    _assert_independent(record, {"user", "net"})
+    # A new network namespace has the loopback and nothing else.
+    assert record["interfaces"] == ["lo"], record["interfaces"]
+    # The egress is REFUSED because there is no route, and the loopback
+    # exists: an empty namespace is not a policy, and the absence of a
+    # route is what makes egress fail.  This is the honest answer the
+    # issue asks for.
+    assert record["egress"]["connected"] is False, record["egress"]
+    # The namespace is a BOUNDARY: the process may not join the host's
+    # network namespace.  An empty namespace that could be left is not an
+    # enforced deny policy.
+    assert record["join_the_host"]["joined"] is False, record["join_the_host"]
+
+
+def test_the_ipc_namespace_holds_its_own_segments() -> None:
+    _needs("ipc")
+    record = _run("ipc")
+    _assert_independent(record, {"user", "ipc"})
+    assert record["shm"]["ok"], record["shm"]
+    # The segment the workload made is in ITS namespace, and the host's
+    # listing did not grow by it: the segment is local to the namespace.
+    assert record["host_sysvipc_before"] == record["host_sysvipc_after"], record
+    assert len(record["shm"]["sysvipc"]) == 1, record["shm"]
+
+
+def test_the_uts_namespace_has_its_own_hostname() -> None:
+    _needs("uts")
+    record = _run("uts")
+    _assert_independent(record, {"user", "uts"})
+    assert record["hostname"]["ok"], record["hostname"]
+    assert record["hostname"]["after"] == "poc-uts", record["hostname"]
+    assert record["hostname"]["before"] != "poc-uts", record["hostname"]
+
+
+# --- Seccomp and the LSM ---------------------------------------------------
+
+
+def test_seccomp_allow_deny_and_an_uninstallable_profile() -> None:
+    host = _host()
+    if not host.seccomp:
+        pytest.skip(f"{host.seccomp_reason}\n\n{HOST_ONLY}")
+    record = _run("seccomp")
+    allow = record["profiles"]["allow"]
+    assert allow["installed"], allow
+    # The allow filter permits the mount, and the mount fails for a reason
+    # of its own (a path that does not exist), not because it was filtered.
+    assert allow["probe"]["allowed"] is True, allow
+    deny = record["profiles"]["deny"]
+    assert deny["installed"], deny
+    # The deny filter refuses the mount with EPERM.
+    assert deny["probe"]["errno"] == 1, deny
+    # A profile that cannot be installed is REFUSED and not silently
+    # skipped: the experiment fails CLOSED.
+    invalid = record["profiles"]["invalid"]
+    assert invalid["installed"] is False, invalid
+    assert invalid["errno"] == 22, invalid  # EINVAL
+
+
+def test_the_lsm_label_is_reported_and_carried_into_a_profile() -> None:
+    record = _run("lsm")
+    assert isinstance(record["lsm"], list)
+    assert record["selinux"] in ("enforcing", "permissive", "absent", "unknown")
+    # The label of the workload is the one it inherited: a namespace does not
+    # change the LSM label, and the experiment records the label instead of
+    # claiming isolation it does not have.
+    if "label_in_a_profile" in record:
+        assert record["label_in_a_profile"], record
+
+
+# --- The independent-option matrix ------------------------------------------
+
+
+def test_a_named_profile_enables_exactly_its_layers() -> None:
+    _needs_userns()
+    record = _run("profiles")
+    for name, profile in record.items():
+        asked = set(scenarios.PROFILES[name])
+        for layer, answer in profile["layers"].items():
+            assert answer["changed"] == (layer in asked), (
+                f"the profile {name!r} changed the layer {layer!r} "
+                f"(asked={layer in asked}, changed={answer['changed']})"
+            )
+
+
+def test_the_baseline_profile_enables_nothing() -> None:
+    _needs_userns()
+    record = _run("profiles")
+    for layer, answer in record["baseline"]["layers"].items():
+        assert not answer["changed"], f"the baseline enabled {layer}"
+
+
+# --- The PID mapping and the stop paths -------------------------------------
+
+
+def test_the_host_pid_is_the_one_the_host_side_uses() -> None:
+    _needs("pid")
+    record = _run("pid-paths")
+    # The workload has TWO numbers: the host's and the one of its own
+    # namespace, and they are not equal.
+    assert record["host_pid_of_the_workload"], record
+    assert record["local_pid_of_the_workload"] == 1, record
+    assert record["local_equals_host"] is False, record
+    # The host sees it by the HOST pid, and can signal it by the host pid.
+    assert record["host_sees_it"] is True, record
+    assert record["host_can_signal"] is True, record
+    # The namespace-local pid is NOT the workload on the host: a host kill by
+    # the local pid would reach ANOTHER process - the experiment records
+    # which one - and that is why the local pid is never passed to a host
+    # kill or to systemd.
+    assert record["a_host_kill_by_the_local_pid_would_reach"] != "python3", record
+    # The stop is by the host pid and it works.
+    assert record["stop"] == "killed by the host pid", record
+    assert record["runner_reaped"] == "REAPED", record
+
+
+# --- The comparison with Bubblewrap ----------------------------------------
+
+
+def test_bubblewrap_gives_all_the_namespaces_by_default() -> None:
+    host = _host()
+    if not host.bwrap:
+        pytest.skip("bwrap is not on this host")
+    record = _run("bwrap")
+    done = record["unshare_all"]
+    assert done["returncode"] == 0, done
+    # bwrap with --unshare-all gives every namespace, and `no_new_privs`.
+    assert "NoNewPrivs:\t1" in done["stdout"], done
+    for namespace in ("mnt", "pid", "net", "ipc", "uts", "user"):
+        assert f"{namespace}:[" in done["stdout"], (namespace, done)
+
+
+def test_bubblewrap_can_be_asked_for_a_subset() -> None:
+    host = _host()
+    if not host.bwrap:
+        pytest.skip("bwrap is not on this host")
+    record = _run("bwrap")
+    # bwrap is the backend agent-isolation uses: it is not a proof that a
+    # single layer is an independent option, because --unshare-mount is
+    # refused outside a user namespace - which is what this records.
+    assert record["user_and_mount_only"]["returncode"] in (0, 1)
