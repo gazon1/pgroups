@@ -95,6 +95,11 @@ def _run(profile: Profile, setup: dict | None = None, scratch: _Scratch | None =
                 f"the runner wrote no report (child {answer}): the profile was not measured"
             )
         record = json.loads(report_path.read_text())
+        if record.get("refused"):
+            # The runner refused to measure - it wrote the reason and stopped.
+            # A record with a refusal is not a measurement, and the scenario
+            # fails with the reason instead of reading the half-empty report.
+            raise LayerBroken(f"the runner refused to measure: {record['refused']}")
         record["reaped"] = answer
         return record
     finally:
