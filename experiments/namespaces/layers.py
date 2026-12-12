@@ -468,6 +468,21 @@ def _map_user_namespace(pid: int, mode: str) -> str:
     return "single"
 
 
+def write_report(path: str, report: dict) -> None:
+    """Write the report ATOMICALLY: a reader never sees a half-written one.
+
+    `write_text()` creates the file before it is complete, and a parent that
+    polls for the file and reads it at once can read an empty or a partial
+    JSON document.  The report is written to a temporary sibling and renamed
+    over the target, so the target exists only when it is whole.
+    """
+
+    target = Path(path)
+    temporary = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(report))
+    os.replace(temporary, target)
+
+
 def spawn(profile: Profile, spec: dict, scratch: Path, argv: list[str] | None = None) -> int:
     """Fork a child, enter the profile in it, and run the runner there.
 

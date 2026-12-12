@@ -591,6 +591,9 @@ def scenario_bwrap() -> dict:
         "returncode": done.returncode,
         "stdout": done.stdout,
         "stderr": done.stderr.strip(),
+        # The same classification as the subset: a refusal the host made is a
+        # skip, an unrelated failure is a failure.
+        "refusal_reason": _bwrap_refusal(done),
     }
     # A bwrap that asks for the user and the mount namespace only, and the
     # FILESYSTEM guarantees are measured in it beside the namespaces: the

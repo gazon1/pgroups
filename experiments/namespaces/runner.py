@@ -381,7 +381,7 @@ def main(argv: list[str]) -> int:
         err = layers.ctypes.get_errno()
         report["no_new_privs"] = {"set": False, "errno": err, "error": os.strerror(err)}
         report["refused"] = "no_new_privs could not be set: the profile is not measured"
-        Path(spec["report"]).write_text(json.dumps(report))
+        layers.write_report(spec["report"], report)
         return 1
     report["no_new_privs"] = {"set": True}
 
@@ -413,7 +413,7 @@ def main(argv: list[str]) -> int:
     report["ns_after"] = layers.ns_inodes()
     report["status_after"] = _status()
     report["mountinfo_after_count"] = len(layers.mountinfo())
-    Path(spec["report"]).write_text(json.dumps(report))
+    layers.write_report(spec["report"], report)
     if spec.get("linger") and report["setup"].get("pid-child", {}).get("child_pid"):
         # The host has the report now, and it stops the workload by its HOST
         # pid.  This runner waits for the child and reaps it: a child that

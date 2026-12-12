@@ -421,7 +421,11 @@ def test_bubblewrap_gives_all_the_namespaces_by_default() -> None:
         pytest.skip("bwrap is not on this host")
     record = _run("bwrap")
     done = record["unshare_all"]
-    assert done["returncode"] == 0, done
+    if done["returncode"] != 0 and done["refusal_reason"].startswith("unexpected"):
+        pytest.fail(f"bwrap --unshare-all failed for an unrelated reason: {done}")
+    if done["returncode"] != 0:
+        # The host refused it - a skip, with the reason it gave.
+        pytest.skip(f"bwrap --unshare-all was refused: {done['stderr']}")
     # bwrap with --unshare-all gives every namespace, and `no_new_privs`.
     assert "NoNewPrivs:\t1" in done["stdout"], done
     for namespace in ("mnt", "pid", "net", "ipc", "uts", "user"):
