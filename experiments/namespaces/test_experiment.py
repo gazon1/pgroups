@@ -207,6 +207,10 @@ def test_every_profile_sets_no_new_privs() -> None:
     _needs_userns()
     record = _run("profiles")
     for name, profile in record.items():
+        if not profile["measured"]:
+            # A profile this host cannot measure is reported, not asserted.
+            assert profile["unavailable"], (name, profile)
+            continue
         nnp = profile.get("no_new_privs")
         assert nnp and nnp["set"] is True, (name, nnp)
 
@@ -318,6 +322,8 @@ def test_a_named_profile_enables_exactly_its_layers() -> None:
     _needs_userns()
     record = _run("profiles")
     for name, profile in record.items():
+        if not profile["measured"]:
+            continue
         asked = set(scenarios.PROFILES[name])
         for layer, answer in profile["layers"].items():
             assert answer["changed"] == (layer in asked), (
@@ -329,6 +335,7 @@ def test_a_named_profile_enables_exactly_its_layers() -> None:
 def test_the_baseline_profile_enables_nothing() -> None:
     _needs_userns()
     record = _run("profiles")
+    assert record["baseline"]["measured"], record["baseline"]
     for layer, answer in record["baseline"]["layers"].items():
         assert not answer["changed"], f"the baseline enabled {layer}"
 

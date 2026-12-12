@@ -510,9 +510,21 @@ def scenario_profiles() -> dict:
         raise LayerUnavailable(host.layers["user"][1] or "this host gives no user namespace")
     result: dict = {}
     for name, names in PROFILES.items():
+        missing = [layer for layer in names if not host.layers[layer][0]]
+        if missing:
+            # A profile this host cannot measure is REPORTED as such, and not
+            # attempted: the spawn would die entering the layer and the run
+            # would be a failure instead of a statement about the host.  The
+            # baseline and the other profiles are still measured.
+            result[name] = {
+                "profile": Profile(layers=names).record(),
+                "unavailable": {layer: host.layers[layer][1] for layer in missing},
+                "measured": False,
+            }
+            continue
         profile = Profile(layers=names)
         record = _run(profile)
-        result[name] = _profile_record(profile, record)
+        result[name] = {**_profile_record(profile, record), "measured": True}
     return result
 
 
