@@ -16,67 +16,45 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
-### Fixed
+### Changed
 
-- THE CONFIGURATION OF PYTEST IS DISCOVERED IN FULL. The checker of the
-  contract matrix asked for a `pytest.ini`, a `tox.ini` and a
-  `setup.cfg` beside the `pyproject.toml` of a consumer, and it did not
-  ask for the `pytest.toml` and the `.pytest.toml` of pytest 9, nor for
-  the hidden `.pytest.ini`: a consumer whose configuration pytest reads in
-  one of those files was read with the WRONG settings, and the check did
-  not know it. The checker now asks for EVERY file pytest may read at the
-  root of a consumer - `pytest.toml`, `.pytest.toml`, `pytest.ini`,
-  `.pytest.ini`, `pyproject.toml`, `tox.ini` and `setup.cfg` - and it
-  reads the settings from the file pytest reads, with the priority of
-  pytest: the FIRST file that matches is the configuration, and a file that
-  does not match - a `tox.ini` without a `[pytest]` section - is a file
-  pytest ignores and not a reason to refuse. The native `[tool.pytest]`
-  table of pytest 9 is read beside the `[tool.pytest.ini_options]` of
-  pytest 6, and a configuration the checker cannot read faithfully - a
-  setting of a shape pytest itself refuses, or one that depends on a
-  version of pytest the checker does not know - is a FAILURE and not a set
-  of defaults. The checker is still not a simulator of pytest: it reads a
-  limited subset of the settings, it runs no code of a consumer, and it
-  reproduces neither the plugins nor the hooks nor the `conftest.py` of a
-  consumer. The budget of the whole check is a MINUTE now, and not half a
-  minute: the check asks for ten files beside every consumer, and it is
-  still ONE budget that both consumers share.
-
-- THE VERSION OF PYTEST IS READ FROM THE LOCK FILE, AND NOT FROM THE
-  METADATA. The checker of the contract matrix read the range of pytest a
-  consumer may be using out of the dependency metadata of that consumer,
-  and it parsed the ranges itself. That answer was wrong in two ways: the
-  optional dependencies and the dependency groups of a consumer do not
-  install together, so their ranges are not one range, and a parser of the
-  PEP 440 written by hand may call a version lower than it is. The
-  checker now reads the version that RUNS out of the lock file of the
-  consumer - `uv.lock`, `poetry.lock` or `pdm.lock` - at its pinned commit,
-  and it reads the versions with `packaging`, the library that knows what a
-  version is. A consumer without a lock file, a lock file without pytest
-  in it, lock files that disagree and a prerelease of the version that
-  added the native table leave the version UNKNOWN, and a configuration
-  that depends on the version is then a REFUSAL and not a set of defaults.
-
-- THE CONFIGURATION OF PYTEST IS READ WITH THE PARSER OF PYTEST. The
-  checker of the contract matrix read the INI files of a consumer with
-  `configparser`, and that is not the parser pytest reads its own INI
-  files with: the two answer a section whose name carries a space, an
-  option whose name is not in lower case, an inline comment and a value
-  that continues on the lines under it in different ways. The checker now
-  reads them with `iniconfig`, the library pytest reads its INI files with,
-  and it reads the TOML files with `tomllib` of the standard library. A
-  file that cannot be read is a FAILURE and not a guess. `iniconfig` and
-  `packaging` are dependencies of the TOOLS of this repository, and not
-  runtime dependencies of the package: `process-kit` still imports nothing
-  but the standard library.
-
-- A `pyproject.toml` THAT DECLARES BOTH TABLES OF PYTEST IS REFUSED. The
-  checker of the contract matrix looked for `[tool.pytest]` and
-  `[tool.pytest.ini_options]` with a question about their CONTENT, and a
-  table that was declared and EMPTY was not seen at all. pytest does not
-  allow both tables in one `pyproject.toml`, and so does the checker now:
-  the tables are DECLARED or they are not, and all four combinations - both
-  empty, the first empty, the second empty, both full - are refusals.
+- THE CHECKER OF THE CONTRACT MATRIX IS A STATIC INVENTORY, AND NOT A
+  SIMULATOR OF PYTEST. The checker used to read the configuration of
+  pytest of a consumer - the `pytest.ini`, the `tox.ini`, the
+  `setup.cfg`, the `pyproject.toml` and the newer `pytest.toml` files -
+  and to work out the version of pytest the consumer RUNS out of its lock
+  file, so that it could refuse a name that the consumer would not
+  collect. That promise was not kept and could not be: a `conftest.py`,
+  a plugin, a hook, a decorator, a `testpaths`, a `norecursedirs` and the
+  command line of the consumer take part in the collection, and none of
+  them is knowable from a static reading of another repository. The
+  checker now proves what it CAN prove: that the row of the matrix is well
+  formed, that a reference names ONE file and ONE declaration in it, that
+  a DECLARATION with that name is in that file at the pinned commit under
+  the naming convention of the two repositories, that the contract tests
+  of the library are named in the rows of their contracts, that the gap
+  lists are the gap lists of the table, and that the references of the
+  table and of the differences are not stale. It reads NO configuration
+  of pytest, it opens NO lock file, it parses nothing but Python, and it
+  runs no code of a consumer. The naming convention of the repository is
+  the convention and not a promise: a class with an `__init__` or a
+  `__test__ = False` still holds a declaration, and the checker does not
+  pretend to know what pytest would do with it. The proving of the
+  collection is the work of the CI of the consumers themselves, with their
+  own pytest and their own environment, and it is the work of
+  `chatgpt-use` #85 and `agent-isolation` #86.
+- THE NETWORK OF THE CHECK IS SMALLER. Only the files the matrix NAMES
+  are asked for, and no other file of a consumer is fetched at all: no
+  configuration file of pytest and no lock file. Every file that is asked
+  for must be there, and its absence - a 404, a 410 - is a FAILURE and
+  not an answer, because a file that is not there at the pinned commit is
+  a name of the map that points at nothing. The rules of the transport
+  are the same: the pinned SHA and no other, a permanent answer without a
+  second try, a transient answer with a bounded number of tries and the
+  `Retry-After` in both of its forms, a network that is not there a skip
+  on a developer's machine and a failure in CI, a TLS failure and an error
+  the checker does not know always failures, and ONE budget that the two
+  consumers share and that no request starts after.
 
 ### Added
 
@@ -151,10 +129,13 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   list that is not the gap list of the table and a consumer file that answers
   404 or 410 at the pinned commit all FAIL, and a broken row is refused and
   not dropped. A reference names ONE test under the naming convention of the
-  two repositories: a function of the module or a method of a class pytest
-  collects, and not a nested function and not a name that only looks like a
-  test. The settings of the collection of each consumer are read at its
-  pinned commit, so the names of the map are names that consumer collects.
+  two repositories: a function of the module or a method of a class, and
+  not a nested function and not a name that only looks like a test. The
+  checker proves that the DECLARATION with that name is there, and it does
+  not prove that pytest collects it: the collection of a consumer is the
+  business of the pytest of the consumer, in the environment of the
+  consumer, and the checker reads no configuration of pytest and opens no
+  lock file.
   A network that is not there at all is a skip on a developer's own machine
   and a FAILURE in CI, and the two are told apart from a PERMANENT answer
   and from a TEMPORARY one: a 404 and a 410 fail at once, and a 408, a 429
@@ -163,13 +144,10 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   a wait may not carry the work past the budget of the WHOLE check, which the
   two consumers SHARE. A TLS failure is not a network that is not there and
   is never a skip, and an error the checker does not know is a failure too.
-  Every file of a consumer is asked for with that one machinery and that one
-  budget: the test files, the `pyproject.toml` that says how the consumer
-  collects its tests, and every other file that may hold the configuration
-  of pytest beside it - a `pytest.toml`, a `.pytest.toml`, a
-  `pytest.ini`, a `.pytest.ini`, a `tox.ini` or a `setup.cfg`. The
-  absence of any of them is an answer and not a failure, and an error while
-  asking for one is a failure and not an absence.
+  Only the files the matrix NAMES are asked for, with that one machinery
+  and that one budget, and no other file of a consumer is fetched at all:
+  no configuration file of pytest and no lock file. Every file that is
+  asked for must be there, and its absence is a failure.
   The nine rules of the gate are written out in
   `docs/contract-matrix.md` under "The invariants".
   What the check proves is that a name EXISTS and not that it MEANS what the

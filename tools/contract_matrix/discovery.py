@@ -5,14 +5,20 @@ language and not with a guess:
 
 - the DOCUMENT: the table of the contracts, the gaps and the references
   in the prose around it;
-- the SOURCE of a file: the names of the tests it holds, read with the
-  parser of Python.
+- the SOURCE of a file: the DECLARATIONS it holds, read with the parser
+  of Python.
 
-NO CODE OF A CONSUMER IS RUN. The names are the STRUCTURE of a file,
-read with `ast`, and the settings of the collection are read in the
-module `collection`. This is a CONVENTION and not a simulation of
-pytest: a plugin, a hook or a `conftest.py` of a consumer may collect
-more or less than this.
+NO CODE OF A CONSUMER IS RUN. What is found in a file is the STRUCTURE
+of the file, read with `ast`: a top-level function whose name starts
+with `test_`, or a method named `test_` of a top-level class whose name
+starts with `Test`.
+
+THIS IS NOT A SIMULATION OF PYTEST, and it does not claim to be one. The
+checker proves that a DECLARATION with that name is there, and it does
+not prove that pytest collects it: a `conftest.py`, a plugin, a hook, a
+decorator, a `testpaths` or a `norecursedirs` of the consumer may collect
+more or less. What pytest collects is the business of the pytest of the
+consumer, in the environment of the consumer.
 """
 
 from __future__ import annotations
@@ -125,17 +131,17 @@ def split(reference: str) -> tuple[str | None, str, str | None]:
 
 
 def check_shape(reference: str, path: str, name: str | None) -> None:
-    """A reference names a collectible test file and ONE test in it.
+    """A reference names a test file and ONE declaration in it.
 
     A reference to a file and not to a test is not a reference: a file
     may hold many tests, and the matrix says WHICH one checks the
     contract. The name of a test is the name of a function, or the name
-    of a method of a collected class and then the name of the class.
+    of a method of a class and then the name of the class.
     """
     if not path.startswith("tests/") or not path.endswith(".py"):
         raise MatrixError(f"a reference does not name a test file: {reference}")
     if not Path(path).name.startswith("test_"):
-        raise MatrixError(f"a reference does not name a test file pytest collects: {reference}")
+        raise MatrixError(f"a reference does not name a test file: {reference}")
     if not name:
         raise MatrixError(f"a reference names a file and not a test: {reference}")
     parts = name.split("::")
@@ -205,22 +211,22 @@ def all_references(rows: list[list[str]]) -> tuple[list[str], dict[str, list[str
     return library, consumers
 
 
-def collectible_tests(source: str) -> set[str]:
-    """The names of the tests of a source that follow the CONVENTION.
+def declared_tests(source: str) -> set[str]:
+    """The names of the DECLARATIONS of a source that follow the
+    CONVENTION of the two repositories.
 
     The convention is the one of this repository and of the two
-    consumers: a function of a module whose name starts with `test_`,
-    and a method whose name starts with `test_` in a class whose name
-    starts with `Test` and that pytest does not collect as a class - a
-    class with `__init__`, with `__new__` or with `__test__ = False` is
-    not one. A function inside a function is not a test, and a method of
-    a class that does not follow the convention is not a test either.
+    consumers: a top-level function whose name starts with `test_`, and
+    a method whose name starts with `test_` in a top-level class whose
+    name starts with `Test`. A function inside a function is not a
+    declaration of a test, and a method of a class that does not follow
+    the convention is not one either.
 
-    This is NOT a simulation of pytest, and it does not claim to be: a
-    plugin, a hook or a setting of the repository may collect more or
-    less than this. It is the STRUCTURE of the names, read with the
+    What is found here is the STRUCTURE of the file, read with the
     PARSER of Python and not with a regular expression, and no code of
-    the source is run.
+    the source is run. A declaration with that name is not a promise
+    that pytest collects it: the checker says that the NAME is there and
+    not that the test RUNS, and not that it MEANS what the row says.
     """
     try:
         tree = ast.parse(source)
@@ -234,35 +240,12 @@ def collectible_tests(source: str) -> set[str]:
         elif isinstance(node, ast.ClassDef):
             if not node.name.startswith(TEST_CLASS_PREFIX):
                 continue
-            if class_is_not_collected(node):
-                continue
             for child in node.body:
                 if isinstance(
                     child, (ast.FunctionDef, ast.AsyncFunctionDef)
                 ) and child.name.startswith(TEST_FUNCTION_PREFIX):
                     names.add(f"{node.name}::{child.name}")
     return names
-
-
-def class_is_not_collected(node: ast.ClassDef) -> bool:
-    """Whether pytest would NOT collect this class as a test class.
-
-    A class with `__init__` or with `__new__` is not one pytest
-    collects, and a class that says `__test__ = False` says so itself.
-    """
-    for child in node.body:
-        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name in {
-            "__init__",
-            "__new__",
-        }:
-            return True
-        if isinstance(child, ast.Assign):
-            for target in child.targets:
-                if isinstance(target, ast.Name) and target.id == "__test__":
-                    value = child.value
-                    if isinstance(value, ast.Constant) and value.value is False:
-                        return True
-    return False
 
 
 def gaps(text: str) -> dict[str, list[str]]:

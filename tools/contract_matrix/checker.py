@@ -1,17 +1,21 @@
 """The check itself: the map against the two consumers.
 
-THE CHECKER IS NOT A SIMULATOR OF PYTEST. It reads a LIMITED subset of
-the settings of the collection - the files, the classes and the functions
-pytest collects - and it refuses everything else it cannot read
-faithfully. It imports no code of a consumer and runs none, and it
-reproduces neither the plugins nor the hooks nor the `conftest.py` nor
-the arbitrary ways of collecting that a consumer may have. A
-configuration it cannot read is a FAILURE and not a guess.
+THE CHECKER IS A STATIC INVENTORY, and it says exactly what it proves:
+the row of the matrix is well formed, the reference names a file and ONE
+name in it, and a DECLARATION with that name is in that file at the
+pinned commit, under the naming convention of the two repositories.
 
-WHAT IS CHECKED AND WHAT IS NOT: the EXISTENCE of a test is checked, and
-the MEANING of a test is not. A test that exists may check something else
-than the contract of the row that names it, and no name in a file proves
-that it does.
+IT IS NOT A SIMULATOR OF PYTEST, and it does not claim to be one. It
+imports no code of a consumer and runs none, it reads no configuration of
+pytest, and it reproduces neither the plugins nor the hooks nor the
+conftest of a consumer nor the testpaths nor the arbitrary ways of
+collecting that a consumer may have. That pytest collects the declaration
+is the business of the consumer's own pytest, in the consumer's own CI.
+
+WHAT IS CHECKED AND WHAT IS NOT: the EXISTENCE of a declaration is
+checked, and the MEANING of a test is not. A test that exists may check
+something else than the contract of the row that names it, and no name in
+a file proves that it does.
 """
 
 from __future__ import annotations
@@ -20,19 +24,12 @@ import time
 
 import pytest
 
-from contract_matrix.collection import check_collection_settings, collection_settings
-from contract_matrix.config import (
-    BUDGET,
-    CONFIG_FILES,
-    LOCK_FILES,
-    PYPROJECT,
-    ROOT,
-)
+from contract_matrix.config import BUDGET, ROOT
 from contract_matrix.discovery import (
     MatrixError,
     MissingReference,
     all_references,
-    collectible_tests,
+    declared_tests,
     split,
 )
 from contract_matrix.transport import (
@@ -61,16 +58,17 @@ def verify_consumers(
     now=time.monotonic,
     wall=utcnow,
 ) -> None:
-    """Every consumer name is a test at the pinned commit, under the
-    naming convention of the two consumers.
+    """Every consumer name is a DECLARATION at the pinned commit, under
+    the naming convention of the two consumers.
 
     The budget is ONE budget for the whole check: the deadline is made
     here and given to every consumer, so the second one does not get a
     fresh budget after the first one has spent it.
 
-    The settings of the collection of the consumer are read at the same
-    pinned commit, so the names of the matrix are names the consumer
-    collects under the rules it has set for itself.
+    Only the files the matrix NAMES are asked for, at the pinned commit:
+    a file nobody named is not a file of this check, and a name of the
+    matrix is a declaration in the file it names - and not a promise
+    that pytest collects it.
     """
     deadline = now() + BUDGET
     for repo, found in references.items():
@@ -79,23 +77,19 @@ def verify_consumers(
         paths = {split(reference)[1] for reference in found}
         sources = consumer_sources(
             repo,
-            paths | set(CONFIG_FILES) | set(LOCK_FILES),
-            optional=frozenset(CONFIG_FILES + LOCK_FILES) - {PYPROJECT},
+            paths,
             fetch=fetch,
             sleep=sleep,
             now=now,
             deadline=deadline,
             wall=wall,
         )
-        settings = collection_settings(repo, sources)
-        names = {name for reference in found if (name := split(reference)[2])}
-        check_collection_settings(repo, settings, paths, names)
         for reference in sorted(set(found)):
             _repo, path, name = split(reference)
             source = sources[path]
-            if name not in collectible_tests(source):
+            if name not in declared_tests(source):
                 raise MissingReference(
-                    f"{repo}: {path}: {name} is not a test under the naming convention"
+                    f"{repo}: {path}: there is no declaration named {name} in the file"
                 )
 
 
@@ -133,18 +127,12 @@ def consumer_check(
 
 
 def check_library_tests(rows: list[list[str]]) -> None:
-    """Every library name of the matrix is a test of THIS repository,
-    under the naming convention and under the settings this repository
-    collects its own tests with."""
+    """Every library name of the matrix is a declaration in a file of
+    THIS repository, under the naming convention of the two
+    repositories."""
     library, _consumers = all_references(rows)
-    settings = collection_settings(
-        "this repository", {PYPROJECT: (ROOT / PYPROJECT).read_text(encoding="utf-8")}
-    )
-    paths = {reference.partition("::")[0] for reference in library}
-    names = {reference.partition("::")[2] for reference in library}
-    check_collection_settings("this repository", settings, paths, names)
     for reference in library:
         path, _, name = reference.partition("::")
         source = (ROOT / path).read_text(encoding="utf-8")
-        if name not in collectible_tests(source):
-            raise MatrixError(f"{path}: {name} is not a test under the naming convention")
+        if name not in declared_tests(source):
+            raise MatrixError(f"{path}: there is no declaration named {name} in the file")

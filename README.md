@@ -841,30 +841,27 @@ The gate has nine rules - the pinned commit and nothing else, fail closed in
 CI, an explicit offline skip for a developer and never for a wrong answer,
 a TLS failure or an error the checker does not know, bounded network work
 under ONE budget for the two consumers, a complete matrix, a reference that
-names a test under the naming convention of the two repositories, exact
-gaps, no claim of semantic equivalence and no runtime coupling - and they
-are written out one by one in `docs/contract-matrix.md` under "The
-invariants".
+names ONE file and ONE declaration in it under the naming convention of the
+two repositories, exact gaps, no claim of semantic equivalence and no
+runtime coupling - and they are written out one by one in
+`docs/contract-matrix.md` under "The invariants".
 
-Every file of a consumer is asked for with the SAME machinery, the same
-retry policy and the same budget: the test files, the `pyproject.toml` that
-says how the consumer collects its tests, and every other file that may
-hold the configuration of pytest beside it - a `pytest.toml`, a
-`.pytest.toml`, a `pytest.ini`, a `.pytest.ini`, a `tox.ini` or a
-`setup.cfg` - and the LOCK FILE that says which pytest the consumer runs,
-`uv.lock`, `poetry.lock` or `pdm.lock`. pytest reads ONE of the
-configuration files, the first that matches, and the checker reads the
-same one: the absence of any of them is an answer and not a failure, and
-an error while asking for one is a failure and not an absence. The INI
-files are read with `iniconfig`, the parser pytest reads its own INI files
-with, and the TOML files with `tomllib` of the standard library. A
-configuration the checker cannot read faithfully - a setting of a shape
-pytest itself refuses, a `pyproject.toml` that declares both
-`[tool.pytest]` and `[tool.pytest.ini_options]`, or one that depends on a
-version of pytest the checker does not know - is a failure and not a set
-of defaults. The two tables of a `pyproject.toml` are DECLARED or they are
-not: a table that is declared and empty is a table that is declared, and a
-file that declares both of them is refused.
+THE CHECKER IS A STATIC INVENTORY, AND NOT A SIMULATOR OF PYTEST. It
+proves that a DECLARATION with the name of the map is in the file the map
+names, at the pinned commit, read with the parser of Python, and it runs
+no code of a consumer. It does not prove that pytest COLLECTS that
+declaration: the configuration of pytest, the `conftest.py` of a consumer,
+its plugins, its hooks, its `testpaths` and its `norecursedirs` are the
+business of the pytest of the consumer, in the environment of the consumer,
+and the checker reads NONE of them. The proving of a collection is the work
+of the CI of the consumers themselves, and it is the work of
+`chatgpt-use` #85 and `agent-isolation` #86.
+
+Only the files the matrix NAMES are asked for, with the same machinery, the
+same retry policy and the same budget: a file nobody named is not a file
+of this check, and every request that is not asked for is one more way to
+fail. A file that is not there at the pinned commit is a FAILURE, and no
+other commit and no branch is asked about it.
 
 ## The experiments
 

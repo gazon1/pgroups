@@ -1,10 +1,10 @@
-"""The names, the pins and the priorities of the contract matrix.
+"""The names, the pins and the shape of the contract matrix.
 
-This module is the ONE place where the names live: the files pytest may
-read at the root of a consumer, the order pytest reads them in, the
-commits the two consumers are pinned to, the contracts of the library and
-the gaps that were measured. The code, the tests and the documents are
-held against this table, and a name that is not in it is not a name.
+This module is the ONE place where the names live: the commits the two
+consumers are pinned to, the budget of the network work, the CONVENTION
+of the names of the tests, the contracts of the library and the gaps that
+were measured. The code, the tests and the documents are held against
+this table, and a name that is not in it is not a name.
 
 NOTHING HERE EXECUTES ANYTHING. The table is data: the checker reads the
 files of a consumer and the names of the map, and it runs no code of a
@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import NamedTuple
 
 # The repository the check runs in, and the document that holds the map.
 ROOT = Path(__file__).resolve().parents[2]
@@ -32,12 +31,12 @@ PINS = {
 # take, how many times a TRANSIENT failure is tried again, and the seconds
 # between two attempts.
 #
-# The budget is a MINUTE and not half a minute: the check asks for the
-# seven files that may hold the configuration of pytest AND the lock file
-# that says which pytest the consumer runs beside EVERY consumer, and the
-# same work with more files to ask for needs the room. The budget is
-# still ONE budget for the whole check, and it still bounds the waiting
-# and not the clock of the machine.
+# The budget is ONE budget for the whole check: the two consumers share
+# it, and the second one does not get a fresh one after the first has
+# spent it. The budget bounds the WAITING - the timeouts of the requests
+# and the waits between them - and not the clock of the machine: a request
+# that is already running is not cut short, and the budget stops the NEXT
+# one.
 BUDGET = 60.0
 PER_REQUEST = 10.0
 ATTEMPTS = 3
@@ -55,95 +54,14 @@ COMMIT = re.compile(r"^[0-9a-f]{40}$")
 # The CONVENTION of the names of tests, and not a simulation of pytest:
 # a function of a module is a test when its name starts with `test_`, and
 # a method of a class is a test when the name of the class starts with
-# `Test`. pytest's own default prefix is `test`, and the convention of
-# this repository and of the two consumers is the stricter `test_`, so a
-# name the checker accepts is a name pytest collects under the default
-# settings - and a name it refuses may still be collected by pytest.
+# `Test`.
+#
+# The convention is a convention and not a promise: the checker proves
+# that a DECLARATION with that name is there, and it does not prove that
+# pytest collects it. What pytest collects is the business of the pytest
+# of the consumer, in the environment of the consumer.
 TEST_FUNCTION_PREFIX = "test_"
 TEST_CLASS_PREFIX = "Test"
-TEST_FILE_PATTERN = "test_*.py"
-
-# How pytest collects tests when a repository says nothing about it. A
-# consumer that says nothing is a consumer that collects the way pytest
-# does, and the checker has to know that the names of the matrix are
-# names under THESE rules.
-PYTEST_DEFAULTS: dict[str, list[str]] = {
-    "python_files": ["test_*.py"],
-    "python_classes": ["Test"],
-    "python_functions": ["test*"],
-}
-
-# The file that says how a consumer collects its tests, read at the pinned
-# commit: the checker has to know that the names of the matrix are names
-# that consumer collects.
-PYPROJECT = "pyproject.toml"
-
-
-class PytestConfig(NamedTuple):
-    """One file that may hold the configuration of pytest.
-
-    `kind` says how the file is read: an INI file with a `[pytest]`
-    section, a `setup.cfg` with a `[tool:pytest]` section, a TOML file
-    with a `[pytest]` table, or a `pyproject.toml` with a
-    `[tool.pytest]` table. `known_from` is the pytest version that knows
-    the file at all, and `empty_from` the pytest version from which the
-    file is the configuration even when it holds no section of its own.
-    """
-
-    name: str
-    kind: str
-    known_from: tuple[int, int] | None
-    empty_from: tuple[int, int] | None
-    matches_empty: bool
-
-
-# The files pytest reads at the root of a repository, in the order pytest
-# reads them: the FIRST one that matches is the configuration, and the
-# files beside it are NOT read at all - pytest never merges two
-# configuration files.
-#
-# pytest 9 added `pytest.toml` and `.pytest.toml`, and a pytest before 9
-# does not look at them at all. `pytest.ini` is the configuration even when
-# it is empty, and `.pytest.ini` became one in pytest 9: before 9 it was a
-# configuration only with a `[pytest]` section in it. A `tox.ini` without a
-# `[pytest]` section and a `setup.cfg` without a `[tool:pytest]` section are
-# not configurations at all, and pytest reads the file beside them.
-#
-# This table is the ONE place where the names and the priorities of the
-# configuration files of pytest live: the code, the tests and the documents
-# are held against it.
-PYTEST_CONFIGS: tuple[PytestConfig, ...] = (
-    PytestConfig("pytest.toml", "toml", (9, 0), (9, 0), True),
-    PytestConfig(".pytest.toml", "toml", (9, 0), (9, 0), True),
-    PytestConfig("pytest.ini", "ini", None, None, True),
-    PytestConfig(".pytest.ini", "ini", None, (9, 0), True),
-    PytestConfig("pyproject.toml", "pyproject", None, None, False),
-    PytestConfig("tox.ini", "ini", None, None, False),
-    PytestConfig("setup.cfg", "cfg", None, None, False),
-)
-
-# The files that may hold the configuration of a consumer. Every one of them
-# is asked for at the pinned commit, and the absence of one is an answer.
-CONFIG_FILES: tuple[str, ...] = tuple(config.name for config in PYTEST_CONFIGS)
-
-# The lock files the checker reads to learn WHICH pytest a consumer runs.
-#
-# The version of pytest a consumer uses is not a range of versions its
-# metadata mentions: the metadata of a consumer says a range, a range that
-# optional dependencies and dependency groups do not even install
-# together, and the version the CI of that consumer runs is the one its
-# LOCK FILE pins. The lock file is the answer, and it is a file at the
-# pinned commit like every other file the checker reads.
-#
-# A lock file of another ecosystem is read the same way: it is a TOML file
-# with a `[[package]]` table, and the entry of pytest in it says the
-# version.
-LOCK_FILES: tuple[str, ...] = ("uv.lock", "poetry.lock", "pdm.lock")
-
-# The pytest that reads the NATIVE TOML configuration - the `[tool.pytest]`
-# table of a `pyproject.toml` and the `[pytest]` table of a `pytest.toml` -
-# is pytest 9. A consumer that runs an older pytest does not read them.
-NATIVE_TOML_PYTEST = (9, 0)
 
 # The contract tests that were chosen, and the gaps that were measured.
 # They are here and not in the document, because the document is the map

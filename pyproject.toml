@@ -22,14 +22,10 @@ classifiers = [
 
 [dependency-groups]
 dev = [
-    # The checker of the contract matrix reads the INI files of a consumer
-    # with the parser pytest itself reads them with, and compares the
-    # versions of pytest with the one that tells a version from another.
-    # Both are TEST dependencies of the tooling and not runtime
-    # dependencies of the package: the package imports nothing but the
-    # standard library.
-    "iniconfig>=2",
-    "packaging>=24",
+    # The checker of the contract matrix is a STATIC INVENTORY: it reads
+    # the document, the AST of the files the document names and the
+    # answers of a server. It parses nothing but Python, with the parser
+    # of the standard library, and it runs no code of a consumer.
     "pytest>=8",
     "pytest-timeout>=2.4,<3",
     "ruff>=0.17,<0.18",

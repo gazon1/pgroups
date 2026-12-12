@@ -204,7 +204,6 @@ def attempt(url: str, timeout: float, fetch, wall=utcnow) -> str:
 def consumer_sources(
     repo: str,
     paths: set[str],
-    optional: frozenset[str] = frozenset(),
     fetch=fetch,
     sleep=time.sleep,
     now=time.monotonic,
@@ -226,12 +225,9 @@ def consumer_sources(
     them - and not the clock of the machine: a request that is already
     running is not cut short, and the deadline stops the NEXT one.
 
-    A file that is OPTIONAL and that is not there - a 404, a 410 - is
-    simply not in the answer: the question was whether it is there, and
-    the answer was no. Every other failure of an optional file is a
-    failure of the fetch and not an absence: a TLS that is not right and
-    an error this checker does not know are failures, and a server that
-    stays down is tried again and then fails.
+    A file that is not there - a 404, a 410 - is a FAILURE of the check:
+    the file is named by the matrix, and a file that is named and is not
+    there at the pinned commit is not there.
     """
     if deadline is None:
         deadline = now() + BUDGET
@@ -245,10 +241,6 @@ def consumer_sources(
             try:
                 sources[path] = attempt(address, min(PER_REQUEST, remaining), fetch, wall)
                 break
-            except HttpStatusError as error:
-                if path in optional and error.code in (404, 410):
-                    break
-                raise
             except (TlsError, UnknownSourceError):
                 raise
             except TransientHttpError as error:

@@ -68,67 +68,33 @@ of today, and the answer of a commit is the answer of that commit.
 - A dash in a consumer's cell is a GAP, and the gaps are listed again below
   the table, so a gap is a thing to close and not a thing to forget.
 
-The consumer test names are the names of the tests as they are at the pinned
-commit. `tests/test_contract_matrix.py` checks every name of this table: a
-library name that does not exist fails the library's own suite, and a
-consumer name that does not exist at the pinned commit fails it too.
+The consumer test names are the names of the DECLARATIONS as they are at
+the pinned commit. `tests/test_contract_matrix.py` checks every name of
+this table: a library name that does not exist fails the library's own
+suite, and a consumer name that does not exist at the pinned commit fails
+it too.
 
 The names of the consumers are read under the CONVENTION of the two
-repositories: a function of a module whose name starts with `test_`, and a
-method of a class whose name starts with `Test` and that pytest does not
-collect as a class - a class with `__init__`, with `__new__` or with
-`__test__ = False` is not one - and never a name of a function inside a
-function. The checker reads the structure with the parser of Python and
-runs no code of a consumer. This is a CONVENTION and not a simulation of
-pytest: a plugin or a hook of a consumer may collect more or less. What the
-checker does check about the collection is the SETTINGS of each consumer,
-read at its pinned commit: a consumer that does NOT collect a file, a class
-or a function the matrix names is refused, so the names of the map are
-names that consumer collects under the rules it set for itself. The
-settings are read from the file PYTEST reads at the root of the consumer.
-pytest reads ONE such file: the first of `pytest.toml`, `.pytest.toml`,
-`pytest.ini`, `.pytest.ini`, `pyproject.toml`, `tox.ini` and
-`setup.cfg` that MATCHES, in that order, and the files beside it are not
-read at all - pytest never merges two configuration files. A file that
-matches is a file the checker reads, and a configuration the checker
-cannot read faithfully - a setting of a shape pytest itself refuses - is a
-FAILURE and not a set of defaults. A file that does NOT match - a
-`tox.ini` without a `[pytest]` section, a `setup.cfg` without a
-`[tool:pytest]` section - is a file pytest ignores, and not a reason to
-refuse.
+repositories: a function of a module whose name starts with `test_`, a
+method of a class whose name starts with `Test`, and never a name of a
+function inside a function. The checker reads the structure with the
+parser of Python and runs no code of a consumer.
 
-THE VERSION OF PYTEST MATTERS. pytest 9 added `pytest.toml` and
-`.pytest.toml`, and the native `[tool.pytest]` table of a
-`pyproject.toml` beside the `[tool.pytest.ini_options]` of pytest 6, and
-a pytest before 9 does not read them at all. The version that decides is
-the version the consumer RUNS, and it is read from the LOCK FILE of that
-consumer - `uv.lock`, `poetry.lock` or `pdm.lock` - at its pinned commit.
-The dependency METADATA of a consumer says a RANGE, and a range that
-optional dependencies and independent dependency groups do not even
-install together says nothing about the version that runs. A consumer
-without a lock file, a lock file without pytest in it, lock files that
-disagree and a PRERELEASE of the version that added the native table
-leave the version UNKNOWN, and a configuration that depends on the
-version is then a FAILURE and not a set of defaults.
-
-A `pyproject.toml` that declares BOTH `[tool.pytest]` and
-`[tool.pytest.ini_options]` is a file pytest does not allow, and the
-checker refuses it too. The two tables are DECLARED or they are not: a
-table that is declared and EMPTY is a table that is declared, and all four
-combinations - both empty, the first empty, the second empty, both full -
-are refusals. The checker is stricter than pytest here, and in the safe
-direction: a file it cannot read faithfully is a refusal and never a
-guess.
-
-The INI files are read with `iniconfig`, the parser pytest reads its own
-INI files with, and the TOML files with `tomllib` of the standard
-library. A file the parser cannot read is a FAILURE and not a guess.
-
-Every one of those seven files, and every lock file that says which pytest
-the consumer runs, is asked for with the SAME machinery, the SAME retry
-policy and the SAME budget as the test files of the consumer: their
-absence is an answer and not a failure, and an error while asking for them
-is a failure and not an absence.
+THE CHECKER PROVES THAT A DECLARATION IS THERE, AND NOT THAT PYTEST
+COLLECTS IT. What pytest collects is the business of the pytest of the
+consumer, in the environment of the consumer: a `conftest.py`, a plugin,
+a hook, a decorator, a `testpaths`, a `norecursedirs` and the command
+line of the consumer all take part in it, and none of them is knowable
+from a static reading of another repository. A checker that reproduced
+the settings of pytest would be a simulator of pytest that is wrong in
+the next version of it, and a name that such a checker accepted would be
+a name it GUESSED. So the checker reads the configuration of pytest of
+NOBODY: there is no `pytest.ini` to read, no lock file to open and no
+version of pytest to compare, and a file of a consumer that the matrix
+does not name is not fetched at all. Proving that a consumer collects a
+test is the work of the CI of that consumer, with its own pytest and its
+own environment, and it is the work of `chatgpt-use` #85 and
+`agent-isolation` #86.
 
 The checker is STRICT, and it fails where it cannot answer. A row that is
 malformed is refused and not dropped, a reference that is twice in one cell
@@ -177,22 +143,18 @@ server is a gate that answers wrongly.
   server, and not that there is no server. An error the checker does not
   know is a failure too, because a gate that does not know what happened
   may not skip. An HTTP answer is never a skip either.
-- A file that MAY NOT BE THERE - a `pytest.toml`, a `.pytest.toml`, a
-  `pytest.ini`, a `.pytest.ini`, a `tox.ini`, a `setup.cfg` or a lock file
-  - `uv.lock`, `poetry.lock`, `pdm.lock` - at the root of a consumer - is
-  asked for with the same machinery as every other file. Its absence - a
-  404, a 410 - is an answer and not a failure, and every other failure of
-  it is a failure and not an absence: a TLS failure, an error the checker
-  does not know and a server that stays down are all failures of the
-  fetch.
+- A file that is NOT THERE - a 404, a 410 - is a FAILURE, at once. The
+  matrix names the file and the commit, and a file that is not there at
+  that commit is a name of the map that points at nothing. There is no
+  file that MAY be missing: only the files the matrix NAMES are asked
+  for, and every one of them must be there.
 - The whole check is bounded: the requests, the timeout of one request, the
   number of the tries and ONE budget for the whole check - the two
   consumers share that budget, and the second one does not get a fresh one
   after the first has spent it. A wait may not carry the work past the
   budget, and no request starts after the budget is spent. The budget is a
-  MINUTE, and the check asks for the seven files that may hold the
-  configuration of pytest AND the lock file that says which pytest the
-  consumer runs beside EVERY consumer.
+  MINUTE, and the check asks for the files the matrix NAMES and for no
+  other file at all.
 - WHAT THE BUDGET IS, PRECISELY: it bounds the WAITING - the timeouts of
   the requests and the waits between them. It is not an absolute deadline
   of the machine: `urllib` limits the time of a blocking network operation,
@@ -319,8 +281,8 @@ a port that changes one of them is a port that breaks a promise.
   the consumer ever promised to stop.
 
 The references of this section are references like the ones of the table,
-and they are checked the same way: a name here is a test under the naming
-convention of the consumer, at the pinned commit.
+and they are checked the same way: a name here is a DECLARATION under the
+naming convention of the consumer, at the pinned commit.
 
 ## The invariants
 
@@ -345,34 +307,24 @@ them.
    all bounded, and the two consumers share that budget. A transient answer
    is tried again, and the wait may not carry the work past the budget. The
    budget bounds the waiting, and not the clock of the machine. Every file
-   of a consumer - its tests, its `pyproject.toml`, every other file that
-   may hold the configuration of pytest beside it and the lock file that
-   says which pytest it runs - is asked for with that one budget, and none
-   of them starts a request after the budget is spent.
+   the matrix NAMES is asked for with that one budget, and none of them
+   starts a request after the budget is spent.
 5. MATRIX COMPLETENESS. Every row of the matrix is a row of four cells with
    a contract and a proof in it, a broken row is refused and not dropped,
    every contract area of the library is named, and every contract test that
    was chosen is named in the row of its contract.
-6. TEST EXISTENCE. A reference names ONE test under the naming convention
-   of the two repositories: a function of the module whose name starts with
-   `test_`, or a method of a class whose name starts with `Test` and that
-   is not a class pytest refuses - one with `__init__`, with `__new__` or
-   with `__test__ = False` - and not a file, and not a nested function. The
-   names are read with the parser of Python and no code of a consumer is
-   run. This is the convention and not a simulation of pytest, and the
-   settings of the collection of each consumer are read at its pinned
-   commit so that the names of the map are names that consumer collects.
-   The settings are read from the file pytest reads at the root of the
-   consumer - the first of `pytest.toml`, `.pytest.toml`, `pytest.ini`,
-   `.pytest.ini`, `pyproject.toml`, `tox.ini` and `setup.cfg` that
-   matches - and with the version of pytest that consumer RUNS, read from
-   the lock file of that consumer - `uv.lock`, `poetry.lock` or `pdm.lock`
-   - and a configuration the checker cannot read faithfully, or one that
-   depends on a version the checker does not know, is a failure and not a
-   set of defaults. The INI files are read with `iniconfig`, the parser
-   pytest reads its own INI files with, and a `pyproject.toml` that
-   declares both `[tool.pytest]` and `[tool.pytest.ini_options]` is a
-   failure, because pytest does not allow both tables in one file.
+6. REFERENCE IDENTITY. A reference names ONE file and ONE declaration in
+   it, under the naming convention of the two repositories: a function of
+   the module whose name starts with `test_`, or a method of a class whose
+   name starts with `Test` - and not a file, and not a nested function.
+   The names are read with the parser of Python and no code of a consumer
+   is run. The checker proves that the DECLARATION EXISTS, under the
+   naming convention of the repository, and it does not prove that pytest
+   COLLECTS it: the configuration of pytest, the `conftest.py` of a
+   consumer, its plugins, its hooks, its `testpaths` and its
+   `norecursedirs` are the business of the pytest of the consumer, in the
+   environment of the consumer. A reference that names a file and not a
+   declaration is refused, and so is a name that is not there.
 7. GAP ACCURACY. The gaps are an exact list, not a list that may carry
    anything else. A gap that is not a gap, a gap that is missing, a gap that
    is twice and a missing consumer section are all failures.
