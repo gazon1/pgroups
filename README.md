@@ -826,14 +826,11 @@ change to a contract therefore shows up as a broken test, in the library and
 in the consumer it belongs to, and not as a surprise in a consumer nobody
 connected to the change.
 
-The consumer half of the check needs the network, and the two kinds of
-"no answer" are told apart. An HTTP answer that says NO - a 404, a 410 - is
-a FAILURE: the commit is pinned, and a file that is not there at that commit
-is not there. A network that is not there at all is a skip on a developer's
-own machine, where the map is not wrong, and a FAILURE in CI, where a gate
-that cannot check is not a gate. What the check proves is that a name
-EXISTS, and not that the name MEANS what the row says: the matrix says which
-test belongs to which contract, and a human reads the two.
+The gate has seven rules - the pinned commit and nothing else, fail closed
+in CI, an explicit offline skip for a developer and never for a wrong
+answer, a complete matrix, exact gaps, no claim of semantic equivalence and
+no runtime coupling - and they are written out one by one in
+`docs/contract-matrix.md` under "The invariants".
 
 ## The experiments
 

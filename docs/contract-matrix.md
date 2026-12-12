@@ -51,13 +51,9 @@ consumer name that does not exist at the pinned commit fails it too.
 The checker is STRICT, and it fails where it cannot answer. A row that is
 malformed is refused and not dropped, a reference that is twice in one cell
 is refused, a gap list that is not the gap list of the table is refused, and
-a reference that names a test that does not exist is refused. The consumer
-files are fetched from the PINNED commit and never from a branch: an HTTP
-answer that says NO - a 404, a 410 - is a FAILURE, because the commit is
-pinned and a file that is not there at that commit is not there. A network
-that is not there at all is a skip on a developer's own machine, where the
-map is not wrong, and a FAILURE in CI, where a gate that cannot check is not
-a gate. The two are told apart, and only the second one is a red run.
+a reference that names a test that does not exist is refused. The rules of
+the check are the seven of "The invariants" below, and the checker's own
+docstring says the same.
 
 WHAT THE CHECK DOES NOT PROVE: it proves that a name EXISTS, and not that
 the name MEANS what the row says it means. A test that exists may check
@@ -143,6 +139,11 @@ is here to name.
 - The capabilities report says what the backend cannot do
 - The result refuses the combinations that cannot come out of a run
 
+The gap lists are EXACT. A gap that is not in the table, a table row that
+is not in a gap list, a gap that is written twice and a consumer that has
+no gap section at all are all failures of the check: the gap list is the
+gap list of the table, and not a second opinion about it.
+
 The gaps that BOTH consumers have are the ones about the library's own
 machinery: the status another reaper took, the missing working directory,
 the failed pipe, the leader that is not reaped, the lost ownership, the
@@ -176,6 +177,37 @@ a port that changes one of them is a port that breaks a promise.
   `agent-isolation:tests/test_process_kit.py::test_the_direct_child_is_a_plain_child_and_not_a_group_of_its_own` -
   and a port that turned it into a group kill would reach more processes than
   the consumer ever promised to stop.
+
+## The invariants
+
+The gate that checks this map is a gate, and a gate has rules. These seven
+are the rules, and `tests/test_contract_matrix.py` holds every one of
+them.
+
+1. COMMIT IDENTITY. A consumer file is read from the PINNED commit and from
+   nothing else: no branch, no default branch, no other SHA. The answer of
+   a commit is the answer of that commit.
+2. FAIL CLOSED IN CI. CI may not call this gate green when a consumer source
+   was not checked. A gate that could not check what it must check is not a
+   gate.
+3. OFFLINE DEVELOPER WORKFLOW. A developer without a network may run the
+   suite with an explicit SKIP of the consumer half of the check. The skip
+   may not cover an HTTP answer that says NO, a wrong SHA or a file that is
+   not there: those are failures here and there.
+4. MATRIX COMPLETENESS. Every row of the matrix is a row of four cells with
+   a contract and a proof in it, a broken row is refused and not dropped,
+   every contract area of the library is named, and every contract test that
+   was chosen is named in the row of its contract.
+5. GAP ACCURACY. The gaps are an exact list, not a list that may carry
+   anything else. A gap that is not a gap, a gap that is missing, a gap that
+   is twice and a missing consumer section are all failures.
+6. NO SEMANTIC OVERCLAIM. The matrix says where a contract is written down
+   and what checks it. It does not prove that the two consumers mean the
+   same thing by it, and the check that the names exist does not prove it
+   either.
+7. NO RUNTIME COUPLING. This map and its checker are documentation and
+   tests. They change no runtime API, no supervisor behaviour, no process
+   ownership model and no isolation.
 
 ## What this map is not
 

@@ -6,17 +6,33 @@ map of nothing, so every name is checked: the library's names against THIS
 repository, the consumers' names against the pinned commits of the two
 consumer repositories.
 
+THE RULES OF THIS GATE, in one place:
+
+1. COMMIT IDENTITY. A consumer file is fetched from the PINNED commit and
+   from nothing else. A branch, a default branch and another SHA are not
+   answers to the question the matrix asks.
+2. FAIL CLOSED IN CI. A gate that could not check what it must check may
+   not call itself green. In CI an unavailable consumer source is a
+   FAILURE.
+3. OFFLINE DEVELOPER WORKFLOW. On a developer's own machine a network that
+   is not there is an explicit SKIP. The skip may not hide an HTTP
+   answer, a wrong SHA or a file that is not there.
+4. MATRIX COMPLETENESS. Every row of the matrix is a valid row of four
+   cells, every contract area of the library is named, and every contract
+   test that was chosen is named in the row of its contract.
+5. GAP ACCURACY. The gaps are an exact list, and not a list that may
+   carry anything else.
+6. NO SEMANTIC OVERCLAIM. The matrix says where a contract is written
+   down and what checks it. It does not prove that two consumers mean
+   the same thing by it.
+7. NO RUNTIME COUPLING. This gate is documentation and tests. It changes
+   no runtime API, no supervisor behaviour and no process ownership.
+
 WHAT IS CHECKED AND WHAT IS NOT: the EXISTENCE of a name is checked, and
 the MEANING of a name is not. A test that exists may check something else
 than the contract of the row that names it, and no name in a file proves
 that it does. The matrix says which test belongs to which contract, and a
 human reads the two.
-
-The consumer check needs the network. An answer that says NO - a 404, a
-410 - is a FAILURE and never a skip: the commit is pinned, and a file that
-is not there at that commit is a file that is not there. A network that is
-not there at all is a skip LOCALLY, where the developer is offline and the
-map is not wrong, and a FAILURE in CI, where the gate has to be sure.
 """
 
 from __future__ import annotations
@@ -60,41 +76,171 @@ HEADERS = (
 REFERENCE = re.compile(r"`([^`]+)`")
 COMMIT = re.compile(r"^[0-9a-f]{40}$")
 
-# The thirty contracts the matrix is written against. A contract that is
-# gone from the matrix is a contract nobody is watching, and this tuple is
-# the proof that it is gone.
-CONTRACTS = (
-    "The command is an argv and not a shell string",
-    "The working directory and the environment are the ones the caller gave",
-    "The policy carries the deadline, the caps and the strategy, and nothing else",
-    "The exit status is the child's own",
-    "A status that another reaper took is not invented",
-    "A spawn failure is not an exit status",
-    "A missing working directory is not a missing command",
-    "The deadline stops the child and ends the waiting",
-    "A run that WE stopped carries no exit status",
-    "The cancel flag stops the run",
-    "The byte cap is a cap, and it says so",
-    "The capture that did not finish is a prefix and not a truncation",
-    "A failed pipe is not a cap and not a hang",
-    "The owned group is a group of its own, so one signal reaches the tree",
-    "The direct-child strategy never signals a group",
-    "The owned group takes the descendants with it",
-    "A descendant that LEFT the group is not stopped: the group is not a containment",
-    "No descriptor and no thread of the package outlives the run",
-    "ONE thread owns every descriptor, and there is no reader thread",
-    "Every ending goes through the one finalization path",
-    "A child that refused the signal is handed back and not lost",
-    "The leader is not reaped until the cleanup is done",
-    "A lost ownership is not a stopped group",
-    "The group is looked at twice, and stopped in between",
-    "The cleanup is bounded: the answer comes, and it comes in time",
-    "The stdin is the caller's, or empty, or the payload - never two of them",
-    "The capabilities report says what the backend cannot do",
-    "The result refuses the combinations that cannot come out of a run",
-    "The outcome vocabulary is the consumer's own",
-    "The package is pinned, and it imports nothing but the standard library",
-)
+# The contract tests that were chosen, and the gaps that were measured.
+# They are here and not in the document, because the document is the map
+# and this is the list the map is held against.
+CONTRACT_TESTS: dict[str, tuple[str, ...]] = {
+    "The command is an argv and not a shell string": (
+        "tests/test_command.py::test_one_string_is_not_a_sequence_of_arguments",
+        "tests/test_runner.py::test_the_argv_boundaries_survive_verbatim",
+    ),
+    "The working directory and the environment are the ones the caller gave": (
+        "tests/test_command.py::test_the_working_directory_is_kept",
+        "tests/test_command.py::test_an_inherited_environment_is_not_an_empty_one",
+        "tests/test_runner.py::test_the_child_runs_in_the_working_directory_it_was_given",
+    ),
+    "The policy carries the deadline, the caps and the strategy, and nothing else": (
+        "tests/test_supervision.py::test_the_strategy_cannot_be_chosen_by_accident",
+        "tests/test_supervision.py::test_a_deadline_that_is_not_a_number_of_seconds_is_refused",
+    ),
+    "The exit status is the child's own": (
+        "tests/test_result.py::test_a_child_that_exited_is_complete_and_not_stopped",
+        "tests/test_runner.py::test_a_non_zero_exit_is_reported_as_the_exit_it_is",
+    ),
+    "A status that another reaper took is not invented": (
+        "tests/test_runner.py::test_an_exit_status_taken_by_another_reaper_is_not_invented",
+        "tests/test_runner.py::test_a_run_whose_status_was_taken_does_not_say_it_succeeded",
+    ),
+    "A spawn failure is not an exit status": (
+        "tests/test_result.py::test_a_spawn_failure_has_no_output_and_no_return_code",
+        "tests/test_runner.py::test_a_missing_executable_is_not_a_non_zero_exit",
+        "tests/test_runner.py::test_a_command_that_cannot_be_executed_is_not_a_missing_one",
+    ),
+    "A missing working directory is not a missing command": (
+        "tests/test_runner.py::test_a_missing_working_directory_is_not_a_missing_command",
+    ),
+    "The deadline stops the child and ends the waiting": (
+        "tests/test_runner.py::test_the_deadline_stops_the_child_and_ends_the_waiting",
+        "tests/test_runner.py::test_the_deadline_beats_an_exit_the_runner_noticed_too_late",
+    ),
+    "A run that WE stopped carries no exit status": (
+        "tests/test_result.py::test_a_stopped_run_carries_no_return_code",
+    ),
+    "The cancel flag stops the run": (
+        "tests/test_runner.py::test_the_cancel_flag_stops_the_child",
+        "tests/test_supervision.py::test_the_policy_carries_no_command_and_no_cancel_flag",
+    ),
+    "The byte cap is a cap, and it says so": (
+        "tests/test_capture.py::test_the_pipe_keeps_at_most_its_cap",
+        "tests/test_result.py::test_the_cap_makes_the_output_a_prefix_and_names_the_reason",
+        "tests/test_runner.py::test_the_cap_stops_the_run_and_keeps_what_fits",
+    ),
+    "The capture that did not finish is a prefix and not a truncation": (
+        "tests/test_result.py::test_a_held_pipe_is_a_prefix_but_not_a_truncation",
+        "tests/test_runner.py::test_a_descendant_that_holds_the_pipe_leaves_the_capture_incomplete",
+    ),
+    "A failed pipe is not a cap and not a hang": (
+        "tests/test_result.py::test_a_failed_capture_is_a_prefix_and_not_a_truncation",
+        "tests/test_runner.py::test_a_read_error_is_not_a_cap",
+    ),
+    "The owned group is a group of its own, so one signal reaches the tree": (
+        "tests/test_runner.py::test_the_owned_group_takes_the_descendants_with_it",
+        "tests/test_backend.py::test_the_report_names_the_mechanism_each_strategy_uses",
+    ),
+    "The direct-child strategy never signals a group": (
+        "tests/test_backend.py::test_the_direct_child_strategy_never_signals_a_group",
+        "tests/test_runner.py::test_the_direct_child_strategy_never_signals_a_group",
+    ),
+    "The owned group takes the descendants with it": (
+        "tests/test_runner.py::test_the_owned_group_takes_the_descendant_that_held_the_pipe",
+        "tests/test_runner.py::test_the_owned_group_takes_the_descendant_that_closed_the_pipes",
+    ),
+    "A descendant that LEFT the group is not stopped: the group is not a containment": (
+        "tests/test_runner.py::test_the_escape_boundary_is_pinned",
+        "tests/test_runner.py::test_a_descendant_that_leaves_the_group_keeps_running",
+    ),
+    "No descriptor and no thread of the package outlives the run": (
+        "tests/test_runner.py::test_the_readers_are_all_gone_when_the_run_returns",
+        "tests/test_runner.py::test_the_run_leaves_no_thread_of_its_own_behind",
+    ),
+    "ONE thread owns every descriptor, and there is no reader thread": (
+        "tests/test_runner.py::test_the_run_leaves_no_thread_of_its_own_behind",
+        "tests/test_capture.py::test_the_drain_reads_pipes_and_never_the_writer",
+    ),
+    "Every ending goes through the one finalization path": (
+        "tests/test_runner.py::test_every_stop_goes_through_the_one_finalization_path",
+        "tests/test_runner.py::test_the_context_exit_goes_through_the_one_finalization_path",
+    ),
+    "A child that refused the signal is handed back and not lost": (
+        "tests/test_result.py::test_a_child_that_refused_the_signal_is_handed_back",
+        "tests/test_runner.py::test_the_direct_child_that_refused_the_signal_answers_at_the_deadline",
+        "tests/test_ownership.py::test_a_lost_ownership_is_never_signalled_again",
+    ),
+    "The leader is not reaped until the cleanup is done": (
+        "tests/test_runner.py::test_the_owned_group_is_signalled_while_it_is_still_ours",
+        "tests/test_runner.py::test_the_leader_is_never_polled_for_its_completion",
+    ),
+    "A lost ownership is not a stopped group": (
+        "tests/test_runner.py::test_a_lost_ownership_is_not_a_group_that_was_stopped",
+        "tests/test_ownership.py::test_a_lost_ownership_is_never_signalled_again",
+    ),
+    "The group is looked at twice, and stopped in between": (
+        "tests/test_runner.py::test_the_group_is_hard_stopped_between_the_two_looks",
+        "tests/test_backend.py::test_the_look_of_the_group_is_a_fresh_snapshot_every_time",
+    ),
+    "The cleanup is bounded: the answer comes, and it comes in time": (
+        "tests/test_budgets.py::test_the_cleanup_of_a_hostile_run_stays_inside_the_bound",
+        "tests/test_budgets.py::test_the_documented_bound_is_the_bound",
+    ),
+    "The stdin is the caller's, or empty, or the payload - never two of them": (
+        "tests/test_runner.py::test_the_child_inherits_the_callers_stdin",
+        "tests/test_runner.py::test_the_payload_reaches_the_child_on_stdin",
+        "tests/test_runner.py::test_a_child_without_a_payload_reads_the_empty_device",
+    ),
+    "The capabilities report says what the backend cannot do": (
+        "tests/test_backend.py::test_the_report_says_what_the_mechanism_cannot_do",
+        "tests/test_backend.py::test_the_report_names_the_limit_of_the_listing_only_where_it_is_one",
+    ),
+    "The result refuses the combinations that cannot come out of a run": (
+        "tests/test_result.py::test_an_exited_run_without_an_exit_status_is_refused",
+        "tests/test_result.py::test_a_stopped_run_with_an_exit_status_is_refused",
+        "tests/test_supervision.py::test_the_policy_is_immutable",
+    ),
+    "The outcome vocabulary is the consumer's own": (
+        "tests/test_result.py::test_the_outcomes_are_distinct_types",
+    ),
+    "The package is pinned, and it imports nothing but the standard library": (
+        "tests/test_packaging.py::test_the_version_is_pinned_and_immutable",
+        "tests/test_packaging.py::test_the_package_imports_nothing_but_the_standard_library",
+        "tests/test_packaging.py::test_the_package_does_not_import_a_consumer",
+    ),
+}
+
+EXPECTED_GAPS: dict[str, tuple[str, ...]] = {
+    "chatgpt-use": (
+        "A status that another reaper took is not invented",
+        "A missing working directory is not a missing command",
+        "A failed pipe is not a cap and not a hang",
+        "The direct-child strategy never signals a group",
+        "ONE thread owns every descriptor, and there is no reader thread",
+        "The leader is not reaped until the cleanup is done",
+        "A lost ownership is not a stopped group",
+        "The group is looked at twice, and stopped in between",
+        "The stdin is the caller's, or empty, or the payload - never two of them",
+        "The capabilities report says what the backend cannot do",
+        "The result refuses the combinations that cannot come out of a run",
+    ),
+    "agent-isolation": (
+        "The policy carries the deadline, the caps and the strategy, and nothing else",
+        "A status that another reaper took is not invented",
+        "A missing working directory is not a missing command",
+        "The cancel flag stops the run",
+        "The byte cap is a cap, and it says so",
+        "The capture that did not finish is a prefix and not a truncation",
+        "A failed pipe is not a cap and not a hang",
+        "The owned group is a group of its own, so one signal reaches the tree",
+        "The owned group takes the descendants with it",
+        "A descendant that LEFT the group is not stopped: the group is not a containment",
+        "No descriptor and no thread of the package outlives the run",
+        "ONE thread owns every descriptor, and there is no reader thread",
+        "The leader is not reaped until the cleanup is done",
+        "A lost ownership is not a stopped group",
+        "The group is looked at twice, and stopped in between",
+        "The cleanup is bounded: the answer comes, and it comes in time",
+        "The capabilities report says what the backend cannot do",
+        "The result refuses the combinations that cannot come out of a run",
+    ),
+}
 
 
 class MatrixError(Exception):
@@ -122,8 +268,13 @@ def _in_ci() -> bool:
     return os.environ.get("CI", "").strip().lower() in {"1", "true", "yes"}
 
 
-def _section(text: str, heading: str) -> str:
-    """The lines of one section, and not a line of the next one."""
+def _section_lines(text: str, heading: str) -> tuple[list[str], int]:
+    """The lines of one section, and the number of the first of them.
+
+    A section that is not there, or that is there twice, is an ERROR and
+    not an empty section: an empty section would turn a check into a
+    success that checked nothing.
+    """
     lines = text.splitlines()
     starts = [index for index, line in enumerate(lines) if line.strip() == heading]
     if len(starts) != 1:
@@ -131,47 +282,63 @@ def _section(text: str, heading: str) -> str:
     start = starts[0]
     for index in range(start + 1, len(lines)):
         if lines[index].startswith("## "):
-            return "\n".join(lines[start + 1 : index])
-    return "\n".join(lines[start + 1 :])
+            return lines[start + 1 : index], start + 2
+    return lines[start + 1 :], start + 2
 
 
-def _cells(line: str) -> list[str]:
+def _section(text: str, heading: str) -> str:
+    """The text of one section, and not a line of the next one."""
+    lines, _number = _section_lines(text, heading)
+    return "\n".join(lines)
+
+
+def _cells(line: str, number: int) -> list[str]:
     """The cells of one table row."""
     stripped = line.strip()
     if not stripped.startswith("|") or not stripped.endswith("|"):
-        raise MatrixError(f"a matrix row is not a row: {line}")
+        raise MatrixError(f"line {number}: a matrix row is not a row: {line}")
     return [cell.strip() for cell in stripped[1:-1].split("|")]
 
 
-def _rows(text: str) -> list[list[str]]:
-    """The contract rows of the matrix, and only of the matrix.
+def _rows_with_numbers(text: str) -> list[tuple[int, list[str]]]:
+    """The contract rows of the matrix, and the line of every one.
 
     A row that is malformed is REFUSED and not dropped: a row that is
-    dropped is a contract that nobody is watching.
+    dropped is a contract that nobody is watching. Every non-empty line
+    of the section is a row, and a line that is not a row is an error.
     """
-    section = _section(text, "## The matrix")
-    lines = [line for line in section.splitlines() if line.strip()]
-    if len(lines) < 3:
-        raise MatrixError("the matrix table has no rows")
-    header = _cells(lines[0])
+    lines, first = _section_lines(text, "## The matrix")
+    numbered = [(number, line) for number, line in enumerate(lines, start=first) if line.strip()]
+    if len(numbered) < 3:
+        raise MatrixError(f"line {first}: the matrix table has no rows")
+    header_number, header_line = numbered[0]
+    header = _cells(header_line, header_number)
     if header != list(HEADERS):
-        raise MatrixError(f"the matrix header is {header} and not {list(HEADERS)}")
-    separator = _cells(lines[1])
+        raise MatrixError(
+            f"line {header_number}: the matrix header is {header} and not {list(HEADERS)}"
+        )
+    separator_number, separator_line = numbered[1]
+    separator = _cells(separator_line, separator_number)
     if len(separator) != 4 or any(set(cell) != {"-"} for cell in separator):
-        raise MatrixError("the matrix table has no separator row")
+        raise MatrixError(f"line {separator_number}: the matrix table has no separator row")
     rows = []
-    for line in lines[2:]:
-        cells = _cells(line)
+    for number, line in numbered[2:]:
+        cells = _cells(line, number)
         if len(cells) != 4:
-            raise MatrixError(f"a matrix row has {len(cells)} cells and not four: {line}")
+            raise MatrixError(f"line {number}: a matrix row has {len(cells)} cells and not four")
         if not cells[0]:
-            raise MatrixError(f"a matrix row names no contract: {line}")
+            raise MatrixError(f"line {number}: a matrix row names no contract")
         if not cells[1]:
-            raise MatrixError(f"a matrix row names no proof: {line}")
-        rows.append(cells)
-    for row in rows:
+            raise MatrixError(f"line {number}: a matrix row names no proof")
+        rows.append((number, cells))
+    for _number, row in rows:
         _row_references(row)
     return rows
+
+
+def _rows(text: str) -> list[list[str]]:
+    """The cells of every contract row of the matrix."""
+    return [cells for _number, cells in _rows_with_numbers(text)]
 
 
 def _split(reference: str) -> tuple[str | None, str, str | None]:
@@ -256,26 +423,26 @@ def _defined_names(source: str) -> set[str]:
 
 def _gaps(text: str) -> dict[str, list[str]]:
     """The gaps of the document, per consumer, and every one of them once."""
-    section = _section(text, "## The gaps")
+    lines, first = _section_lines(text, "## The gaps")
     gaps: dict[str, list[str]] = {}
     consumer = None
-    for line in section.splitlines():
+    for number, line in enumerate(lines, start=first):
         stripped = line.strip()
         match = re.fullmatch(r"`([a-z0-9-]+)` checks no contract of:", stripped)
         if match:
             consumer = match.group(1)
             if consumer not in PINS:
-                raise MatrixError(f"the gaps name an unknown consumer: {consumer}")
+                raise MatrixError(f"line {number}: the gaps name an unknown consumer: {consumer}")
             if consumer in gaps:
-                raise MatrixError(f"the gaps have two {consumer} sections")
+                raise MatrixError(f"line {number}: the gaps have two {consumer} sections")
             gaps[consumer] = []
             continue
         if stripped.startswith("- ") and consumer is not None:
             entry = stripped[2:].strip()
             if not entry:
-                raise MatrixError(f"the {consumer} gaps have an empty one")
+                raise MatrixError(f"line {number}: the {consumer} gaps have an empty one")
             if entry in gaps[consumer]:
-                raise MatrixError(f"the {consumer} gap is twice: {entry}")
+                raise MatrixError(f"line {number}: the {consumer} gap is twice: {entry}")
             gaps[consumer].append(entry)
     for repo in PINS:
         if repo not in gaps:
@@ -283,7 +450,7 @@ def _gaps(text: str) -> dict[str, list[str]]:
     return gaps
 
 
-def _expected_gaps(rows: list[list[str]]) -> dict[str, list[str]]:
+def _gaps_of_the_matrix(rows: list[list[str]]) -> dict[str, list[str]]:
     """The gaps the matrix itself says, read out of its rows."""
     expected: dict[str, list[str]] = {repo: [] for repo in PINS}
     for contract, _proof, chatgpt_use, agent_isolation in rows:
@@ -294,16 +461,41 @@ def _expected_gaps(rows: list[list[str]]) -> dict[str, list[str]]:
 
 
 def _check_gaps(text: str, rows: list[list[str]]) -> None:
-    """The gaps of the document ARE the gaps of the matrix, and not a second
-    opinion about them."""
+    """The gaps of the document ARE the expected gaps and ARE the gaps of
+    the matrix. Three lists, one truth: an extra entry, a missing entry,
+    an entry twice and a missing section are all errors."""
     actual = _gaps(text)
-    expected = _expected_gaps(rows)
+    of_the_matrix = _gaps_of_the_matrix(rows)
     for repo in PINS:
-        if sorted(actual[repo]) != sorted(expected[repo]):
+        expected = sorted(EXPECTED_GAPS[repo])
+        if sorted(actual[repo]) != expected:
             raise MatrixError(
-                f"the {repo} gaps are not the gaps of the matrix: "
-                f"{sorted(actual[repo])} and not {sorted(expected[repo])}"
+                f"the {repo} gaps are not the expected ones: "
+                f"{sorted(actual[repo])} and not {expected}"
             )
+        if sorted(of_the_matrix[repo]) != expected:
+            raise MatrixError(
+                f"the gaps of the matrix and the expected gaps of {repo} differ: "
+                f"{sorted(of_the_matrix[repo])} and not {expected}"
+            )
+
+
+def _check_contract_tests(text: str) -> None:
+    """Every contract test that was chosen is named in the row of its
+    contract, and the error says which one and where."""
+    rows = _rows_with_numbers(text)
+    by_contract = {cells[0]: (number, cells) for number, cells in rows}
+    for contract, wanted in CONTRACT_TESTS.items():
+        if contract not in by_contract:
+            raise MatrixError(f"the matrix has no row for the contract {contract}")
+        number, cells = by_contract[contract]
+        named = set(_cell_references(cells[1], None))
+        for reference in wanted:
+            if reference not in named:
+                raise MatrixError(
+                    f"line {number}: the row of {contract} does not name the contract test "
+                    f"{reference}"
+                )
 
 
 def _url(repo: str, path: str) -> str:
@@ -313,11 +505,13 @@ def _url(repo: str, path: str) -> str:
 
 
 def _fetch(url: str, timeout: float) -> str:
-    """One fetch.
+    """One fetch, and the CLASSIFICATION of what came back.
 
     An HTTP answer that says NO is an HttpStatusError and is NOT a network
     that was not there: 404 and 410 are answers, and the answer is that the
-    file is not there at that commit.
+    file is not there at that commit. Everything else that is a
+    connection or an availability failure is a NetworkUnavailable, and
+    only that one is tried again.
     """
     try:
         with urllib.request.urlopen(url, timeout=timeout) as response:
@@ -339,7 +533,8 @@ def _consumer_sources(
 
     A TRANSIENT failure is tried again and a timeout is a network that was
     not there; an HTTP answer that says NO is neither and is not tried
-    again.
+    again. There is no other commit to fall back to: a file that is not
+    there at the pinned commit is not there, and that is a failure.
     """
     deadline = now() + BUDGET
     sources: dict[str, str] = {}
@@ -460,6 +655,11 @@ def _library_reference(name: str = "test_a_contract_is_proved") -> str:
     return "`tests/test_command.py::" + name + "`"
 
 
+def _consumer_reference(repo: str, name: str) -> str:
+    path = "tests/python/test_process_kit.py" if repo == "chatgpt-use" else "tests/test_proc.py"
+    return f"`{repo}:{path}::{name}`"
+
+
 def test_the_matrix_has_a_row_for_every_contract_area() -> None:
     rows = _rows(_document())
 
@@ -476,7 +676,8 @@ def test_the_matrix_keeps_every_contract_it_had() -> None:
     gone is a contract nobody is watching."""
     rows = _rows(_document())
 
-    assert [row[0] for row in rows] == list(CONTRACTS)
+    assert [row[0] for row in rows] == list(CONTRACT_TESTS)
+    assert len(CONTRACT_TESTS) == 30
 
 
 def test_a_malformed_row_is_refused() -> None:
@@ -529,12 +730,55 @@ def test_a_matrix_without_a_separator_is_refused() -> None:
         _rows(broken)
 
 
+def test_a_broken_separator_is_refused() -> None:
+    text = _document_with([["A contract", "a proof", "-", "-"]])
+    broken = text.replace("|---|---|---|---|", "|---|---|---|--|")
+
+    with pytest.raises(MatrixError):
+        _rows(broken)
+
+
 def test_a_row_that_is_not_a_row_is_refused() -> None:
     text = _document_with([["A contract", "a proof", "-", "-"]])
     broken = text.replace("| A contract | a proof | - | - |", "A contract, a proof, -, -")
 
     with pytest.raises(MatrixError):
         _rows(broken)
+
+
+def test_the_error_names_the_line_of_the_broken_row() -> None:
+    text = _document_with([["A contract", "a proof", "-", "-"]])
+    broken = text.replace("| A contract | a proof | - | - |", "| A contract | a proof | - |")
+
+    with pytest.raises(MatrixError) as failure:
+        _rows(broken)
+
+    assert "line 14" in str(failure.value), failure.value
+
+
+def test_a_table_of_another_section_is_not_a_row_of_the_matrix() -> None:
+    """The pinned table has rows too, and they are not contracts."""
+    text = _document_with([["A contract", _library_reference(), "-", "-"]])
+
+    rows = _rows(text)
+
+    assert len(rows) == 1, rows
+
+
+def test_a_matrix_without_a_section_is_refused() -> None:
+    text = _document_with([["A contract", "a proof", "-", "-"]])
+    broken = text.replace("## The matrix", "## The maps")
+
+    with pytest.raises(MatrixError):
+        _rows(broken)
+
+
+def test_two_matrix_sections_are_refused() -> None:
+    text = _document_with([["A contract", "a proof", "-", "-"]])
+    doubled = text.replace("## The gaps", "## The matrix" + NL + NL + "## The gaps")
+
+    with pytest.raises(MatrixError):
+        _rows(doubled)
 
 
 def test_a_duplicate_reference_in_a_cell_is_refused() -> None:
@@ -624,8 +868,8 @@ def test_every_library_name_in_the_matrix_exists_here() -> None:
         assert name in _defined_names(source), reference
 
 
-def test_every_contract_file_of_the_library_is_in_the_matrix() -> None:
-    """A contract the library proves and the matrix does not name is a
+def test_every_contract_area_of_the_library_is_in_the_matrix() -> None:
+    """A contract area the library proves and the matrix does not name is a
     contract nobody is watching: the matrix has to grow with the suite.
 
     The FILE is named and not every test in it: a file holds the contract
@@ -638,6 +882,32 @@ def test_every_contract_file_of_the_library_is_in_the_matrix() -> None:
         if path.name == Path(__file__).name:
             continue
         assert f"tests/{path.name}" in named, path.name
+
+
+def test_every_contract_test_is_named_in_the_row_of_its_contract() -> None:
+    """The contract tests that were chosen are in the matrix, and in the
+    row of the contract they belong to."""
+    _check_contract_tests(_document())
+
+
+def test_a_contract_test_the_row_does_not_name_is_refused() -> None:
+    contract, wanted = next(iter(CONTRACT_TESTS.items()))
+    reference = wanted[0]
+    text = _document().replace(f"`{reference}`, ", "", 1)
+
+    with pytest.raises(MatrixError) as failure:
+        _check_contract_tests(text)
+
+    assert contract in str(failure.value), failure.value
+    assert reference in str(failure.value), failure.value
+
+
+def test_every_contract_test_exists_in_the_library() -> None:
+    for contract, wanted in CONTRACT_TESTS.items():
+        for reference in wanted:
+            path, _, name = reference.partition("::")
+            source = (ROOT / path).read_text(encoding="utf-8")
+            assert name in _defined_names(source), f"{contract}: {reference}"
 
 
 def test_the_matrix_pins_the_commits_it_was_written_against() -> None:
@@ -655,6 +925,45 @@ def test_the_pins_are_commits_and_not_branches() -> None:
         assert COMMIT.match(commit), commit
         assert commit in _url(repo, "tests/test_process_kit.py")
         assert "main" not in _url(repo, "tests/test_process_kit.py")
+
+
+def test_the_consumer_source_is_fetched_from_the_pinned_commit() -> None:
+    """The file is asked for at the pinned SHA, and at nothing else."""
+    asked = []
+
+    def fetch(url: str, timeout: float) -> str:
+        asked.append(url)
+        return "def test_a():\n    pass\n"
+
+    sources = _consumer_sources(
+        "chatgpt-use",
+        {"tests/python/test_process_kit.py"},
+        fetch=fetch,
+        sleep=lambda seconds: None,
+    )
+
+    assert asked == [
+        "https://raw.githubusercontent.com/gazon1/chatgpt-use/"
+        + PINS["chatgpt-use"]
+        + "/tests/python/test_process_kit.py"
+    ], asked
+    assert sources["tests/python/test_process_kit.py"]
+
+
+def test_a_missing_consumer_file_is_not_fetched_from_another_commit() -> None:
+    """A 404 at the pinned commit is not an invitation to try another one."""
+    asked = []
+
+    def fetch(url: str, timeout: float) -> str:
+        asked.append(url)
+        raise _http_error(404)
+
+    with pytest.raises(HttpStatusError):
+        _consumer_sources("chatgpt-use", {"tests/python/test_process_kit.py"}, fetch=fetch)
+
+    assert len(asked) == 1, asked
+    assert PINS["chatgpt-use"] in asked[0], asked
+    assert "main" not in asked[0], asked
 
 
 def test_every_consumer_name_in_the_matrix_exists_at_the_pinned_commit() -> None:
@@ -681,6 +990,14 @@ def test_a_missing_gap_is_refused() -> None:
         [["A contract", _library_reference(), "-", "-"]],
         {"chatgpt-use": []},
     )
+
+    with pytest.raises(MatrixError):
+        _check_gaps(text, _rows(text))
+
+
+def test_a_gap_of_a_contract_that_is_checked_is_refused() -> None:
+    rows = [["A contract", _library_reference(), _consumer_reference("chatgpt-use", "t"), "-"]]
+    text = _document_with(rows, {"chatgpt-use": ["A contract"]})
 
     with pytest.raises(MatrixError):
         _check_gaps(text, _rows(text))
@@ -716,6 +1033,15 @@ def test_a_gap_section_without_a_consumer_is_refused() -> None:
         _gaps(without)
 
 
+def test_a_gaps_section_that_is_not_there_is_refused() -> None:
+    """A section that is not there is an error and not an empty list of
+    gaps that is equal to an empty expected list."""
+    text = _document().replace("## The gaps", "## The holes")
+
+    with pytest.raises(MatrixError):
+        _gaps(text)
+
+
 def test_an_http_404_is_a_failure_and_not_a_skip() -> None:
     rows = _rows(_document())
 
@@ -735,6 +1061,7 @@ def test_an_http_410_is_a_failure_and_not_a_skip() -> None:
 
 
 def test_an_http_answer_is_not_tried_again() -> None:
+    """An answer that says NO is an answer, and it is not tried again."""
     attempts = []
 
     def fetch(url: str, timeout: float) -> str:
@@ -768,7 +1095,11 @@ def test_a_transient_network_failure_is_tried_again() -> None:
 
 
 def test_a_transient_failure_that_stays_is_a_network_that_is_not_there() -> None:
+    """The retries are bounded, and a failure that stays is a failure."""
+    attempts = []
+
     def fetch(url: str, timeout: float) -> str:
+        attempts.append(url)
         raise NetworkUnavailable("the network is not there")
 
     with pytest.raises(NetworkUnavailable):
@@ -778,6 +1109,8 @@ def test_a_transient_failure_that_stays_is_a_network_that_is_not_there() -> None
             fetch=fetch,
             sleep=lambda seconds: None,
         )
+
+    assert len(attempts) == ATTEMPTS, attempts
 
 
 def test_a_timeout_is_a_network_that_is_not_there() -> None:
@@ -828,6 +1161,19 @@ def test_the_consumer_check_skips_locally_when_the_sources_are_not_there() -> No
         )
 
 
+def test_the_retries_that_give_up_fail_in_ci() -> None:
+    """The retries that give up are a failure in CI and a skip at home."""
+    rows = _rows(_document())
+
+    def fetch(url: str, timeout: float) -> str:
+        raise NetworkUnavailable("the network is not there")
+
+    with pytest.raises(pytest.fail.Exception):
+        _consumer_check(rows, fetch=fetch, ci=True, sleep=lambda seconds: None)
+    with pytest.raises(pytest.skip.Exception):
+        _consumer_check(rows, fetch=fetch, ci=False, sleep=lambda seconds: None)
+
+
 def test_the_environment_says_that_ci_is_ci(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("CI", raising=False)
     assert not _in_ci()
@@ -839,10 +1185,22 @@ def test_the_environment_says_that_ci_is_ci(monkeypatch: pytest.MonkeyPatch) -> 
     assert not _in_ci()
 
 
-def test_the_differences_section_has_no_malformed_fragment() -> None:
-    """The differences section is prose: a fragment of the script that
+def test_the_document_has_no_malformed_fragment() -> None:
+    """The document is prose and tables: a fragment of the script that
     wrote it is a fragment of a script and not a difference."""
     text = _document()
 
     assert '" + BT + "' not in text
-    assert "## The differences" in text
+    assert '"+BT+"' not in text
+    assert "BT +" not in text
+    assert "+ BT" not in text
+
+
+def test_the_differences_section_is_readable() -> None:
+    """The names of the consumers, the files and the references of the
+    section are readable: they are code spans and not fragments."""
+    section = _section(_document(), "## The differences")
+
+    assert "`chatgpt-use`" in section
+    assert "`agent-isolation`" in section
+    assert "agent-isolation:tests/test_proc.py::" in section

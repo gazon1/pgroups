@@ -81,11 +81,14 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   contract has to reach them as a broken test and not as a surprise. The map
   is CHECKED by `tests/test_contract_matrix.py`: a library test that was
   renamed, or a consumer test that is not there at the pinned commit, fails
-  the suite of this package. The checker is STRICT: a malformed row, a
-  reference that is twice in one cell, a gap list that is not the gap list
-  of the table and a consumer file that answers 404 or 410 at the pinned
-  commit all FAIL. A network that is not there at all is a skip on a
-  developer's own machine and a FAILURE in CI, and the two are told apart.
+  the suite of this package. The checker is STRICT: a malformed row, a row
+  with the wrong number of cells, a wrong header, a reference that is twice
+  in one cell, a reference of the wrong consumer, a gap list that is not the
+  gap list of the table and a consumer file that answers 404 or 410 at the
+  pinned commit all FAIL, and a broken row is refused and not dropped. A
+  network that is not there at all is a skip on a developer's own machine and
+  a FAILURE in CI, and the two are told apart. The seven rules of the gate
+  are written out in `docs/contract-matrix.md` under "The invariants".
   What the check proves is that a name EXISTS and not that it MEANS what the
   row says. Nothing in `src/process_kit` changed.
 
