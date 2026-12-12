@@ -48,6 +48,23 @@ commit. `tests/test_contract_matrix.py` checks every name of this table: a
 library name that does not exist fails the library's own suite, and a
 consumer name that does not exist at the pinned commit fails it too.
 
+The checker is STRICT, and it fails where it cannot answer. A row that is
+malformed is refused and not dropped, a reference that is twice in one cell
+is refused, a gap list that is not the gap list of the table is refused, and
+a reference that names a test that does not exist is refused. The consumer
+files are fetched from the PINNED commit and never from a branch: an HTTP
+answer that says NO - a 404, a 410 - is a FAILURE, because the commit is
+pinned and a file that is not there at that commit is not there. A network
+that is not there at all is a skip on a developer's own machine, where the
+map is not wrong, and a FAILURE in CI, where a gate that cannot check is not
+a gate. The two are told apart, and only the second one is a red run.
+
+WHAT THE CHECK DOES NOT PROVE: it proves that a name EXISTS, and not that
+the name MEANS what the row says it means. A test that exists may check
+something else than the contract of the row that names it, and no name in a
+file proves that it does. The matrix says which test belongs to which
+contract, and a human reads the two.
+
 ## The matrix
 
 | The contract | The library's own proof | `chatgpt-use` | `agent-isolation` |
@@ -140,21 +157,23 @@ check on purpose and answer in two ways, and both answers are named, so that
 a port that changes one of them is a port that breaks a promise.
 
 - THE TREE. The library's owned group takes the descendants with it.
-  " + BT + "chatgpt-use" + BT + "'s shell facade kills the tree too, and
-  " + BT + "agent-isolation" + BT + " does NOT: it stops the direct child and
-  the tree lives on, which is what its own contract says - " + BT + "agent-isolation:tests/test_proc.py::test_a_timeout_leaves_the_processes_that_command_spawned" + BT + ".
+  `chatgpt-use`'s shell facade kills the tree too, and
+  `agent-isolation` does NOT: it stops the direct child and
+  the tree lives on, which is what its own contract says -
+  `agent-isolation:tests/test_proc.py::test_a_timeout_leaves_the_processes_that_command_spawned`.
 - THE THREADS. The library has ONE thread and it owns every descriptor.
-  " + BT + "chatgpt-use" + BT + " drains every pipe on its own thread - " + BT + "chatgpt-use:tests/python/test_process_output.py::test_the_reader_closes_the_pipe_it_read" + BT + " -
+  `chatgpt-use` drains every pipe on its own thread -
+  `chatgpt-use:tests/python/test_process_output.py::test_the_reader_closes_the_pipe_it_read` -
   and that is its own promise, not a mistake to be fixed here.
 - THE CAP. The library caps the bytes it reads while it reads them.
-  " + BT + "agent-isolation" + BT + "'s own capture is uncapped and reads to
+  `agent-isolation`'s own capture is uncapped and reads to
   the end, and a port that caps it would change a promise it never made.
-- THE OUTPUT OF A TIMEOUT. " + BT + "agent-isolation" + BT + " answers a
+- THE OUTPUT OF A TIMEOUT. `agent-isolation` answers a
   timeout with 124 and NO captured output. The library's partial bytes must
   not turn that into one: the consumer maps the outcome and keeps its own
   promise.
-- THE STRATEGY. " + BT + "agent-isolation" + BT + " keeps the direct child -
-  " + BT + "agent-isolation:tests/test_process_kit.py::test_the_direct_child_is_a_plain_child_and_not_a_group_of_its_own" + BT + " -
+- THE STRATEGY. `agent-isolation` keeps the direct child -
+  `agent-isolation:tests/test_process_kit.py::test_the_direct_child_is_a_plain_child_and_not_a_group_of_its_own` -
   and a port that turned it into a group kill would reach more processes than
   the consumer ever promised to stop.
 

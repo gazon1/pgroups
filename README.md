@@ -820,9 +820,20 @@ consumer checks nothing about it yet.
 The map is CHECKED, not written and forgotten: `tests/test_contract_matrix.py`
 reads it, and a name in it that does not exist - a library test that was
 renamed, or a consumer test that is not there at the pinned commit - fails
-the library's own suite. A change to a contract therefore shows up as a
-broken test, in the library and in the consumer it belongs to, and not as a
-surprise in a consumer nobody connected to the change.
+the library's own suite. A malformed row, a reference that is twice in one
+cell and a gap list that is not the gap list of the table fail it too. A
+change to a contract therefore shows up as a broken test, in the library and
+in the consumer it belongs to, and not as a surprise in a consumer nobody
+connected to the change.
+
+The consumer half of the check needs the network, and the two kinds of
+"no answer" are told apart. An HTTP answer that says NO - a 404, a 410 - is
+a FAILURE: the commit is pinned, and a file that is not there at that commit
+is not there. A network that is not there at all is a skip on a developer's
+own machine, where the map is not wrong, and a FAILURE in CI, where a gate
+that cannot check is not a gate. What the check proves is that a name
+EXISTS, and not that the name MEANS what the row says: the matrix says which
+test belongs to which contract, and a human reads the two.
 
 ## The experiments
 
