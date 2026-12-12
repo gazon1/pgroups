@@ -77,9 +77,10 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   to the test in `chatgpt-use` and in `agent-isolation` that checks the same
   promise - and it names the gaps, where a consumer checks nothing about a
   contract yet. Both consumers pin a RELEASED wheel of this package and
-  check the library against the mechanics they already run, so a change to a
-  contract has to reach them as a broken test and not as a surprise. The map
-  is CHECKED by `tests/test_contract_matrix.py`: a library test that was
+  check the library against the mechanics they already run, so a change made
+  here reaches a consumer when it is released and the consumer bumps its
+  pin, and not before. The map is CHECKED by
+  `tests/test_contract_matrix.py`: a library test that was
   renamed, or a consumer test that is not there at the pinned commit, fails
   the suite of this package. The checker is STRICT: a malformed row, a row
   with the wrong number of cells, a wrong header, a reference that is twice
@@ -87,17 +88,27 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   FILE and not a test, a cell that carries text around its references, a gap
   list that is not the gap list of the table and a consumer file that answers
   404 or 410 at the pinned commit all FAIL, and a broken row is refused and
-  not dropped. A reference names ONE test that pytest collects: a function of
-  the module or a method of a class pytest collects, and not a nested
-  function and not a name that only looks like a test. A network that is not
-  there at all is a skip on a developer's own machine and a FAILURE in CI,
-  and the two are told apart from a PERMANENT answer and from a TEMPORARY
-  one: a 404 and a 410 fail at once, and a 429 and a 5xx are tried again a
-  bounded number of times, and the wait may not carry the work past the
-  budget. The nine rules of the gate are written out in
+  not dropped. A reference names ONE test under the naming convention of the
+  two repositories: a function of the module or a method of a class pytest
+  collects, and not a nested function and not a name that only looks like a
+  test. The settings of the collection of each consumer are read at its
+  pinned commit, so the names of the map are names that consumer collects.
+  A network that is not there at all is a skip on a developer's own machine
+  and a FAILURE in CI, and the two are told apart from a PERMANENT answer
+  and from a TEMPORARY one: a 404 and a 410 fail at once, and a 408, a 429
+  and a 5xx are tried again a bounded number of times. The `Retry-After`
+  header is read in both of its forms - a number of seconds and a date - and
+  a wait may not carry the work past the budget of the WHOLE check, which the
+  two consumers SHARE. A TLS failure is not a network that is not there and
+  is never a skip, and an error the checker does not know is a failure too.
+  The nine rules of the gate are written out in
   `docs/contract-matrix.md` under "The invariants".
   What the check proves is that a name EXISTS and not that it MEANS what the
-  row says. Nothing in `src/process_kit` changed.
+  row says, nor that the test runs this library. The map is an INVENTORY of
+  the contracts and their proofs, and it is not yet a cross-repository
+  compatibility gate: the enforcement across the repositories is the work
+  of `chatgpt-use` #85 and `agent-isolation` #86, and this map is the
+  inventory they are built on. Nothing in `src/process_kit` changed.
 
 ## [0.3.0] - 2026-12-11
 

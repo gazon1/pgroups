@@ -823,16 +823,28 @@ renamed, or a consumer test that is not there at the pinned commit - fails
 the library's own suite. A malformed row, a reference that is twice in one
 cell, a reference that names a file and not a test, a cell that carries text
 around its references and a gap list that is not the gap list of the table
-fail it too. A change to a contract therefore shows up as a broken test, in
-the library and in the consumer it belongs to, and not as a surprise in a
-consumer nobody connected to the change.
+fail it too.
+
+WHAT THE MAP IS NOT YET: a cross-repository compatibility gate. Both
+consumers pin a RELEASED wheel of this package, so a change made here
+reaches a consumer when it is released and the consumer bumps its pin, and
+not before - the consumer's own test runs against the wheel it pins. The
+checker proves that the promises and the proofs of the map are still there;
+it does not run a consumer's test against this branch, and a name that
+exists proves neither what the test means nor that the test runs this
+library. The ENFORCEMENT - the wiring that makes a change here arrive in a
+consumer as a broken test - is `chatgpt-use` #85 and `agent-isolation` #86,
+and this map is the inventory they are built on: it keeps every promise,
+every proof and every gap from going stale.
 
 The gate has nine rules - the pinned commit and nothing else, fail closed in
 CI, an explicit offline skip for a developer and never for a wrong answer,
-bounded network work, a complete matrix, a reference that names a test
-pytest collects, exact gaps, no claim of semantic equivalence and no runtime
-coupling - and they are written out one by one in
-`docs/contract-matrix.md` under "The invariants".
+a TLS failure or an error the checker does not know, bounded network work
+under ONE budget for the two consumers, a complete matrix, a reference that
+names a test under the naming convention of the two repositories, exact
+gaps, no claim of semantic equivalence and no runtime coupling - and they
+are written out one by one in `docs/contract-matrix.md` under "The
+invariants".
 
 ## The experiments
 

@@ -16,20 +16,30 @@ THE RULES OF THIS GATE, in one place:
    FAILURE.
 3. OFFLINE DEVELOPER WORKFLOW. On a developer's own machine a network that
    is not there is an explicit SKIP. The skip may not hide an HTTP
-   answer, a wrong SHA or a file that is not there.
+   answer, a wrong SHA or a file that is not there, and it may not hide a
+   TLS that is not right or an error this checker does not know.
 4. BOUNDED NETWORK WORK. The number of requests, the timeout of one
-   request, the number of retries and the total budget are all bounded.
-   A wait may not carry the work past the budget.
+   request, the number of retries and ONE budget for the whole check are
+   all bounded, and the two consumers share that budget. A wait may not
+   carry the work past the budget. The budget bounds the WAITING, and not
+   the clock of the machine: a request that is already running is not cut
+   short, and the budget stops the next one.
 5. MATRIX COMPLETENESS. Every row of the matrix is a valid row of four
    cells, every contract area of the library is named, and every contract
    test that was chosen is named in the row of its contract.
-6. TEST EXISTENCE. A reference names ONE test that pytest would collect,
-   and not a file, and not a function that pytest does not collect.
+6. TEST EXISTENCE. A reference names ONE test under the naming convention
+   of the two repositories: a function of the module whose name starts
+   with `test_`, or a method of a class whose name starts with `Test` and
+   that pytest does not collect as a class, and not a file, and not a name
+   of a function inside a function. This is the convention and not a
+   simulation of pytest, and the settings of the collection of each
+   consumer are read at its pinned commit.
 7. GAP ACCURACY. The gaps are an exact list, and not a list that may
    carry anything else.
 8. NO SEMANTIC OVERCLAIM. The matrix says where a contract is written
    down and what checks it. It does not prove that two consumers mean the
-   same thing by it.
+   same thing by it, and it does not prove that the test it names runs this
+   library at all.
 9. NO RUNTIME COUPLING. This gate is documentation and tests. It changes
    no runtime API, no supervisor behaviour and no process ownership.
 
@@ -37,15 +47,25 @@ WHAT IS CHECKED AND WHAT IS NOT: the EXISTENCE of a test is checked, and
 the MEANING of a test is not. A test that exists may check something else
 than the contract of the row that names it, and no name in a file proves
 that it does. The matrix says which test belongs to which contract, and a
-human reads the two.
+human reads the two. And the matrix is an INVENTORY and not yet a
+cross-repository compatibility gate: the consumers pin a RELEASED wheel,
+so a change made here reaches a consumer when it is released and the
+consumer bumps its pin. The enforcement is the work of `chatgpt-use` #85
+and `agent-isolation` #86.
 """
 
 from __future__ import annotations
 
 import ast
+import datetime
+import email.utils
+import fnmatch
 import os
 import re
+import socket
+import ssl
 import time
+import tomllib
 import urllib.error
 import urllib.request
 from email.message import Message
@@ -79,6 +99,32 @@ HEADERS = (
 )
 
 COMMIT = re.compile(r"^[0-9a-f]{40}$")
+
+# The CONVENTION of the names of tests, and not a simulation of pytest:
+# a function of a module is a test when its name starts with `test_`, and
+# a method of a class is a test when the name of the class starts with
+# `Test`. pytest's own default prefix is `test`, and the convention of
+# this repository and of the two consumers is the stricter `test_`, so a
+# name the checker accepts is a name pytest collects under the default
+# settings - and a name it refuses may still be collected by pytest.
+TEST_FUNCTION_PREFIX = "test_"
+TEST_CLASS_PREFIX = "Test"
+TEST_FILE_PATTERN = "test_*.py"
+
+# How pytest collects tests when a repository says nothing about it. A
+# consumer that says nothing is a consumer that collects the way pytest
+# does, and the checker has to know that the names of the matrix are
+# names under THESE rules.
+PYTEST_DEFAULTS: dict[str, list[str]] = {
+    "python_files": ["test_*.py"],
+    "python_classes": ["Test"],
+    "python_functions": ["test*"],
+}
+
+# The file that says how a consumer collects its tests, read at the pinned
+# commit: the checker has to know that the names of the matrix are names
+# that consumer collects.
+PYPROJECT = "pyproject.toml"
 
 # The contract tests that were chosen, and the gaps that were measured.
 # They are here and not in the document, because the document is the map
@@ -281,6 +327,17 @@ class NetworkUnavailable(ConsumerSourceError):
     """There was no network to ask."""
 
 
+class TlsError(ConsumerSourceError):
+    """The TLS of this machine is not right: a certificate that is not
+    trusted, a handshake that does not happen. NOT a network that is not
+    there, and never a skip."""
+
+
+class UnknownSourceError(ConsumerSourceError):
+    """Something failed that this checker does not know. A failure, and
+    never a skip: a gate that does not know what happened may not skip."""
+
+
 def _in_ci() -> bool:
     """Whether this run is a gate and not a developer's machine."""
     return os.environ.get("CI", "").strip().lower() in {"1", "true", "yes"}
@@ -441,15 +498,21 @@ def _row_references(
 
 
 def _collectible_tests(source: str) -> set[str]:
-    """The tests of a source that PYTEST would collect.
+    """The names of the tests of a source that follow the CONVENTION.
 
-    pytest collects a module level function whose name starts with
-    `test_`, and a method whose name starts with `test_` in a class
-    whose name starts with `Test` and that has no `__init__`. A
-    function inside a function is not a test, and a method of a class
-    that pytest does not collect is not a test either. The names are
-    read with the PARSER and not with a regular expression, and no code
-    of the source is run.
+    The convention is the one of this repository and of the two
+    consumers: a function of a module whose name starts with `test_`,
+    and a method whose name starts with `test_` in a class whose name
+    starts with `Test` and that pytest does not collect as a class - a
+    class with `__init__`, with `__new__` or with `__test__ = False` is
+    not one. A function inside a function is not a test, and a method of
+    a class that does not follow the convention is not a test either.
+
+    This is NOT a simulation of pytest, and it does not claim to be: a
+    plugin, a hook or a setting of the repository may collect more or
+    less than this. It is the STRUCTURE of the names, read with the
+    PARSER of Python and not with a regular expression, and no code of
+    the source is run.
     """
     try:
         tree = ast.parse(source)
@@ -458,23 +521,40 @@ def _collectible_tests(source: str) -> set[str]:
     names: set[str] = set()
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if node.name.startswith("test_"):
+            if node.name.startswith(TEST_FUNCTION_PREFIX):
                 names.add(node.name)
         elif isinstance(node, ast.ClassDef):
-            if not node.name.startswith("Test"):
+            if not node.name.startswith(TEST_CLASS_PREFIX):
                 continue
-            if any(
-                isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
-                and child.name == "__init__"
-                for child in node.body
-            ):
+            if _class_is_not_collected(node):
                 continue
             for child in node.body:
                 if isinstance(
                     child, (ast.FunctionDef, ast.AsyncFunctionDef)
-                ) and child.name.startswith("test_"):
+                ) and child.name.startswith(TEST_FUNCTION_PREFIX):
                     names.add(f"{node.name}::{child.name}")
     return names
+
+
+def _class_is_not_collected(node: ast.ClassDef) -> bool:
+    """Whether pytest would NOT collect this class as a test class.
+
+    A class with `__init__` or with `__new__` is not one pytest
+    collects, and a class that says `__test__ = False` says so itself.
+    """
+    for child in node.body:
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name in {
+            "__init__",
+            "__new__",
+        }:
+            return True
+        if isinstance(child, ast.Assign):
+            for target in child.targets:
+                if isinstance(target, ast.Name) and target.id == "__test__":
+                    value = child.value
+                    if isinstance(value, ast.Constant) and value.value is False:
+                        return True
+    return False
 
 
 def _gaps(text: str) -> dict[str, list[str]]:
@@ -555,13 +635,19 @@ def _check_contract_tests(text: str) -> None:
 
 
 def _check_library_tests(rows: list[list[str]]) -> None:
-    """Every library name of the matrix is a test that pytest collects."""
+    """Every library name of the matrix is a test of THIS repository,
+    under the naming convention and under the settings this repository
+    collects its own tests with."""
     library, _consumers = _all_references(rows)
+    settings = _collection_settings((ROOT / PYPROJECT).read_text(encoding="utf-8"))
+    paths = {reference.partition("::")[0] for reference in library}
+    names = {reference.partition("::")[2] for reference in library}
+    _check_collection_settings("this repository", settings, paths, names)
     for reference in library:
         path, _, name = reference.partition("::")
         source = (ROOT / path).read_text(encoding="utf-8")
         if name not in _collectible_tests(source):
-            raise MatrixError(f"{path}: {name} is not a test that pytest collects")
+            raise MatrixError(f"{path}: {name} is not a test under the naming convention")
 
 
 def _url(repo: str, path: str) -> str:
@@ -571,13 +657,25 @@ def _url(repo: str, path: str) -> str:
 
 
 def _is_transient_status(code: int) -> bool:
-    """429 is a rate limit and 5xx is a service that is not up: both are
-    worth another try. Every other code is the answer."""
-    return code == 429 or 500 <= code < 600
+    """408 is a server that ran out of time, 429 is a rate limit and 5xx
+    is a service that is not up: all three are worth another try. Every
+    other code is the answer."""
+    return code in (408, 429) or 500 <= code < 600
 
 
-def _retry_after(error: urllib.error.HTTPError) -> float | None:
-    """The seconds the server asks for, when it says them in seconds."""
+def _utcnow() -> datetime.datetime:
+    """The wall clock of this machine, in UTC."""
+    return datetime.datetime.now(datetime.UTC)
+
+
+def _retry_after(error: urllib.error.HTTPError, wall=_utcnow) -> float | None:
+    """The seconds the server asks for, in EITHER of the two forms the
+    header may take: a number of seconds, or a date.
+
+    A date that has passed is a wait of zero and not an error, and a value
+    that is neither a number nor a date is no hint at all. The clock is
+    INJECTED, so a test does not wait for a date to pass.
+    """
     headers = error.headers
     if headers is None:
         return None
@@ -585,34 +683,68 @@ def _retry_after(error: urllib.error.HTTPError) -> float | None:
     if value is None:
         return None
     try:
-        seconds = float(value.strip())
-    except (AttributeError, TypeError, ValueError):
+        text = value.strip()
+    except AttributeError:
         return None
-    return seconds if seconds >= 0 else None
+    try:
+        seconds = float(text)
+    except (TypeError, ValueError):
+        pass
+    else:
+        return seconds if seconds >= 0 else None
+    try:
+        when = email.utils.parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if when is None:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=datetime.UTC)
+    return max(0.0, (when - wall()).total_seconds())
 
 
-def _classify_http(url: str, error: urllib.error.HTTPError) -> ConsumerSourceError:
+def _classify_http(url: str, error: urllib.error.HTTPError, wall=_utcnow) -> ConsumerSourceError:
     """An HTTP answer is either the answer, or an invitation to come back."""
     if _is_transient_status(error.code):
-        return TransientHttpError(url, error.code, _retry_after(error))
+        return TransientHttpError(url, error.code, _retry_after(error, wall))
     return HttpStatusError(f"{url} answered {error.code}")
 
 
+def _classify_transport(url: str, error: BaseException) -> ConsumerSourceError:
+    """A failure that is not an HTTP answer.
+
+    A TLS failure - a certificate that is not trusted, a handshake that
+    does not happen - is a FAILURE and never a skip: it says that THIS
+    machine cannot talk to the server, and not that there is no server.
+    The errors that really mean that there is no network to ask - the name
+    does not resolve, the connection is refused, the request ran out of
+    time - are the only ones that may be skipped locally. Everything else
+    is a failure, because a gate that does not know what happened may not
+    skip.
+    """
+    reason = getattr(error, "reason", None)
+    if isinstance(error, ssl.SSLError) or isinstance(reason, ssl.SSLError):
+        return TlsError(f"{url}: {error}")
+    cause = error if reason is None else reason
+    if isinstance(cause, (socket.gaierror, ConnectionError, TimeoutError)):
+        return NetworkUnavailable(f"{url}: {error}")
+    return UnknownSourceError(f"{url}: {error}")
+
+
 def _fetch(url: str, timeout: float) -> str:
-    """One fetch, and the CLASSIFICATION of what came back.
+    """One fetch through urllib, and the CLASSIFICATION of what came back.
 
     An HTTP answer that says NO - a 404, a 410 - is a permanent answer
-    and not a network that was not there. A 429 and a 5xx are the server
-    saying that it is busy or down: they are worth another try, and only
-    they are.
+    and not a network that was not there. A 408, a 429 and a 5xx are the
+    server saying that it is busy or down: they are worth another try,
+    and only they are.
     """
-    try:
+
+    def transport(url: str, timeout: float) -> str:
         with urllib.request.urlopen(url, timeout=timeout) as response:
             return response.read().decode("utf-8")
-    except urllib.error.HTTPError as error:
-        raise _classify_http(url, error) from error
-    except (urllib.error.URLError, TimeoutError, OSError) as error:
-        raise NetworkUnavailable(f"{url}: {error}") from error
+
+    return _attempt(url, timeout, transport)
 
 
 def _wait(retry_after: float | None, remaining: float) -> float:
@@ -622,7 +754,7 @@ def _wait(retry_after: float | None, remaining: float) -> float:
     return max(0.0, min(wanted, remaining))
 
 
-def _attempt(url: str, timeout: float, fetch) -> str:
+def _attempt(url: str, timeout: float, fetch, wall=_utcnow) -> str:
     """One fetch, and the classification of what it answered.
 
     The transport may be a stand-in in a test, and it may answer with a
@@ -633,9 +765,9 @@ def _attempt(url: str, timeout: float, fetch) -> str:
     try:
         return fetch(url, timeout)
     except urllib.error.HTTPError as error:
-        raise _classify_http(url, error) from error
-    except (urllib.error.URLError, TimeoutError, OSError) as error:
-        raise NetworkUnavailable(f"{url}: {error}") from error
+        raise _classify_http(url, error, wall) from error
+    except OSError as error:
+        raise _classify_transport(url, error) from error
 
 
 def _consumer_sources(
@@ -644,27 +776,39 @@ def _consumer_sources(
     fetch=_fetch,
     sleep=time.sleep,
     now=time.monotonic,
+    deadline: float | None = None,
+    wall=_utcnow,
 ) -> dict[str, str]:
     """The consumer files at the pinned commit.
 
-    A TRANSIENT failure - a 429, a 5xx, a timeout, a refused connection -
-    is tried again, and the wait is bounded by the budget. An HTTP
-    answer that says NO is neither and is not tried again. There is no
-    other commit to fall back to: a file that is not there at the pinned
-    commit is not there, and that is a failure.
+    A TRANSIENT failure - a 408, a 429, a 5xx, a timeout, a refused
+    connection - is tried again, and the wait is bounded by the budget. An
+    HTTP answer that says NO is neither and is not tried again. There is
+    no other commit to fall back to: a file that is not there at the
+    pinned commit is not there, and that is a failure.
+
+    The DEADLINE is the budget of the WHOLE check, and it is given from
+    the outside: the second consumer does not get a fresh budget after
+    the first one has spent it. The deadline bounds the time the check
+    spends WAITING - the timeouts of the requests and the waits between
+    them - and not the clock of the machine: a request that is already
+    running is not cut short, and the deadline stops the NEXT one.
     """
-    deadline = now() + BUDGET
+    if deadline is None:
+        deadline = now() + BUDGET
     sources: dict[str, str] = {}
     for path in sorted(paths):
         url = _url(repo, path)
         for attempt in range(ATTEMPTS):
             remaining = deadline - now()
             if remaining <= 0:
-                raise NetworkUnavailable(f"{url}: the network took the budget")
+                raise UnknownSourceError(f"{url}: the budget of the check is spent")
             try:
-                sources[path] = _attempt(url, min(PER_REQUEST, remaining), fetch)
+                sources[path] = _attempt(url, min(PER_REQUEST, remaining), fetch, wall)
                 break
             except HttpStatusError:
+                raise
+            except (TlsError, UnknownSourceError):
                 raise
             except TransientHttpError as error:
                 if attempt == ATTEMPTS - 1:
@@ -683,6 +827,75 @@ def _consumer_references(rows: list[list[str]]) -> dict[str, list[str]]:
     return consumers
 
 
+def _collection_settings(pyproject: str) -> dict[str, list[str]]:
+    """The collection settings of a consumer, as pytest reads them.
+
+    A consumer may say which files, which classes and which functions it
+    collects, and the checker has to know that the names of the matrix
+    are names the consumer collects: a file that pytest does not collect
+    is not a test file, and a name that pytest does not collect is not
+    a test name.
+
+    The settings a consumer does NOT say are the DEFAULTS of pytest: a
+    repository that says nothing collects the way pytest collects.
+    """
+    try:
+        parsed = tomllib.loads(pyproject)
+    except tomllib.TOMLDecodeError as error:
+        raise MatrixError(f"the pyproject is not TOML: {error}") from error
+    options = parsed.get("tool", {}).get("pytest", {}).get("ini_options", {})
+    settings = {key: list(value) for key, value in PYTEST_DEFAULTS.items()}
+    for key in settings:
+        if key in options:
+            settings[key] = [str(value) for value in options[key]]
+    return settings
+
+
+def _matches_file(pattern: str, path: str) -> bool:
+    """Whether pytest would collect this file under this pattern: a
+    pattern with no slash in it is matched against the NAME of the file."""
+    name = path if "/" in pattern else path.rsplit("/", 1)[-1]
+    return fnmatch.fnmatch(name, pattern)
+
+
+def _matches_name(option: str, name: str) -> bool:
+    """Whether pytest collects this name under this option: a plain option
+    is a PREFIX of the name, and an option with a wildcard is a glob."""
+    if name.startswith(option):
+        return True
+    if any(wildcard in option for wildcard in "*?["):
+        return fnmatch.fnmatch(name, option)
+    return False
+
+
+def _check_collection_settings(
+    repo: str, settings: dict[str, list[str]], paths: set[str], names: set[str]
+) -> None:
+    """The consumer collects what the matrix names.
+
+    A consumer that collects other files, other classes or other
+    functions than the ones the checker assumes is a consumer whose names
+    the checker would read wrong, and that is a failure and not a silent
+    difference.
+    """
+    files = settings.get("python_files", PYTEST_DEFAULTS["python_files"])
+    for path in sorted(paths):
+        if not any(_matches_file(pattern, path) for pattern in files):
+            raise MatrixError(f"{repo}: {path} is not a file pytest collects: {files}")
+    classes = settings.get("python_classes", PYTEST_DEFAULTS["python_classes"])
+    for name in sorted(names):
+        if "::" not in name:
+            continue
+        class_name = name.split("::")[0]
+        if not any(_matches_name(option, class_name) for option in classes):
+            raise MatrixError(f"{repo}: {class_name} is not a class pytest collects: {classes}")
+    functions = settings.get("python_functions", PYTEST_DEFAULTS["python_functions"])
+    for name in sorted(names):
+        function = name.split("::")[-1]
+        if not any(_matches_name(option, function) for option in functions):
+            raise MatrixError(f"{repo}: {function} is not a function pytest collects: {functions}")
+
+
 def _document_references(text: str) -> dict[str, list[str]]:
     """The consumer references of the WHOLE document: the table and the
     prose around it. A reference in the prose is a reference too."""
@@ -693,41 +906,80 @@ def _document_references(text: str) -> dict[str, list[str]]:
     return found
 
 
-def _verify_consumers(references: dict[str, list[str]], fetch=_fetch, sleep=time.sleep) -> None:
-    """Every consumer name is a test that pytest collects at the pinned
-    commit."""
+def _verify_consumers(
+    references: dict[str, list[str]],
+    fetch=_fetch,
+    sleep=time.sleep,
+    now=time.monotonic,
+    wall=_utcnow,
+) -> None:
+    """Every consumer name is a test at the pinned commit, under the
+    naming convention of the two consumers.
+
+    The budget is ONE budget for the whole check: the deadline is made
+    here and given to every consumer, so the second one does not get a
+    fresh budget after the first one has spent it.
+
+    The settings of the collection of the consumer are read at the same
+    pinned commit, so the names of the matrix are names the consumer
+    collects under the rules it has set for itself.
+    """
+    deadline = now() + BUDGET
     for repo, found in references.items():
         if not found:
             continue
         paths = {_split(reference)[1] for reference in found}
-        sources = _consumer_sources(repo, paths, fetch=fetch, sleep=sleep)
+        sources = _consumer_sources(
+            repo,
+            paths | {PYPROJECT},
+            fetch=fetch,
+            sleep=sleep,
+            now=now,
+            deadline=deadline,
+            wall=wall,
+        )
+        settings = _collection_settings(sources[PYPROJECT])
+        names = {name for reference in found if (name := _split(reference)[2])}
+        _check_collection_settings(repo, settings, paths, names)
         for reference in sorted(set(found)):
             _repo, path, name = _split(reference)
             source = sources[path]
             if name not in _collectible_tests(source):
-                raise MissingReference(f"{repo}: {path}: {name} is not a test that pytest collects")
+                raise MissingReference(
+                    f"{repo}: {path}: {name} is not a test under the naming convention"
+                )
 
 
 def _consumer_check(
-    references: dict[str, list[str]], fetch=_fetch, ci=None, sleep=time.sleep
+    references: dict[str, list[str]],
+    fetch=_fetch,
+    ci=None,
+    sleep=time.sleep,
+    now=time.monotonic,
+    wall=_utcnow,
 ) -> None:
     """The consumer check, and what it does with each failure.
 
     A failure is a failure. A network that is not there, and a service
     that stayed down, are a skip LOCALLY and a failure in CI, where a
-    gate that cannot check is not a gate. An HTTP answer that says NO is
-    a failure in both.
+    gate that cannot check is not a gate. An HTTP answer that says NO, a
+    TLS failure, an error this checker does not know and a budget that
+    ran out are failures in both.
     """
     in_ci = _in_ci() if ci is None else ci
     try:
-        _verify_consumers(references, fetch=fetch, sleep=sleep)
+        _verify_consumers(references, fetch=fetch, sleep=sleep, now=now, wall=wall)
     except HttpStatusError as error:
         pytest.fail(f"the consumer sources are NOT there: {error}")
+    except (TlsError, UnknownSourceError) as error:
+        pytest.fail(f"the consumer sources could not be fetched: {error}")
     except (ServiceUnavailable, NetworkUnavailable) as error:
         if in_ci:
             pytest.fail(f"the consumer sources are not there and this is CI: {error}")
         pytest.skip(f"the consumer sources are not available: {error}")
     except MissingReference as error:
+        pytest.fail(str(error))
+    except MatrixError as error:
         pytest.fail(str(error))
 
 
@@ -768,8 +1020,13 @@ def _document_with(rows: list[list[str]], gaps: dict[str, list[str]] | None = No
     return NL.join(lines)
 
 
-def _fake_fetch(body: str):
+def _fake_fetch(body: str, pyproject: str = "[tool.pytest.ini_options]\n"):
+    """A fetch that answers the same body for every file, and a pyproject
+    for the settings of the consumer."""
+
     def fetch(url: str, timeout: float) -> str:
+        if url.endswith(PYPROJECT):
+            return pyproject
         return body
 
     return fetch
@@ -1455,7 +1712,7 @@ def test_a_wait_may_not_carry_the_work_past_the_budget() -> None:
     clock = _Clock()
     fetch, asked = _fetch_answers(_http_error(429, {"Retry-After": "1000"}))
 
-    with pytest.raises(NetworkUnavailable):
+    with pytest.raises(UnknownSourceError):
         _consumer_sources(
             "chatgpt-use",
             {"tests/test_process_kit.py"},
@@ -1498,7 +1755,9 @@ def test_a_timeout_is_a_network_that_is_not_there() -> None:
 
 
 def test_a_refused_connection_is_a_network_that_is_not_there() -> None:
-    fetch, asked = _fetch_answers(urllib.error.URLError("no route to host"))
+    fetch, asked = _fetch_answers(
+        urllib.error.URLError(ConnectionRefusedError("connection refused"))
+    )
 
     with pytest.raises(NetworkUnavailable):
         _consumer_sources(
@@ -1565,7 +1824,7 @@ def test_the_real_fetch_answers_a_network_that_is_not_there_as_one(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def urlopen(url: str, timeout: float):
-        raise urllib.error.URLError("no route to host")
+        raise urllib.error.URLError(ConnectionRefusedError("connection refused"))
 
     monkeypatch.setattr(urllib.request, "urlopen", urlopen)
 
@@ -1579,7 +1838,9 @@ def test_a_network_that_is_not_there_is_a_skip_on_a_developers_machine() -> None
     with pytest.raises(pytest.skip.Exception):
         _consumer_check(
             references,
-            fetch=_failing_fetch(urllib.error.URLError("no route to host")),
+            fetch=_failing_fetch(
+                urllib.error.URLError(ConnectionRefusedError("connection refused"))
+            ),
             ci=False,
             sleep=lambda s: None,
         )
@@ -1591,7 +1852,9 @@ def test_a_network_that_is_not_there_is_a_failure_in_ci() -> None:
     with pytest.raises(pytest.fail.Exception):
         _consumer_check(
             references,
-            fetch=_failing_fetch(urllib.error.URLError("no route to host")),
+            fetch=_failing_fetch(
+                urllib.error.URLError(ConnectionRefusedError("connection refused"))
+            ),
             ci=True,
             sleep=lambda s: None,
         )
@@ -1765,3 +2028,360 @@ def test_the_error_of_a_missing_consumer_test_names_the_repository_the_path_and_
     assert "chatgpt-use" in message, message
     assert "tests/test_x.py" in message, message
     assert "test_a_thing" in message, message
+
+
+# THE TWO FORMS OF THE RETRY-AFTER HEADER
+
+
+def _moment() -> datetime.datetime:
+    return datetime.datetime(2026, 1, 1, 12, 0, 0, tzinfo=datetime.UTC)
+
+
+def _date_header(when: datetime.datetime) -> str:
+    return email.utils.format_datetime(when)
+
+
+def test_a_retry_after_in_seconds_is_the_wait_the_server_asks_for() -> None:
+    error = _classify_http("u", _http_error(429, {"Retry-After": "5"}))
+
+    assert isinstance(error, TransientHttpError)
+    assert error.retry_after == 5.0
+
+
+def test_a_retry_after_that_is_a_date_is_the_wait_until_that_date() -> None:
+    now = _moment()
+    header = _date_header(now + datetime.timedelta(seconds=90))
+
+    error = _classify_http("u", _http_error(429, {"Retry-After": header}), wall=lambda: now)
+
+    assert isinstance(error, TransientHttpError)
+    assert error.retry_after == 90.0, error.retry_after
+
+
+def test_a_retry_after_of_a_date_that_has_passed_is_no_wait_at_all() -> None:
+    now = _moment()
+    header = _date_header(now - datetime.timedelta(seconds=30))
+
+    error = _classify_http("u", _http_error(429, {"Retry-After": header}), wall=lambda: now)
+
+    assert isinstance(error, TransientHttpError)
+    assert error.retry_after == 0.0, error.retry_after
+
+
+def test_a_retry_after_that_is_neither_a_number_nor_a_date_is_no_hint() -> None:
+    error = _classify_http("u", _http_error(429, {"Retry-After": "when it is ready"}))
+
+    assert isinstance(error, TransientHttpError)
+    assert error.retry_after is None, error.retry_after
+
+
+def test_a_retry_after_of_a_date_beyond_the_budget_waits_no_longer_than_the_budget() -> None:
+    now = _moment()
+    clock = _Clock()
+    fetch, asked = _fetch_answers(
+        _http_error(429, {"Retry-After": _date_header(now + datetime.timedelta(days=1))})
+    )
+
+    with pytest.raises(UnknownSourceError):
+        _consumer_sources(
+            "chatgpt-use",
+            {"tests/test_process_kit.py"},
+            fetch=fetch,
+            sleep=clock.sleep,
+            now=clock.time,
+            wall=lambda: now,
+        )
+
+    assert clock.waits == [BUDGET], clock.waits
+    assert sum(clock.waits) <= BUDGET, clock.waits
+    assert len(asked) == 1, asked
+
+
+# THE NETWORK THAT IS NOT THERE, AND THE TLS THAT IS NOT RIGHT
+
+
+def test_a_certificate_that_is_not_trusted_is_not_a_network_that_is_not_there() -> None:
+    error = _classify_transport("u", ssl.SSLCertVerificationError("certificate verify failed"))
+
+    assert isinstance(error, TlsError)
+    assert not isinstance(error, NetworkUnavailable)
+
+
+def test_a_tls_failure_inside_a_url_error_is_a_tls_failure() -> None:
+    error = _classify_transport(
+        "u", urllib.error.URLError(ssl.SSLCertVerificationError("certificate verify failed"))
+    )
+
+    assert isinstance(error, TlsError)
+
+
+def test_a_tls_failure_is_a_failure_in_ci_and_out_of_it() -> None:
+    for ci in (True, False):
+        references = _consumer_references(_one_row())
+
+        with pytest.raises(pytest.fail.Exception):
+            _consumer_check(
+                references,
+                fetch=_failing_fetch(ssl.SSLCertVerificationError("certificate verify failed")),
+                ci=ci,
+                sleep=lambda s: None,
+            )
+
+
+def test_an_error_the_checker_does_not_know_is_not_a_skip() -> None:
+    for ci in (True, False):
+        references = _consumer_references(_one_row())
+
+        with pytest.raises(pytest.fail.Exception):
+            _consumer_check(
+                references,
+                fetch=_failing_fetch(urllib.error.URLError("something else entirely")),
+                ci=ci,
+                sleep=lambda s: None,
+            )
+
+
+def test_a_name_that_does_not_resolve_is_a_network_that_is_not_there() -> None:
+    error = _classify_transport("u", urllib.error.URLError(socket.gaierror(-2, "no such host")))
+
+    assert isinstance(error, NetworkUnavailable)
+
+
+def test_a_refused_connection_is_a_network_that_is_not_there_and_not_a_tls_failure() -> None:
+    error = _classify_transport("u", ConnectionRefusedError("connection refused"))
+
+    assert isinstance(error, NetworkUnavailable)
+    assert not isinstance(error, TlsError)
+
+
+def test_a_timeout_is_classified_as_a_network_that_is_not_there() -> None:
+    error = _classify_transport("u", TimeoutError("timed out"))
+
+    assert isinstance(error, NetworkUnavailable)
+
+
+def test_an_http_answer_that_says_no_is_not_a_network_that_is_not_there() -> None:
+    error = _classify_http("u", _http_error(404))
+
+    assert isinstance(error, HttpStatusError)
+    assert not isinstance(error, NetworkUnavailable)
+
+
+# THE SERVER THAT RAN OUT OF TIME
+
+
+def test_a_408_is_a_transient_answer() -> None:
+    error = _classify_http("u", _http_error(408))
+
+    assert isinstance(error, TransientHttpError)
+    assert error.code == 408
+
+
+def test_a_408_is_tried_again_and_the_next_try_answers() -> None:
+    fetch, asked = _fetch_answers(_http_error(408), "def test_a():\n    pass\n")
+
+    sources = _consumer_sources(
+        "chatgpt-use", {"tests/test_process_kit.py"}, fetch=fetch, sleep=lambda s: None
+    )
+
+    assert len(asked) == 2, asked
+    assert sources["tests/test_process_kit.py"]
+
+
+def test_a_408_that_stays_is_tried_a_bounded_number_of_times() -> None:
+    fetch, asked = _fetch_answers(_http_error(408))
+
+    with pytest.raises(ServiceUnavailable):
+        _consumer_sources(
+            "chatgpt-use", {"tests/test_process_kit.py"}, fetch=fetch, sleep=lambda s: None
+        )
+
+    assert len(asked) == ATTEMPTS, asked
+
+
+# ONE BUDGET FOR THE WHOLE CHECK
+
+
+def _budgeted_fetch(clock: _Clock, timeouts: list[float], step: float):
+    def fetch(url: str, timeout: float) -> str:
+        timeouts.append(timeout)
+        clock.moment += step
+        if url.endswith(PYPROJECT):
+            return "[tool.pytest.ini_options]\n"
+        return "def test_a_thing():\n    pass\n"
+
+    return fetch
+
+
+def _both_consumers() -> dict[str, list[str]]:
+    return {
+        "chatgpt-use": ["chatgpt-use:tests/test_x.py::test_a_thing"],
+        "agent-isolation": ["agent-isolation:tests/test_x.py::test_a_thing"],
+    }
+
+
+def test_the_budget_is_one_budget_for_the_two_consumers() -> None:
+    clock = _Clock()
+    timeouts: list[float] = []
+
+    _verify_consumers(
+        _both_consumers(),
+        fetch=_budgeted_fetch(clock, timeouts, 9.0),
+        sleep=lambda seconds: None,
+        now=clock.time,
+    )
+
+    assert timeouts == [PER_REQUEST, PER_REQUEST, PER_REQUEST, 3.0], timeouts
+    assert timeouts[-1] < PER_REQUEST, timeouts
+
+
+def test_no_request_starts_after_the_budget_is_spent() -> None:
+    clock = _Clock()
+    timeouts: list[float] = []
+
+    with pytest.raises(UnknownSourceError):
+        _verify_consumers(
+            _both_consumers(),
+            fetch=_budgeted_fetch(clock, timeouts, 12.0),
+            sleep=lambda seconds: None,
+            now=clock.time,
+        )
+
+    assert len(timeouts) == 3, timeouts
+    assert timeouts[-1] < PER_REQUEST, timeouts
+
+
+# THE NAMES OF THE TESTS, AND THE SETTINGS OF THE COLLECTION
+
+
+def test_a_class_with_a_new_is_not_a_test() -> None:
+    source = (
+        "class TestThing:\n"
+        "    def __new__(cls):\n"
+        "        return super().__new__(cls)\n"
+        "    def test_it(self):\n"
+        "        pass\n"
+    )
+
+    assert "TestThing::test_it" not in _collectible_tests(source)
+
+
+def test_a_class_that_says_it_is_not_a_test_is_not_a_test() -> None:
+    source = "class TestThing:\n    __test__ = False\n    def test_it(self):\n        pass\n"
+
+    assert "TestThing::test_it" not in _collectible_tests(source)
+
+
+def test_a_consumer_reference_to_a_class_with_a_new_is_refused() -> None:
+    rows = _one_row("chatgpt-use:tests/test_x.py::TestThing::test_it")
+    source = (
+        "class TestThing:\n"
+        "    def __new__(cls):\n"
+        "        return super().__new__(cls)\n"
+        "    def test_it(self):\n"
+        "        pass\n"
+    )
+
+    with pytest.raises(MissingReference):
+        _verify_consumers(_consumer_references(rows), fetch=_fake_fetch(source))
+
+
+def test_a_consumer_reference_to_a_class_that_is_not_a_test_is_refused() -> None:
+    rows = _one_row("chatgpt-use:tests/test_x.py::TestThing::test_it")
+    source = "class TestThing:\n    __test__ = False\n    def test_it(self):\n        pass\n"
+
+    with pytest.raises(MissingReference):
+        _verify_consumers(_consumer_references(rows), fetch=_fake_fetch(source))
+
+
+def test_the_defaults_of_pytest_are_the_settings_of_a_consumer_that_says_nothing() -> None:
+    assert _collection_settings("[tool.pytest.ini_options]\n") == PYTEST_DEFAULTS
+
+
+def test_the_library_collects_its_own_tests_the_way_the_matrix_assumes() -> None:
+    settings = _collection_settings((ROOT / PYPROJECT).read_text(encoding="utf-8"))
+
+    assert settings == PYTEST_DEFAULTS, settings
+
+
+def test_the_settings_of_the_consumer_are_the_ones_it_says() -> None:
+    settings = _collection_settings('[tool.pytest.ini_options]\npython_files = ["check_*.py"]\n')
+
+    assert settings["python_files"] == ["check_*.py"]
+    assert settings["python_classes"] == PYTEST_DEFAULTS["python_classes"]
+    assert settings["python_functions"] == PYTEST_DEFAULTS["python_functions"]
+
+
+def test_a_consumer_that_collects_other_files_is_refused() -> None:
+    settings = dict(PYTEST_DEFAULTS, python_files=["check_*.py"])
+
+    with pytest.raises(MatrixError):
+        _check_collection_settings("chatgpt-use", settings, {"tests/test_x.py"}, set())
+
+
+def test_a_consumer_that_collects_other_classes_is_refused() -> None:
+    settings = dict(PYTEST_DEFAULTS, python_classes=["Check"])
+
+    with pytest.raises(MatrixError):
+        _check_collection_settings(
+            "chatgpt-use", settings, {"tests/test_x.py"}, {"TestThing::test_it"}
+        )
+
+
+def test_a_consumer_that_collects_other_functions_is_refused() -> None:
+    settings = dict(PYTEST_DEFAULTS, python_functions=["check_*"])
+
+    with pytest.raises(MatrixError):
+        _check_collection_settings("chatgpt-use", settings, {"tests/test_x.py"}, {"test_it"})
+
+
+def _pinned_source(repo: str, paths: set[str]) -> dict[str, str]:
+    try:
+        return _consumer_sources(repo, paths)
+    except (ServiceUnavailable, NetworkUnavailable) as error:
+        if _in_ci():
+            pytest.fail(f"the consumer sources are not there and this is CI: {error}")
+        pytest.skip(f"the consumer sources are not available: {error}")
+
+
+def test_the_pinned_consumers_collect_the_way_the_matrix_assumes() -> None:
+    """The settings of the collection of both consumers, read at their
+    pinned commits: the names of the matrix are names they collect."""
+    for repo in PINS:
+        sources = _pinned_source(repo, {PYPROJECT})
+
+        settings = _collection_settings(sources[PYPROJECT])
+
+        assert settings == PYTEST_DEFAULTS, (repo, settings)
+
+
+def _root_file_at(repo: str, name: str) -> str | None:
+    """The content of a file at the root of the consumer, or None when
+    there is no such file at the pinned commit.
+
+    This is a QUESTION about the tree of the consumer, and not a file the
+    check needs: a 404 here means that the file is not there, and not that
+    the check failed.
+    """
+    url = _url(repo, name)
+    try:
+        with urllib.request.urlopen(url, timeout=PER_REQUEST) as response:
+            return response.read().decode("utf-8")
+    except urllib.error.HTTPError as error:
+        if error.code in (404, 410):
+            return None
+        raise
+    except (urllib.error.URLError, OSError) as error:
+        if _in_ci():
+            pytest.fail(f"the consumer sources are not there and this is CI: {error}")
+        pytest.skip(f"the consumer sources are not available: {error}")
+
+
+def test_the_root_pyproject_is_the_configuration_of_the_pinned_consumers() -> None:
+    """A `pytest.ini`, a `tox.ini` or a `setup.cfg` at the root of a
+    consumer would be the configuration pytest reads INSTEAD of the
+    `pyproject.toml`, and the checker would then read the wrong
+    settings."""
+    for repo in PINS:
+        for name in ("pytest.ini", "tox.ini", "setup.cfg"):
+            assert _root_file_at(repo, name) is None, (repo, name)

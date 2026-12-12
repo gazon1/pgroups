@@ -11,6 +11,19 @@ library's answers are checked against them. A change to a contract is a
 change to the answer a consumer gets, and without this map the change shows
 up as a surprise in a consumer that nobody connected to it.
 
+WHAT THE MAP IS, AND WHAT IT IS NOT. The map is an INVENTORY: it says where
+a contract is written down and which test of which repository checks it, and
+the checker proves that every name in it is still there. The map is NOT yet
+a cross-repository compatibility gate. Both consumers pin a RELEASED wheel,
+so a change made in THIS repository reaches a consumer when it is released
+and the consumer bumps its pin, and not before: the consumer's own test
+runs against the wheel it pins, and this branch is not that wheel. The
+enforcement across the repositories is the work of `chatgpt-use` #85 and
+`agent-isolation` #86, which wire the consumers' own mechanics to the
+library. Until those land, this map keeps the promises and their proofs
+from going stale, and it does NOT claim that a change here breaks a
+consumer's test today.
+
 ## What is pinned
 
 | What | Which one |
@@ -24,7 +37,10 @@ A broken consumer test shows up in the CONSUMER's own gate: `chatgpt-use`
 runs its whole suite in `mise run check`, and `agent-isolation` runs
 `pytest` in its `tests` job, and the parity tests are part of both. This
 matrix says WHICH test of a consumer belongs to WHICH contract, so the red
-test that a change to the library brings has a name and a place.
+test that a change to the library brings has a name and a place - when the
+change is RELEASED and the consumer bumps its pin, which is the work of #85
+and #86. Today both consumers pin the wheel of the release, and the branch
+that carries a change is not that wheel.
 
 The pins are commits, and not branches: the answer of a branch is the answer
 of today, and the answer of a commit is the answer of that commit.
@@ -57,6 +73,23 @@ commit. `tests/test_contract_matrix.py` checks every name of this table: a
 library name that does not exist fails the library's own suite, and a
 consumer name that does not exist at the pinned commit fails it too.
 
+The names of the consumers are read under the CONVENTION of the two
+repositories: a function of a module whose name starts with `test_`, and a
+method of a class whose name starts with `Test` and that pytest does not
+collect as a class - a class with `__init__`, with `__new__` or with
+`__test__ = False` is not one - and never a name of a function inside a
+function. The checker reads the structure with the parser of Python and
+runs no code of a consumer. This is a CONVENTION and not a simulation of
+pytest: a plugin or a hook of a consumer may collect more or less. What the
+checker does check about the collection is the SETTINGS of each consumer,
+read at its pinned commit: a consumer that does NOT collect a file, a class
+or a function the matrix names is refused, so the names of the map are
+names that consumer collects under the rules it set for itself. The
+settings are read from the root `pyproject.toml` of the
+consumer, which is the file pytest reads when there is no `pytest.ini`
+beside it: neither of the two consumers has a `pytest.ini`, a `tox.ini` or
+a `setup.cfg` at its root, and the check FAILS when one of them appears.
+
 The checker is STRICT, and it fails where it cannot answer. A row that is
 malformed is refused and not dropped, a reference that is twice in one cell
 is refused, a gap list that is not the gap list of the table is refused, and
@@ -68,7 +101,9 @@ WHAT THE CHECK DOES NOT PROVE: it proves that a name EXISTS, and not that
 the name MEANS what the row says it means. A test that exists may check
 something else than the contract of the row that names it, and no name in a
 file proves that it does. The matrix says which test belongs to which
-contract, and a human reads the two.
+contract, and a human reads the two. A name that exists proves neither
+that the test checks the contract of the row nor that the test runs this
+library at all.
 
 THE LAST ROW is the one row where the two consumers are named by a PARITY
 test and not by a test of the pin: at the pinned commit neither consumer has
@@ -88,15 +123,30 @@ server is a gate that answers wrongly.
 - A PERMANENT answer - a 404, a 410 - is a FAILURE, at once, with no second
   try. The file is not there at the pinned commit, and no other commit is
   asked about it.
-- A TRANSIENT answer - a 429, a 5xx - is tried again, and the number of the
-  tries is bounded. A 429 that says how long to wait is waited for, and the
-  wait is cut to what is left of the budget.
+- A TRANSIENT answer - a 408, a 429, a 5xx - is tried again, and the number
+  of the tries is bounded. A 429 that says how long to wait is waited for,
+  and the wait is cut to what is left of the budget. The `Retry-After`
+  header is read in BOTH of its forms - a number of seconds and a date - and
+  a date that has passed is a wait of zero. A value that is neither a number
+  nor a date is no hint at all, and the ordinary backoff is used instead.
 - A network that is NOT THERE - no route, a refused connection, a timeout -
   is tried again too, and when it stays that way it is an explicit SKIP on a
   developer's own machine and a FAILURE in CI.
+- A TLS that is NOT RIGHT - a certificate that is not trusted - is a
+  FAILURE and never a skip: it says that THIS machine cannot talk to the
+  server, and not that there is no server. An error the checker does not
+  know is a failure too, because a gate that does not know what happened
+  may not skip. An HTTP answer is never a skip either.
 - The whole check is bounded: the requests, the timeout of one request, the
-  number of the tries and the total budget. A wait may not carry the work
-  past the budget.
+  number of the tries and ONE budget for the whole check - the two
+  consumers share that budget, and the second one does not get a fresh one
+  after the first has spent it. A wait may not carry the work past the
+  budget, and no request starts after the budget is spent.
+- WHAT THE BUDGET IS, PRECISELY: it bounds the WAITING - the timeouts of
+  the requests and the waits between them. It is not an absolute deadline
+  of the machine: `urllib` limits the time of a blocking network operation,
+  so a request that is already running is not cut short, and the budget
+  stops the NEXT one.
 
 ## The matrix
 
@@ -139,7 +189,9 @@ A gap is a contract that one of the two consumers does not check. The gap is
 not a defect of that consumer - each consumer checks the contracts its OWN
 mechanics make - but a change to such a contract reaches that consumer
 without a test of its own failing, and that is exactly the surprise this map
-is here to name.
+is here to NAME. Naming it is what this map does; closing it is the
+consumer's own next step, and this map does not pretend that a gap is
+already closed by being written down here.
 
 `chatgpt-use` checks no contract of:
 
@@ -216,8 +268,8 @@ a port that changes one of them is a port that breaks a promise.
   the consumer ever promised to stop.
 
 The references of this section are references like the ones of the table,
-and they are checked the same way: a name here is a test that pytest collects
-at the pinned commit.
+and they are checked the same way: a name here is a test under the naming
+convention of the consumer, at the pinned commit.
 
 ## The invariants
 
@@ -234,26 +286,35 @@ them.
 3. OFFLINE DEVELOPER WORKFLOW. A developer without a network may run the
    suite with an explicit SKIP of the consumer half of the check. The skip
    may not cover an HTTP answer that says NO, a wrong SHA or a file that is
-   not there: those are failures here and there.
+   not there: those are failures here and there. Nor may it cover a TLS
+   that is not right or an error the checker does not know: a skip says
+   that there is no network to ask, and nothing else.
 4. BOUNDED NETWORK WORK. The number of the requests, the timeout of one
-   request, the number of the tries and the total budget are all bounded.
-   A transient answer is tried again, and the wait may not carry the work
-   past the budget.
+   request, the number of the tries and ONE budget for the whole check are
+   all bounded, and the two consumers share that budget. A transient answer
+   is tried again, and the wait may not carry the work past the budget. The
+   budget bounds the waiting, and not the clock of the machine.
 5. MATRIX COMPLETENESS. Every row of the matrix is a row of four cells with
    a contract and a proof in it, a broken row is refused and not dropped,
    every contract area of the library is named, and every contract test that
    was chosen is named in the row of its contract.
-6. TEST EXISTENCE. A reference names ONE test that pytest would collect: a
-   function of the module, or a method of a class pytest collects, and not
-   a file, and not a name that only looks like a test. The names are read
-   with the parser of Python and no code of a consumer is run.
+6. TEST EXISTENCE. A reference names ONE test under the naming convention
+   of the two repositories: a function of the module whose name starts with
+   `test_`, or a method of a class whose name starts with `Test` and that
+   is not a class pytest refuses - one with `__init__`, with `__new__` or
+   with `__test__ = False` - and not a file, and not a nested function. The
+   names are read with the parser of Python and no code of a consumer is
+   run. This is the convention and not a simulation of pytest, and the
+   settings of the collection of each consumer are read at its pinned
+   commit so that the names of the map are names that consumer collects.
 7. GAP ACCURACY. The gaps are an exact list, not a list that may carry
    anything else. A gap that is not a gap, a gap that is missing, a gap that
    is twice and a missing consumer section are all failures.
 8. NO SEMANTIC OVERCLAIM. The matrix says where a contract is written down
    and what checks it. It does not prove that the two consumers mean the
    same thing by it, and the check that the names exist does not prove it
-   either.
+   either: a name that exists proves neither what the test means nor that
+   the test runs this library.
 9. NO RUNTIME COUPLING. This map and its checker are documentation and
    tests. They change no runtime API, no supervisor behaviour, no process
    ownership model and no isolation.
@@ -269,3 +330,14 @@ It is not a claim that the consumers use the library: they pin it and check
 it, and their own mechanics still run. The wiring is `chatgpt-use` #85 and
 `agent-isolation` #86, and until those land the map is the parity between
 the two answers and not between two call sites.
+
+It is not a cross-repository compatibility gate, and it does not pretend to
+be one. The map proves that a promise and its proof are still written down;
+it does not run a consumer's test against this branch, and it does not prove
+that a consumer's test MEANS what the row says. A change made here reaches
+a consumer when it is released and the consumer bumps its pin, and the
+consumers pin the wheel of the release - so the enforcement of the contract
+across the repositories is the work of `chatgpt-use` #85 and
+`agent-isolation` #86. Those two are the necessary NEXT steps and not a
+guarantee this map already gives: this map is the inventory they are built
+on, and it keeps every promise, every proof and every gap from going stale.
