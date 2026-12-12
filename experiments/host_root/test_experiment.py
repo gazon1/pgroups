@@ -244,7 +244,7 @@ def test_the_state_of_a_child_is_read_where_it_survives_the_exit() -> None:
     pid = os.fork()
     if pid == 0:
         os._exit(3)
-    observed = workload.observe_child(pid, deadline=5.0)
+    observed = workload.observe_child(pid, deadline=workload.probe_deadline(5.0))
     assert observed.status_read is True, observed
     assert observed.exit_status == 3, observed
     assert observed.exec_failed is False, observed
@@ -266,7 +266,7 @@ def test_a_child_that_could_not_exec_says_so() -> None:
     pid = os.fork()
     if pid == 0:
         os._exit(workload.EXEC_FAILED)
-    observed = workload.observe_child(pid, deadline=5.0)
+    observed = workload.observe_child(pid, deadline=workload.probe_deadline(5.0))
     assert observed.exit_status == workload.EXEC_FAILED, observed
     assert observed.exec_failed is True, observed
 
@@ -358,7 +358,7 @@ def test_a_kill_that_could_not_be_sent_is_not_a_kill_that_was_sent(
 
     try:
         monkeypatch.setattr(os, "kill", broken)
-        observed = workload.observe_child(pid, deadline=0.2)
+        observed = workload.observe_child(pid, deadline=workload.probe_deadline(0.2))
     finally:
         monkeypatch.undo()
         with contextlib.suppress(OSError):
@@ -368,6 +368,183 @@ def test_a_kill_that_could_not_be_sent_is_not_a_kill_that_was_sent(
     assert observed.killed_by_the_probe is False, observed
     assert observed.kill_error, observed
     assert observed.did_not_exit is True, observed
+
+
+def test_a_probe_that_holds_both_pipes_open_is_bounded_by_one_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The whole of a probe is ONE thing with ONE deadline.
+
+    A child that hangs before its exec holds BOTH the pipe of its
+    error and the pipe of its baseline open, and a probe that reads
+    one of them and then gives the other a budget of its own is a
+    probe of two budgets.  The pipes and the child are measured
+    against the SAME moment, and the probe is over when that moment
+    is.
+
+    The kill of a child that does not end is faked here: the signal
+    goes nowhere, and the child stays.  That is the case the old
+    code waited for, a second and more, AFTER the deadline had
+    passed.
+    """
+
+    err_r, err_w = os.pipe()
+    base_r, base_w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(err_r)
+        os.close(base_r)
+        # The child holds BOTH pipes open and does not exit.
+        time.sleep(30.0)
+        os._exit(0)
+    os.close(err_w)
+    os.close(base_w)
+    real_kill = os.kill
+    sent: list[tuple[int, int]] = []
+
+    def a_kill_that_goes_nowhere(target: int, sig: int) -> None:
+        sent.append((target, sig))
+
+    budget = 0.3
+    try:
+        monkeypatch.setattr(os, "kill", a_kill_that_goes_nowhere)
+        started = time.monotonic()
+        outcome = workload.observe_probe(pid, err_r, base_r, workload.probe_deadline(budget))
+        elapsed = time.monotonic() - started
+    finally:
+        monkeypatch.undo()
+        with contextlib.suppress(OSError):
+            real_kill(pid, signal.SIGKILL)
+        with contextlib.suppress(OSError):
+            os.waitpid(pid, 0)
+        os.close(err_r)
+        os.close(base_r)
+    # The probe is over at the deadline, and not a second later.
+    assert elapsed < budget + 0.5, elapsed
+    assert sent, "the child of the probe was not killed"
+    assert outcome.pipes_complete is False, outcome
+    assert outcome.baseline_complete is False, outcome
+    assert outcome.complete is False, outcome
+    assert outcome.observed.did_not_exit is True, outcome
+
+
+def test_a_child_that_did_not_end_at_the_deadline_is_not_a_measurement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A kill that was sent does not make a late end a measurement.
+
+    The child was still there when the deadline passed, and the kill
+    that was sent afterwards does not change that: the credentials
+    of a process that was still there are not the credentials of the
+    program that ran, and what happens after the deadline is not an
+    answer of the kernel.  The observation says that the process did
+    not exit, and the elevation says that nothing was measured.
+    """
+
+    pid = os.fork()
+    if pid == 0:
+        time.sleep(30.0)
+        os._exit(0)
+    real_kill = os.kill
+
+    def a_kill_that_goes_nowhere(target: int, sig: int) -> None:
+        return None
+
+    try:
+        monkeypatch.setattr(os, "kill", a_kill_that_goes_nowhere)
+        started = time.monotonic()
+        observed = workload.observe_child(pid, deadline=workload.probe_deadline(0.2))
+        elapsed = time.monotonic() - started
+    finally:
+        monkeypatch.undo()
+        with contextlib.suppress(OSError):
+            real_kill(pid, signal.SIGKILL)
+        with contextlib.suppress(OSError):
+            os.waitpid(pid, 0)
+    assert observed.killed_by_the_probe is True, observed
+    assert observed.did_not_exit is True, observed
+    assert elapsed < 0.7, elapsed
+    answer = workload.elevation(workload.baseline_of_self(), observed)
+    assert answer["measured"] is False, answer
+    assert answer["elevated"] is False, answer
+    assert answer["reason"] == "process-did-not-exit", answer
+
+
+def test_an_exit_that_came_after_the_deadline_is_not_a_measurement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The end of a child that died after the deadline says nothing.
+
+    The child was still there when the deadline passed, and the exit
+    that was found a moment later is written down for the record -
+    but the observation is NOT a measurement, because the child did
+    not exit before the deadline of the probe.
+    """
+
+    class _Exit:
+        """The exit of a child that was killed, as the kernel says it."""
+
+        si_status = -9
+        si_code = 2
+
+    pid = os.fork()
+    if pid == 0:
+        time.sleep(30.0)
+        os._exit(0)
+    seen: list[int] = []
+
+    def an_exit_that_comes_late(target: int) -> object:
+        seen.append(target)
+        if len(seen) == 1:
+            # The child is still there at the deadline.
+            return None
+        return _Exit()
+
+    try:
+        monkeypatch.setattr(workload, "_exit_of", an_exit_that_comes_late)
+        observed = workload.observe_child(pid, deadline=workload.probe_deadline(0.2))
+    finally:
+        monkeypatch.undo()
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
+        with contextlib.suppress(OSError):
+            os.waitpid(pid, 0)
+    assert observed.killed_by_the_probe is True, observed
+    assert observed.exit_status == -9, observed
+    assert observed.did_not_exit is True, observed
+    answer = workload.elevation(workload.baseline_of_self(), observed)
+    assert answer["measured"] is False, answer
+    assert answer["reason"] == "process-did-not-exit", answer
+
+
+def test_a_child_that_a_probe_left_behind_is_the_duty_of_the_supervisor() -> None:
+    """A child that the probe did not finish is the duty of the supervisor.
+
+    The probe is bounded and the child is left, and the child is
+    registered with the supervisor that owns it: the cleanup of the
+    supervisor kills it and reaps it, and a probe that left a root
+    process behind would leave it behind for ever.
+    """
+
+    supervisor = sup.Supervisor(host.WorkloadIdentity(uid=1000, gid=1000), "poc-supervisor.service")
+    err_r, err_w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(err_r)
+        time.sleep(30.0)
+        os._exit(0)
+    os.close(err_w)
+    try:
+        outcome = workload.observe_probe(pid, err_r, None, workload.probe_deadline(0.2))
+        assert outcome.complete is False, outcome
+        # The child that the probe did not finish is registered, the
+        # way the supervisor registers the children of its probes.
+        supervisor.probe_children.append(pid)
+        report = supervisor._stop_the_probe_children()
+        assert report["left"] == 0, report
+        assert report["proven"] is True, report
+    finally:
+        os.close(err_r)
 
 
 def test_a_probe_of_a_fast_program_is_complete() -> None:
@@ -593,6 +770,35 @@ def test_a_unit_that_failed_is_stopped(monkeypatch: pytest.MonkeyPatch) -> None:
     assert found["verdict"] == "stopped", found
 
 
+def test_a_failed_unit_that_is_still_there_is_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed unit may still be there, and the substate says so."""
+
+    for sub in ("running", "auto-restart"):
+        found = _the_state_of_the_unit(monkeypatch, f"ActiveState=failed\nSubState={sub}\n")
+        assert found["verdict"] == "running", found
+
+
+def test_a_failed_unit_with_an_unknown_substate_is_not_a_stopped_unit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed unit with a substate nobody knows is an unknown.
+
+    The old code read every substate that was not "running" and not
+    "auto-restart" as a unit that is stopped.  An EMPTY substate, or
+    one that this driver does not know, is not a proof of anything:
+    an unknown state is never a unit that is stopped.
+    """
+
+    for answer in (
+        "ActiveState=failed\nSubState=\n",
+        "ActiveState=failed\nSubState=something-else\n",
+    ):
+        found = _the_state_of_the_unit(monkeypatch, answer)
+        assert found["verdict"] == "unknown", found
+
+
 def test_a_unit_that_is_active_is_running(monkeypatch: pytest.MonkeyPatch) -> None:
     """The states that say the unit is still there."""
 
@@ -700,6 +906,25 @@ def test_a_shutdown_that_was_not_proven_fails_the_experiment(
     assert summary["unit_shutdown"]["verdict"] == "unknown", summary
 
 
+def test_a_shutdown_of_a_failed_unit_with_an_unknown_substate_is_not_proven(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A failed unit whose substate is unknown did not shut down cleanly.
+
+    The unit failed, and the substate that says whether something of
+    it is still there was not understood.  The state of the unit is
+    therefore unknown, and an unknown state is not a proven
+    shutdown.
+    """
+
+    summary = _the_driver_with_a_manager_that_answers(
+        monkeypatch, tmp_path, "ActiveState=failed\nSubState=\n"
+    )
+    assert summary["unit_shutdown"]["proven"] is False, summary
+    assert summary["states"]["shutdown"] == "FAILED", summary
+    assert summary["unit_shutdown"]["verdict"] == "unknown", summary
+
+
 def test_the_read_of_a_pipe_that_cannot_be_read_is_not_a_reading() -> None:
     """A pipe that cannot be read is not a pipe that said nothing.
 
@@ -740,7 +965,7 @@ def test_a_child_that_does_not_exit_is_not_a_measurement() -> None:
         time.sleep(30.0)
         os._exit(0)
     try:
-        observed = workload.observe_child(pid, deadline=0.2, kill=False)
+        observed = workload.observe_child(pid, deadline=workload.probe_deadline(0.2), kill=False)
         assert observed.did_not_exit is True, observed
         assert observed.exit_status is None, observed
         answer = workload.elevation(workload.baseline_of_self(), observed)
@@ -771,7 +996,7 @@ def test_the_observation_of_a_child_never_waits_for_ever() -> None:
         os._exit(0)
     try:
         started = time.monotonic()
-        observed = workload.observe_child(pid, deadline=0.2, kill=False)
+        observed = workload.observe_child(pid, deadline=workload.probe_deadline(0.2), kill=False)
         elapsed = time.monotonic() - started
         assert observed.did_not_exit is True, observed
         assert elapsed < 10.0, elapsed

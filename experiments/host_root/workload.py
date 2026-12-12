@@ -606,7 +606,10 @@ class ChildObservation:
     have happened, or it may not, and the credentials of a process
     that is still running are not the credentials of the program that
     ran.  An observation that could not confirm the exit is not a
-    measurement, and it says so instead of being read as one.
+    measurement, and it says so instead of being read as one.  A
+    child that was KILLED at the deadline keeps the flag as well: it
+    was still there when the deadline passed, and its end is not an
+    answer of the kernel about the exec.
     """
     kill_error: str = ""
     """The error of the kill that was NOT sent, or an empty string.
@@ -624,7 +627,24 @@ class ChildObservation:
     """
 
 
-def observe_child(pid: int, deadline: float = 1.0, kill: bool = True) -> ChildObservation:
+def _exit_of(pid: int) -> os.waitid_result | None:
+    """The exit of a child, if it has one already, and WITHOUT waiting.
+
+    The child is waited for WITHOUT reaping it: the zombie holds the
+    credentials of the process that exited, and that is where the
+    answer is.  The wait is a NON-BLOCKING one, so a child that has
+    not exited yet is not waited for at all.
+    """
+
+    try:
+        return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+    except ChildProcessError:
+        return None
+    except OSError:
+        return None
+
+
+def observe_child(pid: int, deadline: float, kill: bool = True) -> ChildObservation:
     """The credentials of a child that has run, read where they survive.
 
     The credentials are read BEFORE the corpse is released: the
@@ -635,26 +655,42 @@ def observe_child(pid: int, deadline: float = 1.0, kill: bool = True) -> ChildOb
     millisecond is gone before a sampler that sleeps between its
     samples ever sees it.
 
-    A child that does not exit within the deadline is killed, and its
-    zombie is read the same way: the credentials of a killed process
-    are the credentials it had, and the exec has already happened.
+    The deadline is an ABSOLUTE moment, and NOT a budget that starts
+    here.  A probe is ONE thing with ONE deadline: the pipes of the
+    probe and the child of the probe are measured against the SAME
+    moment, and a probe that is given a second for its pipes and a
+    second for its child is a probe of two seconds.
 
-    NO PATH OF THIS FUNCTION WAITS FOR EVER.  The wait for the exit
-    is a NON-BLOCKING wait with a deadline, and the reap at the end
-    is non-blocking as well: a child in a state of the kernel that
-    SIGKILL does not end would otherwise hang the whole measurement,
-    and a measurement that hangs proves nothing.  A child that did
-    not exit is NOT a measurement: the observation says so, and the
-    cleanup of such a child belongs to the supervisor and to the
-    cgroup, and not to this function.
+    A child that has not exited by the deadline is killed, and the kill
+    is CHECKED.  The exit is then looked for ONCE and WITHOUT waiting:
+    the deadline has passed, and a wait after it would be a wait the
+    probe did not promise.  A child that was still there at the
+    deadline has NOT said anything - the exec may have happened, or it
+    may not, and the credentials of a process that is still running
+    are not the credentials of the program that ran - so the
+    observation is NOT a measurement, and the child is left to the
+    supervisor and to the cgroup that own it.  The exit of a child
+    that was killed at the deadline is written down when it is found,
+    but it does NOT make the observation a measurement: what happens
+    after the deadline is not an answer of the kernel about the exec.
+
+    NO PATH OF THIS FUNCTION WAITS FOR EVER, AND NONE OF THEM WAITS
+    PAST THE DEADLINE.  The wait for the exit is a NON-BLOCKING wait
+    with a deadline, the look for the exit of a killed child is a
+    single non-blocking look, and the reap at the end is non-blocking
+    as well: a child in a state of the kernel that SIGKILL does not
+    end would otherwise hang the whole measurement, and a measurement
+    that hangs proves nothing.  A child that did not exit is NOT a
+    measurement: the observation says so, and the cleanup of such a
+    child belongs to the supervisor and to the cgroup, and not to this
+    function.
     """
 
     seen: list[list[str]] = []
-    end = time.monotonic() + deadline
     killed = False
     kill_error = ""
     alive = True
-    while time.monotonic() < end:
+    while time.monotonic() < deadline:
         try:
             text = Path(f"/proc/{pid}/status").read_text()
         except OSError:
@@ -676,7 +712,28 @@ def observe_child(pid: int, deadline: float = 1.0, kill: bool = True) -> ChildOb
             alive = False
             break
         time.sleep(0.002)
-    if alive and kill:
+    # The exit is looked for ONCE and WITHOUT waiting: the zombie holds
+    # the credentials of the process that exited, and a child that is
+    # still running has no exit to look for.  A child that had already
+    # exited when the deadline passed is NOT killed: a kill sent to a
+    # corpse is a kill the probe did not need, and the record would
+    # claim a kill that never happened.
+    exit_status: int | None = None
+    exit_code: int | None = None
+    # A child that was still there AT THE DEADLINE has not said
+    # anything, and nothing that happens AFTER the deadline may turn
+    # it into an answer: the flag says so from the start, and only a
+    # child that had already exited takes it away.
+    did_not_exit = True
+    info = _exit_of(pid)
+    if info is not None:
+        # The child had exited on its own, and its corpse holds the
+        # credentials of the process that exited.  That is a fact
+        # about the kernel, and it is read.
+        exit_status = info.si_status
+        exit_code = info.si_code
+        did_not_exit = False
+    elif alive and kill:
         # The child is still there at the deadline: it is killed, and
         # the kill is recorded.  A kill that could not be sent is NOT
         # a kill that was sent: the error is kept, and the record
@@ -688,33 +745,20 @@ def observe_child(pid: int, deadline: float = 1.0, kill: bool = True) -> ChildOb
             kill_error = repr(exc)
         else:
             killed = True
-    exit_status: int | None = None
-    exit_code: int | None = None
-    # The child is waited for WITHOUT reaping it: the zombie holds
-    # the credentials of the process that exited.  The wait is not a
-    # block for ever: a child that does not die is a child the
-    # measurement stops waiting for.
-    give_up = time.monotonic() + 1.0
-    while True:
-        try:
-            info = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
-        except ChildProcessError:
-            break
-        except OSError:
-            break
+        # And the exit is looked for ONE more time, without waiting:
+        # the kill has been sent, and a child that the kernel has not
+        # yet finished with has not said anything.  The deadline has
+        # passed, and a wait after it would be a wait the probe did
+        # not promise.
+        info = _exit_of(pid)
         if info is not None:
-            # si_status is the exit status of the child, and si_code
-            # says HOW it ended: CLD_EXITED, CLD_KILLED and the rest.
+            # The child is gone, and the exit is written down for the
+            # record, but it does NOT make the observation a
+            # measurement: the child was still there at the deadline,
+            # and what happens after the deadline is not an answer of
+            # the kernel about the exec.
             exit_status = info.si_status
             exit_code = info.si_code
-            break
-        if time.monotonic() > give_up:
-            break
-        time.sleep(0.005)
-    # The exit was NOT confirmed: the child either did not die, or it
-    # died where nobody could read it.  Neither is an answer of the
-    # kernel about an exec, and the observation says so.
-    did_not_exit = exit_status is None and exit_code is None
     status: dict[str, str] = {}
     try:
         status = _status_of(pid)
@@ -893,6 +937,22 @@ def probe_deadline(seconds: float) -> float:
     return time.monotonic() + seconds
 
 
+PROBE_SECONDS = 3.0
+"""The budget of the probe of ONE program.
+
+A program that asks for a password may take a second to fail, and a
+probe that gives up before the program had its answer measures
+NOTHING: a child that was still there at the deadline may not have
+execed at all, and the credentials of a process that never ran are
+not the credentials of the program that ran.
+
+The budget is therefore a budget of the PROGRAM, and not the
+patience of the experiment with a program that is still thinking.
+It is bounded all the same: a program that hangs is killed when the
+budget is over, and the probe of it measures nothing.
+"""
+
+
 def read_pipe_text(fd: int, deadline: float) -> tuple[str, bool]:
     """Whatever a child wrote to a pipe, as text, and whether it was all.
 
@@ -1040,8 +1100,10 @@ def observe_probe(
         baseline_complete = True
     else:
         baseline, baseline_complete = read_baseline(baseline_fd, deadline)
-    remaining = max(0.0, deadline - time.monotonic())
-    observed = observe_child(pid, remaining)
+    # The child is observed against the SAME absolute moment as the
+    # pipes: whatever the pipes have spent of the budget is what the
+    # child has left, and no new budget is started here.
+    observed = observe_child(pid, deadline)
     return ProbeOutcome(
         observed=replace(observed, pipes_complete=pipes_complete and baseline_complete),
         error_text=error_text,
@@ -1051,7 +1113,7 @@ def observe_probe(
     )
 
 
-def _exec_probe(binary: str, deadline: float = 1.0) -> dict[str, object]:
+def _exec_probe(binary: str, deadline: float = PROBE_SECONDS) -> dict[str, object]:
     """Execute a program and ask what the kernel gave it.
 
     The question is whether the EXEC gave the program more rights than

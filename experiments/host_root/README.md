@@ -84,7 +84,7 @@ the kernel cannot be made by a process that may not touch the kernel.
 
 The same suite runs anywhere: as an unprivileged user it SKIPS the 26
 acceptance tests with the reason "the host-root experiment needs root:
-this session is uid 1000", and the 53 tests that need no root still
+this session is uid 1000", and the 60 tests that need no root still
 run.  Those two numbers are not written by hand: a test in the suite
 counts the tests of the suite and fails when this README names another
 number.
@@ -666,9 +666,10 @@ process is there.
 
 And the UNIT itself is part of the verdict: the crash is a clean crash
 only when the unit is stopped and says so - `ActiveState` is
-`inactive` or `failed`, and the state was READ, not waited for
-until it times out.  A unit that did not stop in time is a cleanup
-that did not happen, whatever the state of the workload says.
+`inactive`, or `failed` with a substate that is known to be final,
+and the state was READ, not waited for until it times out.  A unit
+that did not stop in time is a cleanup that did not happen, whatever
+the state of the workload says.
 
 The unit of the experiment is stopped at the end, and the state of
 the unit is asked of the manager afterwards: a unit that is still
@@ -1261,6 +1262,25 @@ experiment that the host produced, and what they were:
     record, and a state that is unknown is a failed shutdown and not a
     clean one.
 
+68. **A probe that had one deadline and a wait of its own.**  The pipes
+    of the probe and the child of the probe were measured against the
+    same moment, but the observation of the child was given what was
+    LEFT of it, and after the kill it waited for the exit of a child
+    that does not end for a second of its own.  The observation is
+    given the SAME moment that the pipes were given, and nothing waits
+    past it: the child that is still there at the deadline is killed,
+    the kill is CHECKED, the exit is looked for ONCE and WITHOUT
+    waiting, and a child that did not exit before the deadline is not
+    a measurement - not even when the kill worked and the exit turned
+    up a moment later.
+
+69. **A failed unit with an unknown substate was a stopped unit.**
+    Every substate that was not `running` and not `auto-restart` was
+    read as a unit that was stopped, and an EMPTY substate says
+    nothing at all.  Only the substates that are known to be final
+    say that a unit is stopped now, and an unknown substate is an
+    unknown state - and an unknown state is never a proven shutdown.
+
 ## The history of this experiment
 
 The rounds of review that shaped this experiment, and what each of them
@@ -1365,7 +1385,7 @@ so is this file.
 | `driver.py` | the side of the experiment that is NOT in the unit: the host matrix, the crash, the faults |
 | `poc-supervisor.service.in` | the unit, with the two policies that are measured |
 | `install.sh` | the workload identity and the unit |
-| `test_experiment.py` | 53 tests that need no root, 26 that need a root host |
+| `test_experiment.py` | 60 tests that need no root, 26 that need a root host |
 | `DEVELOPMENT.md` | the history of the review rounds that shaped this experiment |
 
 The scripts of this experiment put their own directory on `sys.path`,

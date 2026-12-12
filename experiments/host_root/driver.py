@@ -274,8 +274,16 @@ def unit_active_state() -> dict[str, object]:
         verdict = "stopped"
     elif state == "failed":
         # A unit that failed is not running, and the substate says
-        # whether something of it is still there.
-        verdict = "running" if sub in ("running", "auto-restart") else "stopped"
+        # whether something of it is still there.  Only the substates
+        # that are KNOWN to be final say that: an empty substate, or
+        # one this driver does not know, is an unknown state, and an
+        # unknown state is never a unit that is stopped.
+        if sub == "failed":
+            verdict = "stopped"
+        elif sub in ("running", "auto-restart"):
+            verdict = "running"
+        else:
+            verdict = "unknown"
     else:
         verdict = "unknown"
     return {

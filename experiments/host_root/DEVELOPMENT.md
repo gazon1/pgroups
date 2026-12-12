@@ -166,6 +166,43 @@ state of the unit is now READ, the exit code and the error of the
 command are part of the record, and a state that is unknown is a failed
 shutdown and not a clean one.
 
+## The tenth round
+
+The tenth round found two more, and both of them are about the meaning
+of a word.
+
+The probe had ONE deadline, but the deadline was not ONE deadline: the
+pipes were read against it, and the child was then given what was LEFT
+of it, and after that the observation waited for the exit of a killed
+child for a second of its own.  The observation is now given the SAME
+moment that the pipes were given, and nothing waits past it: the child
+that is still there at the deadline is killed, the kill is CHECKED, the
+exit is looked for ONCE and WITHOUT waiting, and a child that did not
+exit before the deadline is NOT a measurement - not even when the kill
+worked and the exit turned up a moment later, because what happens
+after the deadline is not an answer of the kernel about the exec.  The
+child that is left is the duty of the supervisor that owns it, and the
+supervisor registers every child of every probe.
+
+And the state of the unit was read with a rule that said everything
+that was not "running" and not "auto-restart" was stopped: a unit that
+FAILED with an EMPTY substate, or with a substate nobody knows, was a
+unit that was stopped.  Only the substates that are known to be final
+say that now, and an unknown substate is an unknown state - and an
+unknown state is never a proven shutdown.
+
+One thing came out of the tighter rule, and it is worth writing down:
+the budget of the probe of ONE program is now three seconds, and not
+the second it was.  A program that asks for a password - `su` on a
+Debian host asks PAM - takes about a second to fail, and the old code
+did not measure that at all: it killed the child at the deadline and
+then read the corpse of it, and the corpse of a child that was killed
+between the exec and its answer was read as the answer of the program.
+With the rule of this round that corpse is not an answer any more, so
+the program needs the time it needs: the budget is a budget of the
+PROGRAM, and it is still bounded - a program that hangs is killed when
+the budget is over, and the probe of it measures nothing.
+
 ## What was tried and NOT done
 
 - **The privilege drop was NOT replaced with `setpriv`.**  The two are

@@ -1060,7 +1060,7 @@ class Supervisor:
             "environment": environment,
         }
 
-    def control_setuid_probe(self, deadline: float = 1.0) -> dict[str, object]:
+    def control_setuid_probe(self, deadline: float = workload.PROBE_SECONDS) -> dict[str, object]:
         """The same exec WITHOUT no_new_privs: the control of the control.
 
         The workload cannot get root back, and the REASON is asked
