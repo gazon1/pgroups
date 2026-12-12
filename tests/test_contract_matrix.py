@@ -24,6 +24,10 @@ THE RULES OF THIS GATE, in one place:
    carry the work past the budget. The budget bounds the WAITING, and not
    the clock of the machine: a request that is already running is not cut
    short, and the budget stops the next one.
+   Every file of a consumer - its tests, its `pyproject.toml` and the
+   files that would compete with that `pyproject.toml` - is asked for
+   with that one budget, and none of them starts a request after the
+   budget is spent.
 5. MATRIX COMPLETENESS. Every row of the matrix is a valid row of four
    cells, every contract area of the library is named, and every contract
    test that was chosen is named in the row of its contract.
@@ -125,6 +129,13 @@ PYTEST_DEFAULTS: dict[str, list[str]] = {
 # commit: the checker has to know that the names of the matrix are names
 # that consumer collects.
 PYPROJECT = "pyproject.toml"
+
+# The files that would be the configuration of a consumer INSTEAD of its
+# `pyproject.toml`: pytest reads `pytest.ini` first, and a `tox.ini` or a
+# `setup.cfg` with a pytest section beside it. Their absence at the root
+# of a consumer is what the checker expects, and their presence is a
+# failure: the checker would be reading the wrong settings.
+COMPETING_CONFIGS = ("pytest.ini", "tox.ini", "setup.cfg")
 
 # The contract tests that were chosen, and the gaps that were measured.
 # They are here and not in the document, because the document is the map
@@ -307,6 +318,10 @@ class ConsumerSourceError(Exception):
 
 class HttpStatusError(ConsumerSourceError):
     """The server answered, and the answer was NO."""
+
+    def __init__(self, message: str, code: int | None = None) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 class TransientHttpError(ConsumerSourceError):
@@ -707,7 +722,7 @@ def _classify_http(url: str, error: urllib.error.HTTPError, wall=_utcnow) -> Con
     """An HTTP answer is either the answer, or an invitation to come back."""
     if _is_transient_status(error.code):
         return TransientHttpError(url, error.code, _retry_after(error, wall))
-    return HttpStatusError(f"{url} answered {error.code}")
+    return HttpStatusError(f"{url} answered {error.code}", error.code)
 
 
 def _classify_transport(url: str, error: BaseException) -> ConsumerSourceError:
@@ -773,6 +788,7 @@ def _attempt(url: str, timeout: float, fetch, wall=_utcnow) -> str:
 def _consumer_sources(
     repo: str,
     paths: set[str],
+    optional: frozenset[str] = frozenset(),
     fetch=_fetch,
     sleep=time.sleep,
     now=time.monotonic,
@@ -793,6 +809,13 @@ def _consumer_sources(
     spends WAITING - the timeouts of the requests and the waits between
     them - and not the clock of the machine: a request that is already
     running is not cut short, and the deadline stops the NEXT one.
+
+    A file that is OPTIONAL and that is not there - a 404, a 410 - is
+    simply not in the answer: the question was whether it is there, and
+    the answer was no. Every other failure of an optional file is a
+    failure of the fetch and not an absence: a TLS that is not right and
+    an error this checker does not know are failures, and a server that
+    stays down is tried again and then fails.
     """
     if deadline is None:
         deadline = now() + BUDGET
@@ -806,7 +829,9 @@ def _consumer_sources(
             try:
                 sources[path] = _attempt(url, min(PER_REQUEST, remaining), fetch, wall)
                 break
-            except HttpStatusError:
+            except HttpStatusError as error:
+                if path in optional and error.code in (404, 410):
+                    break
                 raise
             except (TlsError, UnknownSourceError):
                 raise
@@ -896,6 +921,23 @@ def _check_collection_settings(
             raise MatrixError(f"{repo}: {function} is not a function pytest collects: {functions}")
 
 
+def _check_root_config(repo: str, sources: dict[str, str]) -> None:
+    """The configuration of the consumer is the `pyproject.toml` the
+    checker read, and not another file beside it.
+
+    pytest reads `pytest.ini` first, and a `tox.ini` or a `setup.cfg`
+    with a pytest section beside it, so a consumer with one of them at
+    its root collects its tests by rules the checker cannot see, and the
+    settings the checker read would be the wrong ones.
+    """
+    for name in COMPETING_CONFIGS:
+        if name in sources:
+            raise MatrixError(
+                f"{repo}: {name} at the root is the configuration pytest reads, "
+                f"and not the {PYPROJECT} the checker read"
+            )
+
+
 def _document_references(text: str) -> dict[str, list[str]]:
     """The consumer references of the WHOLE document: the table and the
     prose around it. A reference in the prose is a reference too."""
@@ -931,13 +973,15 @@ def _verify_consumers(
         paths = {_split(reference)[1] for reference in found}
         sources = _consumer_sources(
             repo,
-            paths | {PYPROJECT},
+            paths | {PYPROJECT} | set(COMPETING_CONFIGS),
+            optional=frozenset(COMPETING_CONFIGS),
             fetch=fetch,
             sleep=sleep,
             now=now,
             deadline=deadline,
             wall=wall,
         )
+        _check_root_config(repo, sources)
         settings = _collection_settings(sources[PYPROJECT])
         names = {name for reference in found if (name := _split(reference)[2])}
         _check_collection_settings(repo, settings, paths, names)
@@ -1020,13 +1064,23 @@ def _document_with(rows: list[list[str]], gaps: dict[str, list[str]] | None = No
     return NL.join(lines)
 
 
-def _fake_fetch(body: str, pyproject: str = "[tool.pytest.ini_options]\n"):
-    """A fetch that answers the same body for every file, and a pyproject
-    for the settings of the consumer."""
+def _fake_fetch(
+    body: str,
+    pyproject: str = "[tool.pytest.ini_options]\n",
+    root: dict[str, str] | None = None,
+):
+    """A fetch that answers the same body for every file, a pyproject
+    for the settings of the consumer, and NOTHING for the files that
+    would compete with that pyproject."""
 
     def fetch(url: str, timeout: float) -> str:
         if url.endswith(PYPROJECT):
             return pyproject
+        name = url.rsplit("/", 1)[-1]
+        if name in COMPETING_CONFIGS:
+            if root and name in root:
+                return root[name]
+            raise _http_error(404)
         return body
 
     return fetch
@@ -2206,8 +2260,11 @@ def _budgeted_fetch(clock: _Clock, timeouts: list[float], step: float):
     def fetch(url: str, timeout: float) -> str:
         timeouts.append(timeout)
         clock.moment += step
-        if url.endswith(PYPROJECT):
+        name = url.rsplit("/", 1)[-1]
+        if name == PYPROJECT:
             return "[tool.pytest.ini_options]\n"
+        if name in COMPETING_CONFIGS:
+            raise _http_error(404)
         return "def test_a_thing():\n    pass\n"
 
     return fetch
@@ -2226,12 +2283,36 @@ def test_the_budget_is_one_budget_for_the_two_consumers() -> None:
 
     _verify_consumers(
         _both_consumers(),
-        fetch=_budgeted_fetch(clock, timeouts, 9.0),
+        fetch=_budgeted_fetch(clock, timeouts, 3.0),
         sleep=lambda seconds: None,
         now=clock.time,
     )
 
-    assert timeouts == [PER_REQUEST, PER_REQUEST, PER_REQUEST, 3.0], timeouts
+    # five requests for each consumer: the test file, the pyproject and
+    # the three files that would compete with it
+    assert len(timeouts) == 10, timeouts
+    assert timeouts[:7] == [PER_REQUEST] * 7, timeouts
+    assert timeouts[-1] < PER_REQUEST, timeouts
+
+
+def test_the_configuration_of_a_consumer_shares_the_budget_of_the_tests() -> None:
+    """The files that would compete with the `pyproject.toml` are asked
+    with the SAME budget as the test files, and not with a budget of
+    their own."""
+    clock = _Clock()
+    timeouts: list[float] = []
+
+    _verify_consumers(
+        _both_consumers(),
+        fetch=_budgeted_fetch(clock, timeouts, 3.0),
+        sleep=lambda seconds: None,
+        now=clock.time,
+    )
+
+    # the eighth request is the `setup.cfg` of the SECOND consumer, and
+    # it gets what is left of the budget and not a fresh one
+    assert len(timeouts) == 10, timeouts
+    assert timeouts[7] < PER_REQUEST, timeouts
     assert timeouts[-1] < PER_REQUEST, timeouts
 
 
@@ -2355,33 +2436,154 @@ def test_the_pinned_consumers_collect_the_way_the_matrix_assumes() -> None:
         assert settings == PYTEST_DEFAULTS, (repo, settings)
 
 
-def _root_file_at(repo: str, name: str) -> str | None:
-    """The content of a file at the root of the consumer, or None when
-    there is no such file at the pinned commit.
-
-    This is a QUESTION about the tree of the consumer, and not a file the
-    check needs: a 404 here means that the file is not there, and not that
-    the check failed.
-    """
-    url = _url(repo, name)
-    try:
-        with urllib.request.urlopen(url, timeout=PER_REQUEST) as response:
-            return response.read().decode("utf-8")
-    except urllib.error.HTTPError as error:
-        if error.code in (404, 410):
-            return None
-        raise
-    except (urllib.error.URLError, OSError) as error:
-        if _in_ci():
-            pytest.fail(f"the consumer sources are not there and this is CI: {error}")
-        pytest.skip(f"the consumer sources are not available: {error}")
-
-
-def test_the_root_pyproject_is_the_configuration_of_the_pinned_consumers() -> None:
+def test_a_competing_configuration_at_the_root_of_a_consumer_is_refused() -> None:
     """A `pytest.ini`, a `tox.ini` or a `setup.cfg` at the root of a
     consumer would be the configuration pytest reads INSTEAD of the
     `pyproject.toml`, and the checker would then read the wrong
     settings."""
-    for repo in PINS:
-        for name in ("pytest.ini", "tox.ini", "setup.cfg"):
-            assert _root_file_at(repo, name) is None, (repo, name)
+    for name in COMPETING_CONFIGS:
+        rows = _one_row()
+
+        with pytest.raises(MatrixError):
+            _verify_consumers(
+                _consumer_references(rows),
+                fetch=_fake_fetch("def test_a_thing():\n    pass\n", root={name: "[pytest]\n"}),
+            )
+
+
+def test_the_documents_do_not_promise_an_enforcement_that_is_not_there() -> None:
+    """The map is an INVENTORY, and the documents say so. A promise
+    that a change made here breaks a consumer's test today is a promise
+    the gate does not keep, and the gate is what these documents are
+    about."""
+    documents = {
+        "docs/contract-matrix.md": _document(),
+        "README.md": (ROOT / "README.md").read_text(encoding="utf-8"),
+        "CHANGELOG.md": (ROOT / "CHANGELOG.md").read_text(encoding="utf-8"),
+    }
+    for path, text in documents.items():
+        # the lines of a document are wrapped, and a phrase is not
+        text = " ".join(text.split())
+        assert "cross-repository compatibility gate" in text, path
+        assert "a broken test, in the library and in the consumer" not in text, path
+        assert "has to reach them as a broken test" not in text, path
+
+
+# THE FILES THAT MAY COMPETE WITH THE PYPROJECT OF A CONSUMER
+
+
+def _fetch_failing_on(names: set[str], error: Exception):
+    """A fetch that answers every file but the named ones, which it
+    fails with, and the list of the urls it was asked for. The files that
+    would compete with the `pyproject.toml` are not there."""
+    asked: list[str] = []
+
+    def fetch(url: str, timeout: float) -> str:
+        asked.append(url)
+        name = url.rsplit("/", 1)[-1]
+        if name in names:
+            raise error
+        if name in COMPETING_CONFIGS:
+            raise _http_error(404)
+        if name == PYPROJECT:
+            return "[tool.pytest.ini_options]\n"
+        return "def test_a_thing():\n    pass\n"
+
+    return fetch, asked
+
+
+def test_a_tls_failure_of_a_configuration_file_is_a_failure_and_not_a_skip() -> None:
+    """A certificate that is not trusted is not a network that is not
+    there, and it may never become a local skip."""
+    for ci in (True, False):
+        fetch, _asked = _fetch_failing_on(
+            {"pytest.ini"},
+            urllib.error.URLError(ssl.SSLCertVerificationError("certificate verify failed")),
+        )
+
+        with pytest.raises(pytest.fail.Exception):
+            _consumer_check(
+                _consumer_references(_one_row()),
+                fetch=fetch,
+                ci=ci,
+                sleep=lambda s: None,
+            )
+
+
+def test_a_503_of_a_configuration_file_is_tried_again_and_the_check_passes() -> None:
+    """A busy server is tried again, and the answer that comes after is
+    the answer the check takes."""
+    asked: list[str] = []
+
+    def fetch(url: str, timeout: float) -> str:
+        name = url.rsplit("/", 1)[-1]
+        if name == "pytest.ini":
+            asked.append(url)
+            if len(asked) == 1:
+                raise _http_error(503)
+            raise _http_error(404)
+        if name in COMPETING_CONFIGS:
+            raise _http_error(404)
+        if name == PYPROJECT:
+            return "[tool.pytest.ini_options]\n"
+        return "def test_a_thing():\n    pass\n"
+
+    _consumer_check(
+        _consumer_references(_one_row()),
+        fetch=fetch,
+        ci=False,
+        sleep=lambda s: None,
+    )
+
+    assert len(asked) == 2, asked
+
+
+def test_a_404_and_a_410_mean_that_an_optional_file_is_not_there() -> None:
+    """The absence of an optional file is an answer, and it is asked
+    once: a permanent answer is not tried again."""
+    for code in (404, 410):
+        fetch, asked = _fetch_failing_on({"pytest.ini"}, _http_error(code))
+
+        _consumer_check(
+            _consumer_references(_one_row()),
+            fetch=fetch,
+            ci=False,
+            sleep=lambda s: None,
+        )
+
+        assert len(asked) == 5, (code, asked)
+
+
+def test_a_network_that_is_not_there_is_tried_again_the_ordinary_number_of_times() -> None:
+    """The optional files use the retry policy of every other file: a
+    refused connection is tried again, and it is a skip on a
+    developer's own machine when it stays that way."""
+    fetch, asked = _fetch_failing_on(
+        {"pytest.ini"},
+        urllib.error.URLError(ConnectionRefusedError("connection refused")),
+    )
+
+    with pytest.raises(pytest.skip.Exception):
+        _consumer_check(
+            _consumer_references(_one_row()),
+            fetch=fetch,
+            ci=False,
+            sleep=lambda s: None,
+        )
+
+    assert len([url for url in asked if url.endswith("pytest.ini")]) == ATTEMPTS, asked
+
+
+def test_a_network_that_is_not_there_of_a_configuration_file_is_a_failure_in_ci() -> None:
+    fetch, _asked = _fetch_failing_on(
+        {"pytest.ini"},
+        urllib.error.URLError(ConnectionRefusedError("connection refused")),
+    )
+
+    with pytest.raises(pytest.fail.Exception):
+        _consumer_check(
+            _consumer_references(_one_row()),
+            fetch=fetch,
+            ci=True,
+            sleep=lambda s: None,
+        )

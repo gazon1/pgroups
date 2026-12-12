@@ -101,6 +101,12 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   a wait may not carry the work past the budget of the WHOLE check, which the
   two consumers SHARE. A TLS failure is not a network that is not there and
   is never a skip, and an error the checker does not know is a failure too.
+  Every file of a consumer is asked for with that one machinery and that one
+  budget: the test files, the `pyproject.toml` that says how the consumer
+  collects its tests, and the `pytest.ini`, `tox.ini` and `setup.cfg` that
+  would take that job away from it. The absence of one of those last three
+  is an answer and not a failure, and an error while asking for one is a
+  failure and not an absence.
   The nine rules of the gate are written out in
   `docs/contract-matrix.md` under "The invariants".
   What the check proves is that a name EXISTS and not that it MEANS what the

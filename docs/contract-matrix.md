@@ -89,6 +89,10 @@ settings are read from the root `pyproject.toml` of the
 consumer, which is the file pytest reads when there is no `pytest.ini`
 beside it: neither of the two consumers has a `pytest.ini`, a `tox.ini` or
 a `setup.cfg` at its root, and the check FAILS when one of them appears.
+Those three files are asked for with the SAME machinery, the SAME retry
+policy and the SAME budget as the test files of the consumer: their
+absence is an answer and not a failure, and an error while asking for
+them is a failure and not an absence.
 
 The checker is STRICT, and it fails where it cannot answer. A row that is
 malformed is refused and not dropped, a reference that is twice in one cell
@@ -137,6 +141,12 @@ server is a gate that answers wrongly.
   server, and not that there is no server. An error the checker does not
   know is a failure too, because a gate that does not know what happened
   may not skip. An HTTP answer is never a skip either.
+- A file that MAY NOT BE THERE - a `pytest.ini`, a `tox.ini`, a
+  `setup.cfg` at the root of a consumer - is asked for with the same
+  machinery as every other file. Its absence - a 404, a 410 - is an
+  answer and not a failure, and every other failure of it is a failure
+  and not an absence: a TLS failure, an error the checker does not know
+  and a server that stays down are all failures of the fetch.
 - The whole check is bounded: the requests, the timeout of one request, the
   number of the tries and ONE budget for the whole check - the two
   consumers share that budget, and the second one does not get a fresh one
@@ -293,7 +303,10 @@ them.
    request, the number of the tries and ONE budget for the whole check are
    all bounded, and the two consumers share that budget. A transient answer
    is tried again, and the wait may not carry the work past the budget. The
-   budget bounds the waiting, and not the clock of the machine.
+   budget bounds the waiting, and not the clock of the machine. Every file
+   of a consumer - its tests, its `pyproject.toml` and the files that
+   would compete with that `pyproject.toml` - is asked for with that one
+   budget, and none of them starts a request after the budget is spent.
 5. MATRIX COMPLETENESS. Every row of the matrix is a row of four cells with
    a contract and a proof in it, a broken row is refused and not dropped,
    every contract area of the library is named, and every contract test that

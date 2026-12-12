@@ -846,6 +846,13 @@ gaps, no claim of semantic equivalence and no runtime coupling - and they
 are written out one by one in `docs/contract-matrix.md` under "The
 invariants".
 
+Every file of a consumer is asked for with the SAME machinery, the same
+retry policy and the same budget: the test files, the `pyproject.toml` that
+says how the consumer collects its tests, and the `pytest.ini`, `tox.ini`
+and `setup.cfg` that would take that job away from it. The absence of one
+of those last three is an answer and not a failure, and an error while
+asking for one is a failure and not an absence.
+
 ## The experiments
 
 Two directories measure things the package deliberately does NOT do. They
