@@ -74,22 +74,49 @@ def _hostname() -> str:
         return f"<unreadable: {exc}>"
 
 
+def _fd_namespace(fd: int) -> dict:
+    """What namespace a descriptor really is, read from the kernel.
+
+    The identity is the inode of `/proc/self/fd/<fd>`: a descriptor that was
+    not inherited, or that points at something else, is a fact about the fd
+    and not about `setns` - and a `setns` refusal is only a measurement of
+    the boundary when the descriptor is really the host's namespace.
+    """
+
+    try:
+        target = os.readlink(f"/proc/self/fd/{fd}")
+    except OSError as exc:
+        return {"readable": False, "errno": exc.errno, "error": exc.strerror}
+    return {"readable": True, "target": target}
+
+
 def _setns_fd_probe(fd: int) -> dict:
     """Whether this process may JOIN the namespace of a descriptor it was given.
 
     The descriptor was opened by the parent, which may read it, so the only
     thing measured here is the `setns()` itself - the kernel's answer to a
-    process that tries to enter a namespace it does not own.
+    process that tries to enter a namespace it does not own.  What the
+    descriptor IS is recorded beside the answer: a refusal of a descriptor
+    that is not the host's namespace would prove nothing about the boundary.
     """
 
+    identity = _fd_namespace(fd)
+    if not identity["readable"]:
+        return {
+            "joined": False,
+            "opened": False,
+            "setns_attempted": False,
+            "fd": identity,
+        }
     try:
         os.setns(fd, 0)
-        return {"joined": True, "opened": True, "setns_attempted": True}
+        return {"joined": True, "opened": True, "setns_attempted": True, "fd": identity}
     except OSError as exc:
         return {
             "joined": False,
             "opened": True,
             "setns_attempted": True,
+            "fd": identity,
             "errno": exc.errno,
             "error": exc.strerror,
         }
@@ -209,7 +236,12 @@ def _setup_hostname(name: str) -> dict:
 
 
 def _setup_lo_up() -> dict:
-    return layers.set_lo_up()
+    result = layers.set_lo_up()
+    # The flags are one fact and the traffic is another: the loopback is
+    # probed after it was asked to come up, and the probe is a real connect
+    # to a listener on 127.0.0.1 - not the IFF_UP bit.
+    result["loopback_after"] = layers.loopback_probe()
+    return result
 
 
 def _setup_shm() -> dict:
@@ -325,28 +357,93 @@ def _pid_child(proc_target: str, linger: bool = False) -> dict:
     return report
 
 
+def _probe_syscall() -> dict:
+    """Try the syscall the deny filter blocks, and say exactly what happened.
+
+    The syscall is `unshare(CLONE_NEWUSER)`, and it is chosen because it
+    SUCCEEDS on this host when it is permitted: a probe that can only fail
+    for a reason of its own (a mount to a path that does not exist) cannot
+    tell "allowed" from "denied by something else".  Here a permitted call
+    returns 0, a seccomp-denied one raises EPERM, and any other errno is an
+    inconclusive measurement - not a success.
+    """
+
+    try:
+        os.unshare(os.CLONE_NEWUSER)
+    except OSError as exc:
+        return {
+            "succeeded": False,
+            "errno": exc.errno,
+            "error": exc.strerror,
+            "allowed": False,
+            "denied": exc.errno == errno.EPERM,
+            "conclusive": exc.errno == errno.EPERM,
+        }
+    return {"succeeded": True, "errno": None, "allowed": True, "denied": False, "conclusive": True}
+
+
+def _probe_in_child() -> dict:
+    """Run the probe in a CHILD, so its namespace never reaches this process.
+
+    The probe really creates a user namespace when it succeeds, and a
+    namespace cannot be undone: run in the runner it would change the
+    runner's own namespaces (and make the inode comparison of the layers
+    read a namespace nobody asked for).  A child inherits the seccomp filter
+    across the fork, so a filtered probe is the same filter, measured where
+    it may be measured.
+    """
+
+    read_fd, write_fd = os.pipe()
+    pid = os.fork()
+    if pid == 0:  # pragma: no cover - the child never returns
+        os.close(read_fd)
+        try:
+            answer = _probe_syscall()
+        finally:
+            os.write(write_fd, json.dumps(answer).encode())
+            os.close(write_fd)
+            os._exit(0)
+    os.close(write_fd)
+    chunks = []
+    while True:
+        chunk = os.read(read_fd, 4096)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    os.close(read_fd)
+    os.waitpid(pid, 0)
+    try:
+        return json.loads(b"".join(chunks))
+    except ValueError:
+        return {"error": b"".join(chunks).decode(errors="replace")}
+
+
 def _seccomp(profile: str) -> dict:
-    # The probe is a mount in a directory that does not exist: a permitted
-    # mount fails with ENOENT (the path is missing, not the permission) and
-    # a denied one with EPERM.  Any OTHER errno is not read as "allowed": the
-    # filter was supposed to permit exactly this call, and an unexpected
-    # answer is an inconclusive measurement and not a success.
+    # The CONTROL is the same syscall with NO filter: it must really succeed,
+    # or "the deny filter blocked it" would be a claim about a call that
+    # fails anyway.  The probe then runs again in a child that INHERITED the
+    # filter, so the filter is what changed between the two answers.
+    control = _probe_in_child()
     try:
         layers.install_seccomp(profile)
     except layers.SeccompRefused as exc:
-        return {"installed": False, "profile": profile, "errno": exc.errno, "error": str(exc)}
-    except ValueError as exc:
-        return {"installed": False, "profile": profile, "error": str(exc)}
-    try:
-        layers.mount("none", "/poc-seccomp-probe", "tmpfs", 0)
-        probe = {"errno": None, "allowed": True, "conclusive": False, "why": "the mount succeeded"}
-    except OSError as exc:
-        probe = {
+        return {
+            "installed": False,
+            "profile": profile,
             "errno": exc.errno,
-            "allowed": exc.errno == errno.ENOENT,
-            "conclusive": exc.errno in (errno.ENOENT, errno.EPERM),
+            "error": str(exc),
+            "control": control,
         }
-    return {"installed": True, "profile": profile, "probe": probe, "status": _status()}
+    except layers.SeccompCompileError as exc:
+        return {"installed": False, "profile": profile, "compile_error": str(exc)}
+    probe = _probe_in_child()
+    return {
+        "installed": True,
+        "profile": profile,
+        "probe": probe,
+        "control": control,
+        "status": _status(),
+    }
 
 
 def main(argv: list[str]) -> int:

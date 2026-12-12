@@ -80,9 +80,10 @@ The scenarios are:
 | `uts` | the hostname of the namespace |
 | `seccomp` | allow, deny, and a profile the kernel cannot install |
 | `lsm` | the LSM label the workload carries |
-| `bwrap` | what Bubblewrap gives with `--unshare-all` and with a subset, and its filesystem guarantees (ro-bind, propagation, symlink) |
+| `bwrap` | what Bubblewrap gives with `--unshare-all` and with a subset, its filesystem guarantees (ro-bind, propagation, symlink), and what it creates when NO namespace is asked for |
 | `profiles` | the named profiles, and no layer enabled that was not asked |
 | `pid-paths` | the host pid lookup and the stop path across the PID namespace |
+| `supervisor-death` | the chain supervisor -> bwrap -> workload -> descendant when the SUPERVISOR is SIGKILLed, with and without a PID namespace |
 
 ## The matrix
 
@@ -236,6 +237,141 @@ the sandbox does not propagate to the host, and the symlink bwrap made
 resolves.  The namespaces the run did NOT ask for keep the HOST's inode,
 which is compared - a subset is "the host's inode unchanged", not "absent
 from the listing".
+
+### 9. Bubblewrap makes a mount namespace and a user namespace by itself
+
+The backend's own limitations are MEASURED, not assumed.  A `bwrap` run that
+asks for NO namespace still changes the mount namespace (bwrap has to make
+one to build the sandbox) and, on this unprivileged host, the user namespace.
+The other four namespaces keep the host's inode.  A profile therefore cannot
+promise the ABSENCE of a namespace the backend creates on its own: the
+effective capabilities have to carry what is really there (invariant I2), and
+`For a capability a backend cannot turn off, the honest answer is
+"limitation" and not "measured off"`.
+
+### 10. The workload does not always die with its supervisor
+
+The supervisor here is the process that STARTS bwrap, and it is the one that
+is SIGKILLed - not bwrap.  The chain is
+`supervisor -> bwrap(--die-with-parent) -> workload -> descendant`, and the
+workload writes a marker, forks a descendant, and sleeps.
+
+- **bwrap dies with the supervisor.**  `--die-with-parent` is the kernel's
+  `PR_SET_PDEATHSIG`-style guarantee, and the measured record shows bwrap is
+  gone after the supervisor is killed (exit `-9`) in both modes.
+- **With a PID namespace, nothing survives.**  bwrap is the init of the
+  namespace, and the death of an init sends `SIGKILL` to every process of its
+  namespace: the workload and the descendant are gone too.
+- **Without a PID namespace, a descendant can survive.**  bwrap and the
+  workload leader die, but a descendant that reparented away from the leader
+  is not covered by `--die-with-parent`.  This is a real limit, recorded and
+  not hidden: `--die-with-parent` covers the CHAIN OF PARENTS, and a process
+  that left that chain is not in it.  It is exactly why cgroup ownership (I4)
+  is still the answer for the WHOLE workload, and why "the supervisor died"
+  is not "the workload is gone" (I8).
+
+## Per capability: what was checked, how, and what it gave
+
+Every row of the next table is a MEASUREMENT of the `host` and the layer
+scenarios on the host above; the errno is the kernel's, kept as a number in
+the record.  A capability that the host gives has no errno; one it refuses
+has the errno of the refusal, and a probe that CRASHED is a failure and not a
+refusal.
+
+| Capability | Checked | How | Result | Errno on refusal | Prerequisite | What the backend adds implicitly | What it does NOT prove |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **user** | namespace created, uid/gid mapped, ownership translated | child unshares `CLONE_NEWUSER`, parent writes `setgroups`/`uid_map`/`gid_map`, host reads the owner of a file made as uid 0 | measured | `EPERM` (direct, this host) | unprivileged userns enabled; a range needs subuid/subgid + `newuidmap` | nothing | that the root Supervisor needs one (that is #6) |
+| **mount** | private root, bind, read-only, symlink, no host propagation | `mount --make-rprivate /`, bind, `MS_REMOUNT|MS_RDONLY`, write probe, host-side mountinfo | measured | `EPERM` (RO remount in a userns) | a mount namespace (needs a userns here) | bwrap ALWAYS makes one | that a mount is read-only unless the write says `EROFS` |
+| **PID** | child is pid 1, `pid_for_children` changed, own procfs, host lookup | fork inside the namespace, read `NSpid`, mount a fresh procfs, read `/proc/<hostpid>/status` | measured | - (entered) | a PID namespace | none | that the root Supervisor's host PID consumers all use the host pid |
+| **network** | new netns, no route, loopback, cannot rejoin host | `if_nameindex`, UDP connect, loopback connect, `setns` to an OPEN host fd | measured | `ENETUNREACH` (egress), `EPERM` (`setns`) | a network namespace | none | that an empty netns is a deny policy: it is not, without the boundary |
+| **IPC** | a System V segment is local | `shmget` inside, `/proc/sysvipc/shm` on the host unchanged | measured | - (entered) | an IPC namespace | none | anything about a shared segment handed across the boundary |
+| **UTS** | hostname is local | `sethostname` inside, `gethostname` before/after | measured | - (entered) | a UTS namespace | none | that the hostname is a security boundary |
+| **seccomp** | filter installed, syscall blocked, control succeeds | install a filter, call `unshare(CLONE_NEWUSER)`, compare with a NO-filter control in a child | measured | `EPERM` (denied), `EINVAL` (uninstallable) | `no_new_privs`; x86_64 for the deny numbers | none | that the filter is a policy: it is a PoC |
+
+Bubblewrap limitations, beside the independent options:
+
+| Capability | Independent option | Bubblewrap limitation | Result |
+| --- | --- | --- | --- |
+| User | measured | creates a user namespace on an unprivileged host even when not asked | limitation |
+| Mount | measured | bwrap ALWAYS creates a mount namespace | limitation |
+| PID | measured (`pid_for_children`) | host/local PID separation; init death kills the namespace | measured |
+| Network | measured | an empty netns is not a deny policy; the boundary is the `setns` refusal | measured |
+| IPC | measured | backend support only | measured |
+| UTS | measured | backend support only | measured |
+| Seccomp | measured | ABI (x86_64 numbers) and the syscall policy | measured |
+
+## The invariants
+
+These are the properties the experiment is built to respect, and each one is
+proved by a test (the name is the proof):
+
+- **I1. Independence.** Each requested capability is measured separately; no
+  extra capability is turned on silently.  *Proof:*
+  `test_a_named_profile_enables_exactly_its_layers`,
+  `test_the_baseline_profile_enables_nothing`.
+- **I2. Backend limitations.** A namespace the backend makes on its own is
+  reported as a limitation, never promised absent.  *Proof:*
+  `test_bubblewrap_can_be_asked_for_a_subset` (the `no_namespace_asked`
+  record).
+- **I3. Host PID identity.** Host-side operations use the host PID only.  *Proof:*
+  `test_the_host_pid_is_the_one_the_host_side_uses`.
+- **I4. Ownership.** Namespace isolation does not replace cgroup ownership;
+  descendants stay owned through fork, setsid, reparenting.  *Proof:* the
+  ownership itself is #14 (`experiments/host_root`); here
+  `test_the_workload_dies_with_its_supervisor` shows a namespace does NOT
+  keep a reparented descendant owned without a PID namespace.
+- **I5. Fail closed.** If a requested capability cannot be provided, the
+  workload does not start with a weakened configuration.  *Proof:*
+  `test_seccomp_allow_deny_and_an_uninstallable_profile` (the `invalid`
+  profile is refused, not skipped).
+- **I6. Mandatory baseline.** Credential drop, supplementary groups,
+  capabilities, FD hygiene and `no_new_privs` are the baseline of #14, not
+  switches.  *Proof:* `test_every_profile_sets_no_new_privs`; the rest is
+  measured by #14.
+- **I7. Network boundary.** No route and cannot rejoin the host are different
+  properties, and both are checked.  *Proof:*
+  `test_the_network_namespace_is_empty_and_egress_is_refused`.
+- **I8. Cleanup.** Supervisor death, bwrap stop and workload exit are
+  different events.  *Proof:* `test_the_workload_dies_with_its_supervisor`.
+- **I9. LSM.** SELinux/AppArmor are neither disabled nor replaced; the host's
+  real behaviour is recorded.  *Proof:*
+  `test_the_lsm_label_is_reported_and_carried_into_a_profile`.
+- **I10. No production coupling.** The experiment changes nothing in
+  `process-kit`, its consumer contracts or its production defaults.  *Proof:*
+  the package's own suite, and the fact that nothing in `src/process_kit`
+  imports this directory.
+
+## The architectural conclusion
+
+The question of the PR is which isolation layers can be enabled
+independently, and what a backend imposes.  The measured answer:
+
+- **Independently measurable:** user, mount, PID, network, IPC, UTS and
+  seccomp are each an independent option - a profile enters exactly what it
+  names, and the inode comparison proves it.  On this unprivileged host the
+  non-user namespaces need a user namespace first; that is a fact of THIS
+  privilege model, not of the root Supervisor (#6 decides that).
+- **Imposed by Bubblewrap:** a mount namespace ALWAYS, and a user namespace on
+  an unprivileged host.  A profile can neither ask them off nor be promised
+  they are off - they are backend limitations (I2).
+- **Needs a separate backend:** seccomp (libseccomp, a filter and not a
+  namespace), and cgroup ownership (the whole-workload boundary of #14, which
+  no namespace replaces - I4, I8).
+- **Already provided by #14:** the credential drop, the supplementary group
+  and capability removal, the FD hygiene, `no_new_privs`, and the cgroup
+  ownership and termination of the whole workload.  They are the baseline and
+  not layers here.
+- **Decisions an ADR must make before production:** whether the root
+  Supervisor needs a user namespace at all; whether a PID namespace is part of
+  the default profile (its init-death cleanup is real, but it changes host PID
+  accounting and needs every consumer inventoried); how the mount namespace's
+  read-only remount limitation in a user namespace is handled on a non-root
+  backend; and how the empty-network-namespace "boundary is the rejoin
+  refusal" fact becomes an enforced policy.
+
+NO default profile is decided here: the issue says a default is only defined
+after the individual capabilities are measured, and this table is the
+measurement, not the decision.
 
 ## The named profiles
 

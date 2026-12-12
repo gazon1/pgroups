@@ -76,17 +76,16 @@ def _host() -> layers.Host:
 
 def _needs_userns() -> None:
     host = _host()
-    if not host.layers["user"][0]:
-        pytest.skip(
-            f"{host.layers['user'][1] or 'this host gives no user namespace'}\n\n{HOST_ONLY}"
-        )
+    if not host.layers["user"].available:
+        reason = host.layers["user"].reason or "this host gives no user namespace"
+        pytest.skip(f"{reason}\n\n{HOST_ONLY}")
 
 
 def _needs(layer: str) -> None:
     host = _host()
-    ok, why = host.layers[layer]
-    if not ok:
-        pytest.skip(f"this host gives no {layer} namespace: {why}\n\n{HOST_ONLY}")
+    answer = host.layers[layer]
+    if not answer.available:
+        pytest.skip(f"this host gives no {layer} namespace: {answer.reason}\n\n{HOST_ONLY}")
 
 
 # --- The host matrix --------------------------------------------------------
@@ -102,6 +101,11 @@ def test_the_host_is_reported_with_what_it_gives() -> None:
         assert isinstance(answer["available"], bool), name
         if not answer["available"]:
             assert answer["reason"], f"the layer {name} is refused without a reason"
+            # The kernel's errno is kept as a NUMBER, not only as prose: a
+            # refusal without an errno is a refusal of nothing measurable.
+            assert isinstance(answer["errno"], int), (name, answer)
+        else:
+            assert answer["errno"] is None, (name, answer)
 
 
 def test_a_layer_is_available_only_if_it_can_really_be_entered() -> None:
@@ -117,11 +121,11 @@ def test_a_layer_is_available_only_if_it_can_really_be_entered() -> None:
         if not answer["available"]:
             continue
         if name == "user":
-            ok, why = layers._can_unshare(layers.CLONE[name])
+            ok, why, _err = layers._can_unshare(layers.CLONE[name])
         else:
-            ok, why = layers._can_unshare(layers.CLONE[name])
+            ok, why, _err = layers._can_unshare(layers.CLONE[name])
             if not ok and userns:
-                ok, why = layers._can_unshare_in_userns(layers.CLONE[name])
+                ok, why, _err = layers._can_unshare_in_userns(layers.CLONE[name])
         assert ok, f"the host reported {name} as available, and it is not: {why}"
     # The two privilege models are in the record, and the direct one is a
     # subset of the one actually used: a layer that works directly is never
@@ -228,8 +232,23 @@ def test_the_mount_namespace_makes_the_root_private_and_mounts() -> None:
     assert link["created"], link
     assert link["target"] == "one", link
     assert link["resolves_to"] is not None and link["resolves_to"].endswith("/one"), link
+    # The mount did NOT propagate back to the host: the host's target path is
+    # not a mount point of the host's mount table, and its content is not the
+    # source's.  The private root above is the reason; this is the effect.
+    assert record["host_mount_at_target"] is False, record
+    assert record["host_sees_bind_target"] is False, record
     # The procfs mounted by the child shows the child as pid 1.
     assert setup["pid-child"]["proc"]["entries"] == ["1"], setup["pid-child"]
+
+    # A bind and a read-only remount are TWO mounts, and the experiment tells
+    # the failure of the first from the refusal of the second: when the bind is
+    # refused the record says why, and the read-only is not reported at all -
+    # a read-only refusal of a bind that never happened would be a fiction.
+    assert "readonly_errno" not in bind or bind["bind"] == "ok", bind
+    if bind["readonly"] == "refused":
+        # The refusal is the kernel's, with its errno - not a missing path.
+        assert isinstance(bind["readonly_errno"], int), bind
+        assert bind["readonly_errno"] != errno.ENOENT, bind
 
 
 def test_every_profile_sets_no_new_privs() -> None:
@@ -260,6 +279,13 @@ def test_the_pid_namespace_gives_the_child_pid_1_and_a_procfs() -> None:
     assert int(nspid[0]) > 1, record["nspid"]
     # The fresh procfs shows exactly one process: the child itself.
     assert record["proc_entries"] == ["1"], record["proc_entries"]
+    # `pid_for_children` really points at the NEW namespace: it differs from
+    # the host's, and the runner's own `pid` namespace did not change - a PID
+    # namespace is entered for the CHILDREN, and a check of `pid` alone would
+    # call a real one "not entered".
+    assert record["pid_for_children"] != record["host_pid_for_children_inode"], record
+    assert record["pid_for_children"] != record["host_pid_inode"], record
+    assert record["runner_pid_inode"] == record["host_pid_inode"], record
     # The mandatory baseline reaches the WORKLOAD and not only the runner: the
     # flag is inherited at the fork, so a child that was forked before the
     # flag was set would report 0 here.
@@ -276,6 +302,10 @@ def test_the_network_namespace_is_empty_and_egress_is_refused() -> None:
     # carry IFF_UP, and the ioctl returning zero is not the proof.
     assert record["lo"]["up"] is True, record["lo"]
     assert record["lo"]["after"] & 0x1, record["lo"]
+    # The interface being UP is not the loopback WORKING: a listener on
+    # 127.0.0.1 is connected to, and that is the behaviour the flags only
+    # describe.
+    assert record["lo"]["loopback_after"]["connected"] is True, record["lo"]
     # The egress is REFUSED because there is no route - the errno is
     # ENETUNREACH, and not any other failure that would hide behind
     # "connected is false" (a policy, an LSM, a permission).
@@ -286,7 +316,16 @@ def test_the_network_namespace_is_empty_and_egress_is_refused() -> None:
     # enforced deny policy.  The descriptor is opened by the scenario, on the
     # host, so the setns() itself is what is measured - and it is refused.
     join = record["join_the_host"]
+    # The descriptor really was the host's network namespace: a refusal of
+    # some other descriptor (or of one that was never inherited) would prove
+    # nothing about the boundary.
+    assert record["host_net_fd"]["opened"] is True, record["host_net_fd"]
+    assert record["host_net_fd"]["target"] == record["host_net_inode"], (
+        record["host_net_fd"],
+        record["host_net_inode"],
+    )
     assert join["opened"] is True, join
+    assert join["fd"]["target"] == record["host_net_inode"], join
     assert join["setns_attempted"] is True, join
     assert join["joined"] is False, join
     assert join["errno"] == errno.EPERM, join
@@ -325,22 +364,27 @@ def test_seccomp_allow_deny_and_an_uninstallable_profile() -> None:
     record = _run("seccomp")
     allow = record["profiles"]["allow"]
     assert allow["installed"], allow
-    # The allow filter permits the mount, and the mount fails for a reason
-    # of its own: the path does not exist.  The probe is a CONFIRMED ENOENT
-    # and not "some error other than EPERM" - an unexpected errno would make
-    # the measurement inconclusive instead of a success.
-    assert allow["probe"]["conclusive"], allow
-    assert allow["probe"]["allowed"] is True, allow
-    assert allow["probe"]["errno"] == 2, allow  # ENOENT
+    # The CONTROL is the same syscall with NO filter, and it must have really
+    # SUCCEEDED: "the deny filter blocked it" is only a measurement if the
+    # call succeeds without the filter.  A control that fails for a reason of
+    # its own would make the deny assertion pass for the wrong reason.
+    assert allow["control"]["succeeded"] is True, allow["control"]
+    # The allow filter permits the same syscall.
+    assert allow["probe"]["succeeded"] is True, allow["probe"]
     deny = record["profiles"]["deny"]
     assert deny["installed"], deny
-    # The deny filter refuses the mount with EPERM.
-    assert deny["probe"]["errno"] == 1, deny
+    assert deny["control"]["succeeded"] is True, deny["control"]
+    # The deny filter refuses the syscall with EPERM - and the call is the same
+    # one the control made successfully.
+    assert deny["probe"]["succeeded"] is False, deny["probe"]
+    assert deny["probe"]["errno"] == errno.EPERM, deny["probe"]
     # A profile that cannot be installed is REFUSED and not silently
-    # skipped: the experiment fails CLOSED.
+    # skipped: the experiment fails CLOSED.  It is the KERNEL's refusal of a
+    # well-formed program (EINVAL), not a compilation error of the experiment.
     invalid = record["profiles"]["invalid"]
     assert invalid["installed"] is False, invalid
-    assert invalid["errno"] == 22, invalid  # EINVAL
+    assert "compile_error" not in invalid, invalid
+    assert invalid["errno"] == errno.EINVAL, invalid
 
 
 def test_the_lsm_label_is_reported_and_carried_into_a_profile() -> None:
@@ -402,11 +446,15 @@ def test_the_host_pid_is_the_one_the_host_side_uses() -> None:
     assert record["host_sees_it"] is True, record
     assert record["host_can_signal"] is True, record
     # The namespace-local pid is NOT the workload on the host: a host kill by
-    # the local pid would reach ANOTHER process - the experiment records
-    # which one - and that is why the local pid is never passed to a host
-    # kill or to systemd.  The comparison is against the workload's own
-    # name, so it does not depend on what holds that pid on this host.
-    assert record["a_host_kill_by_the_local_pid_would_reach"] != record["workload_comm"], record
+    # the local pid would reach ANOTHER process - the experiment records which
+    # one, read from /proc, and never signals it.  The identity is compared by
+    # pid AND start time, because a name alone can coincide.
+    alias = record["a_host_kill_by_the_local_pid_would_reach"]
+    workload = record["workload_identity"]
+    if alias["exists"]:
+        assert (alias["pid"], alias["starttime"]) != (workload["pid"], workload["starttime"]), (
+            record
+        )
     # The stop is by the host pid and it works.
     assert record["stop"] == "killed by the host pid", record
     assert record["runner_reaped"] == "REAPED", record
@@ -482,3 +530,58 @@ def test_bubblewrap_can_be_asked_for_a_subset() -> None:
     assert filesystem["root_propagation"] == [], filesystem
     assert filesystem["bin_is_symlink"] is True, filesystem
     assert filesystem["bin_resolves_to"].endswith("/usr/bin"), filesystem
+    # The backend's own limitations, MEASURED: with NO namespace asked for,
+    # bwrap still makes a mount namespace (it must, to build the sandbox) and,
+    # on this unprivileged host, a user namespace.  A profile cannot promise
+    # the absence of a namespace the backend creates by itself - the effective
+    # capabilities have to carry this (I2), and the record is what proves it.
+    minimal = record["no_namespace_asked"]
+    if minimal["returncode"] == 0:
+        assert minimal["changed"]["mnt"] is True, minimal
+        assert minimal["changed"]["user"] is True, minimal
+        # The namespaces it did NOT make stay the host's: the measurement is a
+        # comparison with the host, not a claim that bwrap makes everything.
+        for untouched in ("net", "pid", "ipc", "uts"):
+            assert minimal["changed"][untouched] is False, (untouched, minimal)
+    else:
+        # A refused run is a skip only if bwrap SAID it refused; an unrelated
+        # failure is a failure.
+        assert not minimal["refusal_reason"].startswith("unexpected"), minimal
+
+
+def test_the_workload_dies_with_its_supervisor() -> None:
+    # The SUPERVISOR is the process killed, not bwrap: a supervisor that dies
+    # without a chance to clean up cannot signal anything, and what covers it
+    # is the kernel's own --die-with-parent, measured through the whole chain
+    # supervisor -> bwrap -> workload -> descendant.
+    host = _host()
+    if not host.bwrap:
+        pytest.skip("bwrap is not on this host")
+    record = _run("supervisor-death")
+    for mode in ("plain", "pid"):
+        measured = record[mode]
+        assert "error" not in measured, (mode, measured)
+        # The supervisor really was SIGKILLed, and the chain was really up
+        # before it was: a test of a chain that never started proves nothing.
+        assert measured["supervisor_killed"] is True, (mode, measured)
+        assert measured["bwrap_alive_before"] is True, (mode, measured)
+        # The workload and its descendant were alive before the kill.
+        assert len(measured["before"]) >= 3, (mode, measured)  # supervisor, bwrap, workload...
+        # bwrap died with the supervisor - the whole point of the test - and
+        # the workload leader died with bwrap.
+        after = measured["after"]
+        assert measured["bwrap"] not in after, (mode, measured)
+    # With a PID namespace, bwrap is the init of the namespace and an init that
+    # dies takes every process of its namespace with it: nothing survives.
+    assert record["pid"]["after"] == {}, record["pid"]
+    # Without one, a descendant that reparented away from the workload leader
+    # is NOT covered by --die-with-parent: bwrap and the leader die, but the
+    # descendant survives.  That is a real limit, recorded and not hidden -
+    # it is why a PID namespace is not "just another namespace" for cleanup,
+    # and why cgroup ownership (I4) is still the answer for the whole workload.
+    plain_after = record["plain"]["after"]
+    assert plain_after, (
+        "no descendant survived without a PID namespace - if the host changed, "
+        "the record is the evidence, not this assumption",
+        record["plain"],
+    )

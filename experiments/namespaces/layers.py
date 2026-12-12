@@ -157,11 +157,27 @@ def _subid(path: str) -> tuple[int, int] | None:
     return None
 
 
-def _can_unshare(flag: int) -> tuple[bool, str]:
-    """Whether this host gives this process a namespace, measured by doing it.
+class ProbeCrashed(Exception):
+    """The probe child died without saying what it measured.
 
-    The probe runs in a CHILD: a namespace cannot be undone, and a probe
-    that unshared in the experiment process would take it with it.
+    It is NOT a "the host does not have it" answer: a child that was killed
+    by a signal, or that exited without writing, proved nothing about the
+    kernel - and reading its silence as "unavailable" would turn a broken
+    measurement into a successful skip.
+    """
+
+
+def _probe(action) -> tuple[int | None, int | None]:
+    """Run `action` in a child, and return (payload, errno) it reported.
+
+    The child writes either `E<errno>` (the kernel refused the operation) or
+    `K<ok>` (it succeeded), and the PARENT checks the child's EXIT STATUS
+    before it reads the pipe: a child that died of a signal, or that exited
+    without writing, has an answer that is not a measurement, and it is a
+    `ProbeCrashed` rather than an implied refusal.
+
+    The operation runs in a CHILD because a namespace cannot be undone: a
+    probe that unshared in the experiment process would take it with it.
     """
 
     read_fd, write_fd = os.pipe()
@@ -169,49 +185,72 @@ def _can_unshare(flag: int) -> tuple[bool, str]:
     if pid == 0:  # pragma: no cover - the child never returns
         os.close(read_fd)
         try:
-            os.unshare(flag)
-        except OSError as exc:
-            os.write(write_fd, f"{exc.errno}:{exc.strerror}".encode())
-        else:
-            os.write(write_fd, b"ok")
-        os.close(write_fd)
-        os._exit(0)
+            try:
+                action()
+            except OSError as exc:
+                os.write(write_fd, f"E{exc.errno}".encode())
+            except BaseException as exc:  # a crash is reported, not hidden
+                os.write(write_fd, f"X{type(exc).__name__}:{exc}".encode())
+            else:
+                os.write(write_fd, b"K")
+        finally:
+            os.close(write_fd)
+            os._exit(0)
     os.close(write_fd)
-    answer = os.read(read_fd, 200).decode(errors="replace")
+    chunks = []
+    while True:
+        chunk = os.read(read_fd, 4096)
+        if not chunk:
+            break
+        chunks.append(chunk)
     os.close(read_fd)
-    os.waitpid(pid, 0)
-    if answer == "ok":
-        return True, ""
-    return False, f"unshare was refused ({answer})"
+    _waited, status = os.waitpid(pid, 0)
+    answer = b"".join(chunks).decode(errors="replace")
+    if os.WIFSIGNALED(status):
+        raise ProbeCrashed(f"the probe child was killed by signal {os.WTERMSIG(status)}")
+    if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
+        raise ProbeCrashed(f"the probe child exited abnormally ({status}): {answer!r}")
+    if not answer:
+        # An empty pipe is not an answer: the child exited without writing,
+        # which says nothing about the kernel.
+        raise ProbeCrashed("the probe child wrote nothing: the measurement is empty")
+    if answer.startswith("E"):
+        return None, int(answer[1:])
+    if answer.startswith("K"):
+        return 0, None
+    raise ProbeCrashed(f"the probe child reported an exception: {answer[1:]}")
 
 
-def _can_seccomp() -> tuple[bool, str]:
+def _can_unshare(flag: int) -> tuple[bool, str, int | None]:
+    """Whether this host gives this process a namespace, measured by doing it.
+
+    The refusal keeps the kernel's ERRNO (as a number, not only in the
+    message), and a probe that crashed is not a refusal: it is raised as
+    `ProbeCrashed`, because "the child died" is not evidence that the
+    namespace is unavailable.
+    """
+
+    _ok, err = _probe(lambda: os.unshare(flag))
+    if err is None:
+        return True, "", None
+    return False, f"unshare was refused ({os.strerror(err)})", err
+
+
+def _can_seccomp() -> tuple[bool, str, int | None]:
     """Whether a seccomp filter can be installed here, measured by doing it."""
 
-    read_fd, write_fd = os.pipe()
-    pid = os.fork()
-    if pid == 0:  # pragma: no cover - the child never returns
-        os.close(read_fd)
+    def install() -> None:
         handle = libc()
-        try:
-            if handle.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
-                raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
-            program = _bpf([(0x06, 0, 0, SECCOMP_RET_ALLOW)])
-            if _install(program) != 0:
-                raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
-        except OSError as exc:
-            os.write(write_fd, f"{exc.errno}:{exc.strerror}".encode())
-        else:
-            os.write(write_fd, b"ok")
-        os.close(write_fd)
-        os._exit(0)
-    os.close(write_fd)
-    answer = os.read(read_fd, 200).decode(errors="replace")
-    os.close(read_fd)
-    os.waitpid(pid, 0)
-    if answer == "ok":
-        return True, ""
-    return False, f"a seccomp filter was refused ({answer})"
+        if handle.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+            raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
+        program = _bpf([(0x06, 0, 0, SECCOMP_RET_ALLOW)])
+        if _install(program) != 0:
+            raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
+
+    _ok, err = _probe(install)
+    if err is None:
+        return True, "", None
+    return False, f"a seccomp filter was refused ({os.strerror(err)})", err
 
 
 def _bpf(instructions: list[tuple[int, int, int, int]]) -> bytes:
@@ -234,6 +273,24 @@ def _install(program: bytes) -> int:
 
 
 @dataclass
+class Answer:
+    """One measured capability: whether it is available, the errno, the reason.
+
+    The errno is kept as a NUMBER beside the prose, so that a reader of the
+    record can assert on the kernel's answer instead of parsing a message -
+    and `None` means the capability is available (or that no errno was
+    involved), never "unknown, assume unavailable".
+    """
+
+    available: bool
+    errno: int | None
+    reason: str
+
+    def record(self) -> dict:
+        return {"available": self.available, "errno": self.errno, "reason": self.reason}
+
+
+@dataclass
 class Host:
     """What this host is, what it gives, and the reason it may not give it."""
 
@@ -243,8 +300,8 @@ class Host:
     namespaces: dict[str, str]
     userns: bool
     userns_reason: str
-    layers: dict[str, tuple[bool, str]]
-    direct: dict[str, tuple[bool, str]]
+    layers: dict[str, Answer]
+    direct: dict[str, Answer]
     subuid: tuple[int, int] | None
     subgid: tuple[int, int] | None
     mappers: bool
@@ -263,12 +320,8 @@ class Host:
             "host_namespaces": dict(self.namespaces),
             "unprivileged_userns": self.userns,
             "userns_reason": self.userns_reason,
-            "layers": {
-                name: {"available": ok, "reason": why} for name, (ok, why) in self.layers.items()
-            },
-            "layers_direct": {
-                name: {"available": ok, "reason": why} for name, (ok, why) in self.direct.items()
-            },
+            "layers": {name: answer.record() for name, answer in self.layers.items()},
+            "layers_direct": {name: answer.record() for name, answer in self.direct.items()},
             "subuid": list(self.subuid) if self.subuid else None,
             "subgid": list(self.subgid) if self.subgid else None,
             "newuidmap": self.mappers,
@@ -313,7 +366,7 @@ def detect() -> Host:
 
     The prerequisites are MEASURED and not assumed: a layer is "available"
     when a child of this process could actually create its namespace, and
-    the reason it is not is kept for the report.
+    the reason it is not - with the kernel's errno - is kept for the report.
 
     BOTH ways are measured for every layer - directly, and inside a user
     namespace - and the two are reported apart: a host that can create a
@@ -321,28 +374,34 @@ def detect() -> Host:
     user namespace, and treating the second as the first would describe the
     wrong privilege model.  `layers` is the way the experiment will use (the
     direct one when it works), `direct` is the direct answer on its own.
+
+    A probe that CRASHED is not caught here: it is a broken measurement and
+    it propagates, because a host that cannot run the probe has not been
+    shown to lack the namespace.
     """
 
-    userns_ok, userns_reason = _can_unshare(os.CLONE_NEWUSER)
-    layers: dict[str, tuple[bool, str]] = {}
-    direct: dict[str, tuple[bool, str]] = {}
+    userns_ok, userns_reason, userns_errno = _can_unshare(os.CLONE_NEWUSER)
+    layers: dict[str, Answer] = {}
+    direct: dict[str, Answer] = {}
     for name in ENTER_ORDER:
         if name == "user":
-            layers[name] = (userns_ok, userns_reason)
-            direct[name] = (userns_ok, userns_reason)
+            answer = Answer(userns_ok, userns_errno, userns_reason)
+            layers[name] = answer
+            direct[name] = answer
             continue
-        direct_ok, direct_why = _can_unshare(CLONE[name])
-        direct[name] = (direct_ok, direct_why)
+        direct_ok, direct_why, direct_errno = _can_unshare(CLONE[name])
+        direct[name] = Answer(direct_ok, direct_errno, direct_why)
         if direct_ok:
-            layers[name] = (True, "")
+            layers[name] = Answer(True, None, "")
         elif userns_ok:
             # Not directly, but inside a user namespace.  The measurement is
             # still by DOING: a child that unshares the user namespace first
             # and then the layer.
-            layers[name] = _can_unshare_in_userns(CLONE[name])
+            ok, why, err = _can_unshare_in_userns(CLONE[name])
+            layers[name] = Answer(ok, err, why)
         else:
-            layers[name] = (direct_ok, direct_why)
-    seccomp_ok, seccomp_reason = _can_seccomp()
+            layers[name] = direct[name]
+    seccomp_ok, seccomp_reason, _seccomp_errno = _can_seccomp()
     return Host(
         kernel=os.uname().release,
         uid=os.getuid(),
@@ -364,29 +423,22 @@ def detect() -> Host:
     )
 
 
-def _can_unshare_in_userns(flag: int) -> tuple[bool, str]:
-    """Whether a layer can be entered inside a user namespace, by doing it."""
+def _can_unshare_in_userns(flag: int) -> tuple[bool, str, int | None]:
+    """Whether a layer can be entered inside a user namespace, by doing it.
 
-    read_fd, write_fd = os.pipe()
-    pid = os.fork()
-    if pid == 0:  # pragma: no cover - the child never returns
-        os.close(read_fd)
-        try:
-            os.unshare(os.CLONE_NEWUSER)
-            os.unshare(flag)
-        except OSError as exc:
-            os.write(write_fd, f"{exc.errno}:{exc.strerror}".encode())
-        else:
-            os.write(write_fd, b"ok")
-        os.close(write_fd)
-        os._exit(0)
-    os.close(write_fd)
-    answer = os.read(read_fd, 200).decode(errors="replace")
-    os.close(read_fd)
-    os.waitpid(pid, 0)
-    if answer == "ok":
-        return True, ""
-    return False, f"unshare inside a user namespace was refused ({answer})"
+    The two unshares are measured as one child, and the errno is the one of
+    whichever of them was refused - kept as a number, not collapsed to "it
+    failed".
+    """
+
+    def enter() -> None:
+        os.unshare(os.CLONE_NEWUSER)
+        os.unshare(flag)
+
+    _ok, err = _probe(enter)
+    if err is None:
+        return True, "", None
+    return False, f"unshare inside a user namespace was refused ({os.strerror(err)})", err
 
 
 @dataclass
@@ -648,11 +700,48 @@ def egress_probe(address: tuple[str, int] = ("8.8.8.8", 53)) -> dict:
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         sock.connect(address)
-        return {"connected": True}
+        return {"connected": True, "address": list(address)}
     except OSError as exc:
-        return {"connected": False, "errno": exc.errno, "error": exc.strerror}
+        return {
+            "connected": False,
+            "address": list(address),
+            "errno": exc.errno,
+            "error": exc.strerror,
+        }
     finally:
         sock.close()
+
+
+def loopback_probe() -> dict:
+    """Whether the loopback interface actually carries traffic.
+
+    The interface being listed and being UP are two facts, and neither of
+    them is "the loopback works".  A listener on 127.0.0.1 is made and a
+    client connects to it: with `lo` DOWN the connect fails, with it UP it
+    succeeds - and that is the behaviour, not the flag.
+    """
+
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        address = server.getsockname()
+        client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            client.settimeout(2)
+            client.connect(address)
+            return {"connected": True, "address": list(address)}
+        except OSError as exc:
+            return {
+                "connected": False,
+                "address": list(address),
+                "errno": exc.errno,
+                "error": exc.strerror,
+            }
+        finally:
+            client.close()
+    finally:
+        server.close()
 
 
 def interfaces() -> list[str]:
@@ -782,6 +871,49 @@ class SeccompRefused(Exception):
         self.errno = errno
 
 
+class SeccompCompileError(Exception):
+    """The filter could not be BUILT - a mistake of the program, not the kernel.
+
+    It is kept apart from `SeccompRefused`, which is the kernel saying no to
+    a well-formed filter: a program the experiment cannot assemble and a
+    filter the kernel will not accept are two different failures, and
+    reporting either as the other would hide which one happened.
+    """
+
+
+def compile_seccomp(profile: str) -> bytes:
+    """The BPF program a profile names, assembled - NOT installed.
+
+    The compilation is a separate step from the installation so that a
+    program the experiment cannot build is told apart from a filter the
+    kernel refuses: `invalid` here is a WELL-FORMED program with an opcode
+    the kernel does not know, so its refusal is the kernel's and not ours.
+    """
+
+    if profile == "allow":
+        return _bpf([(0x06, 0, 0, SECCOMP_RET_ALLOW)])
+    if profile == "deny":
+        denied = (SYS_mount, SYS_unshare)
+        # The ARCHITECTURE is checked first: a filter that only reads the
+        # syscall number would let a process of another ABI (a 32-bit binary
+        # on an x86-64 kernel) through, because its numbers are different.
+        # Any architecture but the native one is killed, not filtered.
+        instructions: list[tuple[int, int, int, int]] = [
+            (0x20, 0, 0, 4),  # ld arch
+            (0x15, 1, 0, AUDIT_ARCH_X86_64),  # jeq arch, skip the kill
+            (0x06, 0, 0, SECCOMP_RET_KILL_PROCESS),  # ret KILL
+            (0x20, 0, 0, 0),  # ld nr
+        ]
+        for number in denied:
+            instructions.append((0x15, 0, 1, number))  # jeq nr, skip ret
+            instructions.append((0x06, 0, 0, SECCOMP_RET_ERRNO | 1))  # ret EPERM
+        instructions.append((0x06, 0, 0, SECCOMP_RET_ALLOW))
+        return _bpf(instructions)
+    if profile == "invalid":
+        return _bpf([(0xFF, 0, 0, 0)])  # an opcode the kernel does not know
+    raise SeccompCompileError(f"unknown seccomp profile: {profile!r}")
+
+
 def install_seccomp(profile: str) -> int:
     """Install the seccomp filter a profile names, and return the prctl answer.
 
@@ -799,29 +931,7 @@ def install_seccomp(profile: str) -> int:
     if handle.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
         err = ctypes.get_errno()
         raise SeccompRefused(err, f"no_new_privs was refused: {os.strerror(err)}")
-    if profile == "allow":
-        program = _bpf([(0x06, 0, 0, SECCOMP_RET_ALLOW)])
-    elif profile == "deny":
-        denied = (SYS_mount, SYS_unshare)
-        # The ARCHITECTURE is checked first: a filter that only reads the
-        # syscall number would let a process of another ABI (a 32-bit binary
-        # on an x86-64 kernel) through, because its numbers are different.
-        # Any architecture but the native one is killed, not filtered.
-        instructions: list[tuple[int, int, int, int]] = [
-            (0x20, 0, 0, 4),  # ld arch
-            (0x15, 1, 0, AUDIT_ARCH_X86_64),  # jeq arch, skip the kill
-            (0x06, 0, 0, SECCOMP_RET_KILL_PROCESS),  # ret KILL
-            (0x20, 0, 0, 0),  # ld nr
-        ]
-        for number in denied:
-            instructions.append((0x15, 0, 1, number))  # jeq nr, skip ret
-            instructions.append((0x06, 0, 0, SECCOMP_RET_ERRNO | 1))  # ret EPERM
-        instructions.append((0x06, 0, 0, SECCOMP_RET_ALLOW))
-        program = _bpf(instructions)
-    elif profile == "invalid":
-        program = _bpf([(0xFF, 0, 0, 0)])  # an opcode the kernel does not know
-    else:
-        raise ValueError(f"unknown seccomp profile: {profile!r}")
+    program = compile_seccomp(profile)
     answer = _install(program)
     if answer != 0:
         err = ctypes.get_errno()
