@@ -154,6 +154,13 @@ def test_the_user_namespace_is_one_layer_and_maps_the_caller() -> None:
     assert isinstance(record["range_mapping_available"], bool)
     if record["range_mapping_available"]:
         assert record["range"]["identity"]["uid"][0] == 0
+    # The OWNERSHIP translates: a file the workload made as uid 0 is owned on
+    # the HOST by the mapped uid - the caller's - and not by 0.
+    ownership = record["file_ownership"]
+    assert ownership["reaped"] == "REAPED", ownership
+    assert ownership["host_sees_uid"] is not None, ownership
+    assert ownership["host_sees_uid"] == ownership["host_uid"], ownership
+    assert ownership["host_sees_uid"] != 0, ownership
     # The ORDER of the mapping is a prerequisite and not a style: the gid
     # map is refused before setgroups is denied.
     order = record["setgroups_before_gid_map"]
@@ -292,6 +299,9 @@ def test_seccomp_allow_deny_and_an_uninstallable_profile() -> None:
     host = _host()
     if not host.seccomp:
         pytest.skip(f"{host.seccomp_reason}\n\n{HOST_ONLY}")
+    arch_ok, arch_why = layers.seccomp_supported()
+    if not arch_ok:
+        pytest.skip(f"{arch_why}\n\n{HOST_ONLY}")
     record = _run("seccomp")
     allow = record["profiles"]["allow"]
     assert allow["installed"], allow
@@ -319,9 +329,17 @@ def test_the_lsm_label_is_reported_and_carried_into_a_profile() -> None:
     assert record["selinux"] in ("enforcing", "permissive", "absent", "unknown")
     # The label of the workload is the one it inherited: a namespace does not
     # change the LSM label, and the experiment records the label instead of
-    # claiming isolation it does not have.
-    if "label_in_a_profile" in record:
-        assert record["label_in_a_profile"], record
+    # claiming isolation it does not have.  A layer that was measured carries
+    # the same label as the host - a policy that CHANGED it would be a fact
+    # the experiment has to report, not one it may assume away.
+    for name, answer in record["per_layer"].items():
+        if not answer["measured"]:
+            assert answer["reason"], name
+            continue
+        assert answer["label"] == record["host_label"], (name, answer["label"])
+        # The layer was asked for and it happened - or the label would be of a
+        # profile that measured nothing.
+        assert answer["layers"][name]["changed"], (name, answer["layers"][name])
 
 
 # --- The independent-option matrix ------------------------------------------
@@ -399,10 +417,44 @@ def test_bubblewrap_can_be_asked_for_a_subset() -> None:
     # bwrap is the backend agent-isolation uses.  The subset is either MADE or
     # REFUSED, and the two are told apart by its own output, not by the
     # exit code alone: a run that was made gives the user and the mount
-    # namespace, and a run that was refused gives a reason on stderr.
+    # namespace, and a run that was refused gives a reason on stderr - and an
+    # UNRELATED failure (a missing file, a bad flag) is neither, so it fails.
     if subset["refused"]:
         assert subset["stderr"], subset
-    else:
-        assert subset["returncode"] == 0, subset
-        assert "user:[" in subset["namespaces"], subset
-        assert "mnt:[" in subset["namespaces"], subset
+        assert subset["refusal_reason"] and not subset["refusal_reason"].startswith("unexpected"), (
+            subset
+        )
+        return
+    assert subset["returncode"] == 0, subset
+    # The namespaces that were ASKED for are the ones the run made - the user
+    # namespace bwrap was told to create, the mount one it always makes, and
+    # the IPC one - and the ones it was NOT asked for keep the HOST's inode.
+    # The comparison is against the host's inode and not against "absent": a
+    # process lists every namespace it has, inherited ones included.
+    host_namespaces = subset["host_namespaces"]
+
+    def host_inode(name: str) -> str | None:
+        # The host map holds `net:[4026531833]` under the key `net`; the bwrap
+        # output was split on ':' and holds the `[4026531833]` part.
+        value = host_namespaces.get(name)
+        return value.partition(":")[2] if value and ":" in value else value
+
+    asked = {"user": "user", "mnt": "mnt", "ipc": "ipc"}
+    for key, inode_name in asked.items():
+        assert key in subset["namespaces"], (key, subset)
+        assert subset["namespaces"][key] != host_inode(inode_name), (key, subset)
+    for not_asked in ("net", "pid", "uts"):
+        assert subset["namespaces"].get(not_asked) == host_inode(not_asked), (
+            not_asked,
+            subset,
+        )
+    # The FILESYSTEM guarantees the issue protects are not weakened: the
+    # ro-bind is read-only (the write fails with EROFS), the root does not
+    # propagate to the host, and the symlink bwrap made resolves.
+    filesystem = record["filesystem"]
+    assert filesystem["measured"], filesystem
+    assert "ro" in filesystem["usr_options"].split(","), filesystem
+    assert filesystem["write_errno"] == errno.EROFS, filesystem
+    assert filesystem["root_propagation"] == [], filesystem
+    assert filesystem["bin_is_symlink"] is True, filesystem
+    assert filesystem["bin_resolves_to"].endswith("/usr/bin"), filesystem

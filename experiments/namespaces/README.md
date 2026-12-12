@@ -80,7 +80,7 @@ The scenarios are:
 | `uts` | the hostname of the namespace |
 | `seccomp` | allow, deny, and a profile the kernel cannot install |
 | `lsm` | the LSM label the workload carries |
-| `bwrap` | what Bubblewrap gives with `--unshare-all` and with a subset |
+| `bwrap` | what Bubblewrap gives with `--unshare-all` and with a subset, and its filesystem guarantees (ro-bind, propagation, symlink) |
 | `profiles` | the named profiles, and no layer enabled that was not asked |
 | `pid-paths` | the host pid lookup and the stop path across the PID namespace |
 
@@ -121,6 +121,12 @@ written to `deny` BEFORE the gid map: the kernel refuses the gid map of an
 unprivileged writer while `setgroups` is still allowed.  This is measured
 and not assumed - the `user` scenario tries the writes in the wrong order
 and records the kernel's `EPERM`.
+
+The mapping is also read from the OTHER side: a file the workload makes as
+uid 0 inside the namespace is owned on the HOST by the uid 0 is mapped to -
+the caller's own - and not by 0.  A mapping that only looks right in
+`/proc/self/uid_map` can still hand a consumer a file it does not own, so
+the `user` scenario checks the owner the host sees.
 
 ## What the experiment found
 
@@ -194,14 +200,34 @@ installed and refuses the mount with `EPERM`.  A profile the kernel cannot
 install is REFUSED with `EINVAL` - the experiment fails CLOSED and does not
 silently skip a profile that was asked for.
 
+The deny filter names syscall NUMBERS, and they are x86_64 numbers: on
+another architecture the same program would deny the wrong calls.  So the
+seccomp scenario is refused on an architecture the numbers are not written
+for, instead of being measured wrongly - a guard and not a portable filter.
+
 ### 7. The LSM label is carried, not changed
 
 The workload carries the SELinux label it inherited
 (`unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023`, ENFORCING on this
-host), and a namespace does not change it.  The experiment records the
-label instead of claiming an isolation it does not have: a policy that
-needs a different label needs a policy change, and that is outside a
-namespace.
+host), and a namespace does not change it.  The label is read INSIDE a
+profile for EVERY layer, beside the layer that was asked for: a host whose
+policy refuses a namespace operation is then read with the label it
+happened under, and an LSM refusal is not silently reported as an ordinary
+permission failure.  The experiment records the label instead of claiming
+an isolation it does not have: a policy that needs a different label needs
+a policy change, and that is outside a namespace.
+
+### 8. Bubblewrap's filesystem guarantees are measured, not assumed
+
+`agent-isolation` uses Bubblewrap, and the issue asks that its guarantees
+not be weakened by an individual-layer approach.  So the `bwrap` scenario
+measures them inside a sandbox that asks for a SUBSET of namespaces: the
+`/usr` bind is read-only (its options carry `ro`, and a write to it fails
+with `EROFS` - any other errno is not a proof of read-only), the root of
+the sandbox does not propagate to the host, and the symlink bwrap made
+resolves.  The namespaces the run did NOT ask for keep the HOST's inode,
+which is compared - a subset is "the host's inode unchanged", not "absent
+from the listing".
 
 ## The named profiles
 
@@ -238,6 +264,9 @@ measurement and not the decision:
   refused in a user namespace.
 - **The list of layers is the list of the issue**, and a layer it does not
   name (time, cgroup) is not measured here.
+- **The seccomp filter is x86_64 only.**  Its deny filter names x86_64
+  syscall numbers, and the scenario is refused on another architecture
+  rather than measured wrongly.
 - **One host, one kernel, one privilege model.**  The numbers are the
   numbers of that host.
 
