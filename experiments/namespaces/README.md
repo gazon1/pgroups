@@ -126,7 +126,10 @@ The mapping is also read from the OTHER side: a file the workload makes as
 uid 0 inside the namespace is owned on the HOST by the uid 0 is mapped to -
 the caller's own - and not by 0.  A mapping that only looks right in
 `/proc/self/uid_map` can still hand a consumer a file it does not own, so
-the `user` scenario checks the owner the host sees.
+the `user` scenario checks the owner the host sees, and the ACL beside it:
+an entry granted to a uid INSIDE the namespace is read on the host, and a
+uid that is not mapped is not shown as a host user (a single-id mapping
+maps only uid 0, so the entry for uid 1 is not there).
 
 ## What the experiment found
 
@@ -206,6 +209,9 @@ The deny filter names syscall NUMBERS, and they are x86_64 numbers: on
 another architecture the same program would deny the wrong calls.  So the
 seccomp scenario is refused on an architecture the numbers are not written
 for, instead of being measured wrongly - a guard and not a portable filter.
+The filter also checks `seccomp_data.arch` before the number: a process of
+another ABI (a 32-bit binary on an x86-64 kernel) has other numbers, and it
+is killed rather than filtered by numbers that do not name its calls.
 
 ### 7. The LSM label is carried, not changed
 

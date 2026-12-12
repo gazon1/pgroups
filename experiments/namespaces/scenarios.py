@@ -237,13 +237,19 @@ def scenario_user() -> dict:
 
 
 def _file_ownership() -> dict:
-    """The owner of a file made inside the user namespace, as the HOST sees it.
+    """The owner and the ACL of a file made inside the user namespace, from the HOST.
 
     Inside the namespace the writer is uid 0; the host reads the owner of the
     file and it must be the uid that 0 is MAPPED to - the caller's own - and
     not 0.  That is the translation a consumer depends on, and a mapping that
     only looks right in /proc/self/uid_map can still hand it a file owned by
     somebody else.
+
+    The ACL is measured beside the owner: an entry granted to a uid INSIDE the
+    namespace must translate to the same uid on the host, or a consumer that
+    reads the ACL gets somebody else's.  `setfacl`/`getfacl` are the tools of
+    the host, and a host without them records the ACL as unmeasured instead of
+    claiming one.
     """
 
     directory = Path(tempfile.mkdtemp(prefix="poc-ns-owner-"))
@@ -255,11 +261,18 @@ def _file_ownership() -> dict:
         target = directory / "owned"
         profile = Profile(layers=("user",))
         script_path = directory / "make.py"
+        acl_uid = 1  # a uid that exists only inside the namespace
         script_path.write_text(
-            "import os, pathlib\n"
+            "import os, pathlib, shutil, subprocess\n"
             f"path = pathlib.Path({str(target)!r})\n"
             "path.write_text('x')\n"
             "print('inside', os.getuid(), os.stat(path).st_uid)\n"
+            "if shutil.which('setfacl'):\n"
+            f"    done = subprocess.run(['setfacl', '-m', 'u:{acl_uid}:rw', str(path)],"
+            " capture_output=True, text=True)\n"
+            "    print('setfacl', done.returncode, done.stderr.strip())\n"
+            "else:\n"
+            "    print('setfacl missing')\n"
         )
         spec = {"report": str(directory / "report.json"), "setup": {}, "profile": profile.record()}
         pid = layers.spawn(profile, spec, directory, argv=[sys.executable, "-I", str(script_path)])
@@ -269,9 +282,36 @@ def _file_ownership() -> dict:
             "reaped": answer,
             "host_uid": os.getuid(),
             "host_sees_uid": owner,
+            "acl": _host_acl(target, acl_uid),
         }
     finally:
         shutil.rmtree(directory, ignore_errors=True)
+
+
+def _host_acl(target: Path, acl_uid: int) -> dict:
+    """The ACL of a file as the HOST reads it, and the uid its entry translates to.
+
+    The entry was granted to `acl_uid` INSIDE the namespace; the host reads the
+    ACL and asks which host uid the entry names.  It must be the uid that
+    `acl_uid` is mapped to - which, for a single-id mapping, is no entry at all
+    (only uid 0 is mapped) - so the record says what the host saw instead of
+    assuming a translation.
+    """
+
+    getfacl = shutil.which("getfacl")
+    if not target.exists() or not getfacl:
+        return {"measured": False, "reason": "no target or no getfacl"}
+    done = subprocess.run([getfacl, "-c", "-n", str(target)], capture_output=True, text=True)
+    entries = [line.strip() for line in done.stdout.splitlines() if line.startswith("user:")]
+    return {
+        "measured": done.returncode == 0,
+        "inside_uid": acl_uid,
+        "host_entries": entries,
+        # The granted uid is a namespace uid; the host sees the mapped one.  For
+        # a single-id mapping only uid 0 is mapped, so a uid named `acl_uid`
+        # cannot be shown as a real user on the host - and that is an answer.
+        "names_the_inside_uid": f"user:{acl_uid}:" in "".join(entries),
+    }
 
 
 def _setgroups_order() -> dict:
@@ -763,11 +803,16 @@ def scenario_profiles() -> dict:
 def scenario_pid_paths() -> dict:
     """The host PID lookup, and the stop paths, across the PID namespace.
 
-    The inventory of the issue: the session manager, the holder files, the
-    diagnostics, the process inspection and the stop/kill paths.  The
-    measurement is that the HOST pid of the workload is the one the host
-    side uses, and that a namespace-local pid is never the one that is
-    passed to a host kill.
+    What is MEASURED is the generic path every consumer of a pid rests on:
+    the HOST pid of the workload is the one the host side uses, the host can
+    see and signal it by that number, and a namespace-local pid is never the
+    one that is passed to a host kill.  The inventory of the issue - the
+    session manager, the holder files, the diagnostics, the process
+    inspection - is what that path FEEDS, and it is not measured here: each of
+    those consumers stores and reads a pid, and the claim this scenario proves
+    is about the pid itself, not about every consumer.  A consumer that
+    stores a LOCAL pid would still be wrong, and this scenario does not
+    detect it.
     """
 
     scratch = _Scratch()

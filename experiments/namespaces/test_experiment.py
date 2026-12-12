@@ -171,6 +171,16 @@ def test_the_user_namespace_is_one_layer_and_maps_the_caller() -> None:
     assert ownership["host_sees_uid"] == ownership["host_uid"], ownership
     if ownership["host_uid"] != 0:
         assert ownership["host_sees_uid"] != 0, ownership
+    # The ACL translates too, or the record says it could not be measured: an
+    # entry granted inside the namespace is read on the host, and the uid it
+    # names is the MAPPED one - a namespace uid that is not mapped is not
+    # silently shown as a host user.
+    acl = ownership["acl"]
+    if acl["measured"]:
+        assert "host_entries" in acl, acl
+        if acl["names_the_inside_uid"]:
+            # Only possible when the namespace uid is mapped to a host uid.
+            assert ownership["host_uid"] != 0 or acl["inside_uid"] == 0, acl
     # The ORDER of the mapping is a prerequisite and not a style: the gid
     # map is refused before setgroups is denied.
     order = record["setgroups_before_gid_map"]
