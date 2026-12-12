@@ -292,6 +292,37 @@ offers `cpu`, `io`, `memory` and `pids`, and the parent's
 a subtree is not the same as limiting it, and the experiment is about the
 first.
 
+### 9. The daemon that left the group: the two stops are not the same stop
+
+This is the measurement a consumer's promise about a reusable helper
+rests on, and it is the `daemon` scenario.
+
+The shape is the shape of a helper that outlives the command that
+started it: the invocation leads a session and a process group of its
+own, the daemon it starts leaves that group with `setsid(2)`, and the
+invocation itself is over.  The daemon keeps running, and the two stops
+are measured ON THE SAME PROCESS: the stop of the group the invocation
+owned, and the stop of the cgroup the invocation was born in.
+
+Measured:
+
+- the daemon left the group of the invocation and leads a group of its
+  own (`pgrp == pid`);
+- the group of the invocation has NO member left - it is empty, and it
+  is empty BECAUSE the daemon left it and not because it ended;
+- the daemon is a member of the cgroup of the invocation, and it is
+  still running after the invocation is over and reaped;
+- the pid of the daemon in `cgroup.procs` is the HOST pid: `/proc/<pid>`
+  names the same process;
+- the stop of the cgroup reached it: it was `gone` after the stop, and
+  the subtree was `EMPTY`.
+
+So the two stops are two sets of processes.  A stop that owns a process
+group cannot stop a helper that left the group - the group is empty and
+the helper runs on - and a stop that owns a cgroup stops it.  A consumer
+that promises to keep a shared helper alive has to be on the first side
+of that line, and a workload Supervisor is on the second side of it.
+
 ## The limits of this experiment
 
 - One host, one kernel, one privilege model.  The numbers are the
@@ -352,6 +383,7 @@ without `cgroup.kill` are each refused with a reason.
 | The workload cannot migrate itself out of the boundary | Measured ON BOTH SIDES: a workload of the SAME uid walks out (the boundary is permission, not kinship), a workload of ANOTHER uid is refused with `EACCES` and stays | sections 5 and 6, `migration` and `containment` |
 | The spawn race is eliminated, or a safe barrier is proven, and unsupported kernels fail closed | Measured: without a barrier the code runs outside the subtree, with a barrier it runs inside it; `clone3` is refused when it is refused and REFUSED when it is accepted and does not place the child | sections 2 and 3, `spawn-race` |
 | The whole-workload kill and an independent empty-state confirmation | Measured: one write stops the nested cgroup too, the subtree is `EMPTY`, the stop is idempotent | section 4, `kill` |
+| The stop reaches what left the process group | Measured: the group of the invocation is empty, the daemon that left it is a member of the cgroup, and the cgroup stop reaches it | section 9, `daemon` |
 | Supervisor crash and repeated cleanup have truthful outcomes | Measured: the subtree outlives the SIGKILLed supervisor and its owner stops the workload from the outside; the repeated stop is accepted | section 7, `kill` and `supervisor-death` |
 | A host that cannot do it fails closed with actionable diagnostics | Measured and tested: no cgroup directory, no delegation and no `cgroup.kill` are each refused with a reason | the fail-closed table, `test_the_host_that_cannot_do_it_is_refused_with_a_reason` |
 | The systemd and the direct manager are separate and never overlap | Measured: the scope belongs to the user manager and the subtree belongs to the process that created it | the two managers, `systemd` |
@@ -383,6 +415,7 @@ The scenarios are:
 | --- | --- |
 | `host` | what the host can do, and whether it is delegated |
 | `ownership` | the descendants after setsid, reparenting and the leader's end |
+| `daemon` | the helper that left the group: the group stop has no member left and the cgroup stop reaches it |
 | `spawn-race` | the window of the attach path, the barrier, and clone3 |
 | `kill` | the whole-workload stop, the nested cgroup, the idempotence |
 | `migration` | the escape to a sibling subtree, and the refusal by a root owned one |

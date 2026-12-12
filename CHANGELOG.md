@@ -97,6 +97,28 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- THE COMPATIBILITY MATRIX OF THE TWO CONSUMERS AGAINST THE WORKLOAD
+  SUPERVISOR. `docs/compatibility-matrix.md` maps every contract of the
+  contract matrix onto the proposed Supervisor of #5, #14 and #19, with
+  a verdict out of six - supported as-is, supported by an adapter, needs a
+  separate capability or profile, incompatible (it stays where it is),
+  not yet proven, answered elsewhere - and it names, for every row that is
+  not supported, the BLOCKER it is or the non-goal it is. The two
+  consumers have SEPARATE results: `chatgpt-use` is incompatible with a
+  cgroup Supervisor as it stands, because the daemon of a `--session` is a
+  descendant of the CLI that started it and a cgroup stop reaches it - the
+  new `daemon` scenario of the cgroup experiment MEASURED that - and
+  `agent-isolation` keeps its session scope, its narrower per-command
+  stop and its identity with the agent's own user manager. The map is a
+  MEASUREMENT and a JUDGEMENT about a model that is not written yet: it
+  changes no runtime, no consumer and no unit, and it is the evidence the
+  ADR of #18 is built on. It is checked by
+  `tests/test_compatibility_matrix.py`: the verdicts are closed, no
+  contract of the contract matrix is dropped, a row that is not supported
+  names a blocker and every blocker is named, and every consumer test the
+  map names is a DECLARATION at the pinned commit. The check runs no code
+  of a consumer.
+
 - THE CGROUP V2 EXPERIMENT, AND IT IS OUTSIDE THE PACKAGE. The directory
   `experiments/cgroup_v2` measures what a supervisor can do with a cgroup
   v2 subtree: the ownership of a workload that leaves its session and its
