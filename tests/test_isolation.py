@@ -25,6 +25,7 @@ import shutil
 import socket
 import subprocess
 import textwrap
+import threading
 import time
 from pathlib import Path
 from typing import Any, cast
@@ -32,6 +33,7 @@ from typing import Any, cast
 import pytest
 
 from process_kit import (
+    Cancelled,
     CommandSpec,
     OwnedProcessGroup,
     ProcessPolicy,
@@ -323,6 +325,28 @@ def test_a_missing_executable_is_not_an_isolation_backend() -> None:
         Bubblewrap("/does/not/exist/bwrap")
 
 
+# --- The capability report is measured, and the limits are not one --------
+
+
+def test_the_capability_report_is_the_binarys_own_answer(sandbox: Bubblewrap) -> None:
+    report = sandbox.capabilities()
+    assert report.version.startswith("bubblewrap"), report.version
+    # The flags are the options the installed binary really prints, and the
+    # ones this backend builds with are among them.
+    assert {"--unshare-pid", "--unshare-net", "--proc", "--dev", "--ro-bind"} <= report.flags
+    assert report.supports("--proc", "--ro-bind")
+    assert not report.supports("--no-such-option-of-bwrap")
+
+
+def test_the_limits_are_reported_apart_from_the_flags(sandbox: Bubblewrap) -> None:
+    report = sandbox.capabilities()
+    assert report.limits == sandbox.limits()
+    assert report.limits
+    # A limit is a promise that is not kept, and never an option of the
+    # binary: the two halves of the report are not the same kind of fact.
+    assert not any(limit.startswith("--") for limit in report.limits)
+
+
 # --- The backend's own baseline, measured ----------------------------------
 
 
@@ -339,9 +363,7 @@ def test_bubblewrap_sandboxes_with_its_own_user_and_mount_namespace(
     profile controls, and they are the host's here.
     """
     host = _host()
-    seen = _seen(
-        _inside(sandbox, python, NS_PROBE, _profile(NamespaceSet(mount=True), proc=True))
-    )
+    seen = _seen(_inside(sandbox, python, NS_PROBE, _profile(NamespaceSet(mount=True), proc=True)))
     assert seen["mnt"] != host["mnt"]
     if os.geteuid() != 0:
         # An unprivileged caller cannot make a mount namespace directly, so
@@ -352,18 +374,14 @@ def test_bubblewrap_sandboxes_with_its_own_user_and_mount_namespace(
         assert seen[name] == host[name], (name, seen, host)
 
 
-def test_the_caller_keeps_its_id_when_no_mapping_is_asked(
-    sandbox: Bubblewrap, python: str
-) -> None:
+def test_the_caller_keeps_its_id_when_no_mapping_is_asked(sandbox: Bubblewrap, python: str) -> None:
     code = _code(
         """
         import os
         print(os.getuid(), os.getgid())
         """
     )
-    out = _inside(
-        sandbox, python, code, _profile(NamespaceSet(mount=True), proc=True)
-    )
+    out = _inside(sandbox, python, code, _profile(NamespaceSet(mount=True), proc=True))
     assert out == f"{os.getuid()} {os.getgid()}"
 
 
@@ -392,9 +410,7 @@ def test_each_optional_namespace_is_independent(
             assert seen[other] == host[other], (other, seen, host)
 
 
-def test_the_uts_namespace_carries_the_requested_hostname(
-    sandbox: Bubblewrap, python: str
-) -> None:
+def test_the_uts_namespace_carries_the_requested_hostname(sandbox: Bubblewrap, python: str) -> None:
     before = socket.gethostname()
     profile = _profile(NamespaceSet(mount=True, uts=True), hostname="proof-ns")
     out = _inside(sandbox, python, "import socket; print(socket.gethostname())", profile)
@@ -524,9 +540,7 @@ def test_a_read_only_bind_cannot_be_written(
     assert _inside(sandbox, python, code, profile) == "EROFS"
 
 
-def test_a_read_write_bind_is_writable(
-    sandbox: Bubblewrap, python: str, tmp_path: Path
-) -> None:
+def test_a_read_write_bind_is_writable(sandbox: Bubblewrap, python: str, tmp_path: Path) -> None:
     tree = tmp_path / "tree"
     tree.mkdir()
     profile = _profile(
@@ -538,9 +552,7 @@ def test_a_read_write_bind_is_writable(
     assert (tree / "made").read_text() == "x"
 
 
-def test_a_mount_namespace_with_no_tree_is_read_only(
-    sandbox: Bubblewrap, python: str
-) -> None:
+def test_a_mount_namespace_with_no_tree_is_read_only(sandbox: Bubblewrap, python: str) -> None:
     """An empty mount tree is the caller's root, READ-ONLY.
 
     A writable bind of the host's root is never made behind the caller's
@@ -664,9 +676,7 @@ NET_PROBE = _code(
 )
 
 
-def test_an_empty_network_namespace_has_no_route(
-    sandbox: Bubblewrap, python: str
-) -> None:
+def test_an_empty_network_namespace_has_no_route(sandbox: Bubblewrap, python: str) -> None:
     """The namespace is empty, and an empty namespace is not a deny policy.
 
     What is measured is what it IS: one loopback and no route, so egress
@@ -687,9 +697,7 @@ def test_an_empty_network_namespace_has_no_route(
     assert seen["connect"] in ("ENETUNREACH", "EHOSTUNREACH", "ENETDOWN"), seen
 
 
-def test_the_host_network_namespace_cannot_be_rejoined(
-    sandbox: Bubblewrap, python: str
-) -> None:
+def test_the_host_network_namespace_cannot_be_rejoined(sandbox: Bubblewrap, python: str) -> None:
     host_net = os.open("/proc/self/ns/net", os.O_RDONLY)
     try:
         code = _code(
@@ -849,20 +857,16 @@ def test_the_filter_is_installed_with_no_new_privs(
     assert dict(line.split() for line in lines) == {"Seccomp": "2", "NoNewPrivs": "1"}, lines
 
 
-def test_a_filter_that_cannot_be_built_starts_no_workload(
-    sandbox: Bubblewrap, python: str, tmp_path: Path
-) -> None:
-    marker = tmp_path / "ran"
-    # The descriptor is not there: bwrap refuses before it execs anything.
-    profile = _profile(NamespaceSet(mount=True), seccomp_fd=99)
-    argv = sandbox.command(
-        profile, [python, "-c", f"open({str(marker)!r}, 'w').write('x')"]
-    )
-    result = run(CommandSpec(argv[0], argv[1:]), _policy())
-    assert result.returncode != 0, result
-    assert result.left_running is None, result
-    assert not marker.exists(), "the workload ran under a filter that was not installed"
-    assert b"seccomp" in result.stderr.lower() or b"Bad file descriptor" in result.stderr
+def test_a_filter_descriptor_that_is_not_open_is_refused(sandbox: Bubblewrap, python: str) -> None:
+    # A descriptor that is already closed could only fail inside bwrap: the
+    # profile that names it is refused before anything is started.
+    closed = os.open(os.devnull, os.O_RDONLY)
+    os.close(closed)
+    with pytest.raises(NotIsolatable):
+        sandbox.command(
+            _profile(NamespaceSet(mount=True), seccomp_fd=closed),
+            [python, "-c", "pass"],
+        )
 
 
 def test_a_filter_that_is_not_passed_starts_no_workload(
@@ -872,9 +876,7 @@ def test_a_filter_that_is_not_passed_starts_no_workload(
     fd = seccomp.compile_to_fd(seccomp.SeccompProfile(default=seccomp.ALLOW))
     try:
         profile = _profile(NamespaceSet(mount=True), seccomp_fd=fd)
-        argv = sandbox.command(
-            profile, [python, "-c", f"open({str(marker)!r}, 'w').write('x')"]
-        )
+        argv = sandbox.command(profile, [python, "-c", f"open({str(marker)!r}, 'w').write('x')"])
         # The descriptor is the caller's to pass: forgetting it fails the
         # launch, it does not run the workload without the filter.
         result = run(CommandSpec(argv[0], argv[1:]), _policy())
@@ -912,6 +914,205 @@ def test_a_profile_with_no_denied_syscall_is_an_allow_filter(seccomp_library: No
     assert len(program) % 8 == 0
 
 
+def test_the_filter_descriptor_is_seekable(seccomp_library: None) -> None:
+    """The export cannot block on a bounded buffer: the file is seekable.
+
+    A pipe holds only its buffer, and libseccomp writes the whole program in
+    one go - a large profile would wait for a reader that only starts at
+    launch. The descriptor is asked about, and not assumed.
+    """
+    fd = seccomp.compile_to_fd(seccomp.SeccompProfile(default=seccomp.ALLOW))
+    try:
+        assert os.lseek(fd, 0, os.SEEK_CUR) == 0
+        size = os.lseek(fd, 0, os.SEEK_END)
+        os.lseek(fd, 0, os.SEEK_SET)
+        assert size >= 8
+        assert len(os.read(fd, size)) == size
+    finally:
+        os.close(fd)
+
+
+def test_the_descriptor_is_closed_when_the_filter_cannot_be_built(
+    seccomp_library: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed export closes what it opened, and says why."""
+    library = seccomp._library()
+
+    def refuse(*_args: object) -> int:
+        return -errno.EINVAL
+
+    monkeypatch.setattr(library.lib, "seccomp_export_bpf", refuse)
+    before = set(os.listdir("/proc/self/fd"))
+    with pytest.raises(seccomp.SeccompUnavailable):
+        seccomp.compile_to_fd(seccomp.SeccompProfile(default=seccomp.ALLOW))
+    # No descriptor of the failed compile survives: the memfd it made is
+    # closed on the way out.
+    after = set(os.listdir("/proc/self/fd"))
+    assert after <= before, (before, after)
+
+
+def test_a_cancelled_sandbox_leaves_no_workload(
+    sandbox: Bubblewrap, python: str, tmp_path: Path
+) -> None:
+    """The cancel flag is the existing lifecycle's, and it stops the sandbox.
+
+    The workload is inside a PID namespace and its own process group is
+    bwrap's; the flag is read by the same wait loop that reads it for a
+    plain child, and the cleanup is the same one.
+    """
+    token = f"poc-cancel-{os.getpid()}-{time.monotonic_ns()}"
+    marker = tmp_path / "ran"
+    code = _code(
+        """
+        import pathlib, sys, time
+        pathlib.Path(sys.argv[1]).write_text('ran')
+        time.sleep(60)
+        """
+    )
+    profile = _profile(
+        NamespaceSet(mount=True, pid=True),
+        mounts=(*BASE_MOUNTS, BindMount(str(tmp_path), "/work", read_only=False)),
+        proc=True,
+    )
+    argv = sandbox.command(profile, [python, "-c", code, "/work/ran", token])
+    flag = threading.Event()
+    timer = threading.Timer(0.8, flag.set)
+    timer.start()
+    try:
+        result = run(
+            CommandSpec(argv[0], argv[1:]),
+            _policy(timeout=30.0),
+            cancelled=CancellationFlag(flag),
+        )
+    finally:
+        timer.cancel()
+    assert isinstance(result.outcome, Cancelled), result
+    assert result.left_running is None, result
+    assert marker.exists(), "the workload never started"
+    assert _processes_with(token) == []
+
+
+class CancellationFlag:
+    """A `Cancellation` around an event - the protocol is one `is_set()`."""
+
+    def __init__(self, event: threading.Event) -> None:
+        self._event = event
+
+    def is_set(self) -> bool:
+        return self._event.is_set()
+
+
+def test_the_workload_dies_with_its_supervisor(
+    sandbox: Bubblewrap, python: str, tmp_path: Path
+) -> None:
+    """`--die-with-parent` is kept, and it is what covers a SIGKILLed supervisor.
+
+    A supervisor that dies without a chance to clean up cannot signal
+    anything. What is left is the kernel's own: bwrap dies with its parent,
+    and the workload dies with bwrap - measured on a PID namespace too,
+    where the workload is bwrap's grandchild and not even in the host's
+    process group of a stranger.
+    """
+    for namespaces, proc in (
+        (NamespaceSet(mount=True), False),
+        (NamespaceSet(mount=True, pid=True), True),
+    ):
+        token = f"poc-dwp-{os.getpid()}-{time.monotonic_ns()}"
+        name = f"ran-{len(token)}-{int(proc)}"
+        marker = tmp_path / name
+        code = _code(
+            """
+            import pathlib, sys, time
+            pathlib.Path(sys.argv[1]).write_text('ran')
+            time.sleep(60)
+            """
+        )
+        profile = _profile(
+            namespaces,
+            mounts=(*BASE_MOUNTS, BindMount(str(tmp_path), "/work", read_only=False)),
+            proc=proc,
+        )
+        argv = sandbox.command(profile, [python, "-c", code, f"/work/{name}", token])
+        child = subprocess.Popen(argv, start_new_session=True)
+        try:
+            deadline = time.monotonic() + 10
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert marker.exists(), "the workload never started"
+            # The supervisor is killed without a signal it could handle.
+            os.kill(child.pid, 9)
+            child.wait(timeout=10)
+            deadline = time.monotonic() + 5
+            while _processes_with(token) and time.monotonic() < deadline:
+                time.sleep(0.01)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+        assert _processes_with(token) == [], namespaces
+
+
+def test_a_seccomp_descriptor_is_closed_by_the_caller_on_success_and_failure(
+    sandbox: Bubblewrap, python: str, seccomp_library: None
+) -> None:
+    """The descriptor is the caller's, and it is closed on both paths.
+
+    The backend only passes it; the `finally` around the run is what closes
+    it, and the test is that the descriptor is gone afterwards - after a run
+    that succeeded and after one that failed.
+    """
+    fd = seccomp.compile_to_fd(seccomp.SeccompProfile(default=seccomp.ALLOW))
+    try:
+        profile = _profile(NamespaceSet(mount=True), seccomp_fd=fd)
+        argv = sandbox.command(profile, [python, "-c", "print('filtered')"])
+        result = run(CommandSpec(argv[0], argv[1:], pass_fds=(fd,)), _policy())
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == b"filtered"
+    finally:
+        os.close(fd)
+    with pytest.raises(OSError):
+        os.fstat(fd)
+
+    fd = seccomp.compile_to_fd(seccomp.SeccompProfile(default=seccomp.ALLOW))
+    try:
+        profile = _profile(NamespaceSet(mount=True), seccomp_fd=fd)
+        # The mount source does not exist: bwrap fails after the launch.
+        broken = IsolationProfile(
+            namespaces=NamespaceSet(mount=True),
+            mounts=(BindMount("/does/not/exist", "/x"),),
+            seccomp=fd,
+        )
+        argv = sandbox.command(broken, [python, "-c", "print('never')"])
+        result = run(CommandSpec(argv[0], argv[1:], pass_fds=(fd,)), _policy())
+        assert result.returncode != 0, result
+    finally:
+        os.close(fd)
+    with pytest.raises(OSError):
+        os.fstat(fd)
+
+
+def test_a_seccomp_filter_is_installed_through_the_lifecycle(
+    sandbox: Bubblewrap, python: str, seccomp_library: None
+) -> None:
+    probe = _code(
+        """
+        import ctypes, errno
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.mount(b'none', b'/mnt', b'tmpfs', 0, None)
+        print(errno.errorcode.get(ctypes.get_errno()))
+        """
+    )
+    fd = seccomp.compile_to_fd(seccomp.SeccompProfile(default=seccomp.ALLOW, deny=("mount",)))
+    try:
+        profile = _profile(NamespaceSet(mount=True), proc=True, seccomp_fd=fd)
+        argv = sandbox.command(profile, [python, "-c", probe])
+        result = run(CommandSpec(argv[0], argv[1:], pass_fds=(fd,)), _policy())
+    finally:
+        os.close(fd)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == b"EPERM"
+
+
 # --- The LSM is a separate boundary ----------------------------------------
 
 
@@ -944,9 +1145,7 @@ def test_the_lsm_label_is_carried_not_changed(sandbox: Bubblewrap, python: str) 
 # --- The backend through the lifecycle -------------------------------------
 
 
-def test_an_isolated_command_runs_through_the_lifecycle(
-    sandbox: Bubblewrap, python: str
-) -> None:
+def test_an_isolated_command_runs_through_the_lifecycle(sandbox: Bubblewrap, python: str) -> None:
     profile = _profile(NamespaceSet(mount=True), proc=True)
     argv = sandbox.command(profile, [python, "-c", "print('captured')"])
     result = run(CommandSpec(argv[0], argv[1:]), _policy())
@@ -961,12 +1160,8 @@ def test_a_profile_that_cannot_be_applied_starts_no_workload(
     # A mount whose source does not exist: bwrap refuses at once, and the
     # workload never runs. There is no partial application to hide - the
     # command that would have run is not run at all.
-    profile = _profile(
-        NamespaceSet(mount=True), mounts=(BindMount("/does/not/exist", "/x"),)
-    )
-    argv = sandbox.command(
-        profile, [python, "-c", f"open({str(marker)!r}, 'w').write('x')"]
-    )
+    profile = _profile(NamespaceSet(mount=True), mounts=(BindMount("/does/not/exist", "/x"),))
+    argv = sandbox.command(profile, [python, "-c", f"open({str(marker)!r}, 'w').write('x')"])
     result = run(CommandSpec(argv[0], argv[1:]), _policy())
     # bwrap is the child, and it failed: the run ended with its own status,
     # nothing was left running, and the workload never touched the marker.

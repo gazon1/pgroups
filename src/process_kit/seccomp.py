@@ -9,12 +9,23 @@ own vocabulary (a `SeccompProfile`, names of syscalls, the default action) and
 that library: it resolves the names, adds the rules, exports the program to a
 descriptor, and hands that descriptor to the backend.
 
-WHY A DESCRIPTOR. The program is exported as raw BPF bytes into a pipe, and
-`bwrap --seccomp FD` (or any other backend that can install a filter) reads
-it from there. The filter never has to be installed by this process: the
-backend installs it in the workload, after the namespaces are entered and
-before the workload runs - so a filter that cannot be installed fails the
-LAUNCH and not the parent.
+WHY A DESCRIPTOR, AND WHY IT IS SEEKABLE. The program is exported as raw BPF
+bytes into a descriptor, and `bwrap --seccomp FD` (or any other backend that
+can install a filter) reads it from there. The filter never has to be
+installed by this process: the backend installs it in the workload, after the
+namespaces are entered and before the workload runs - so a filter that cannot
+be installed fails the LAUNCH and not the parent.
+
+The descriptor is a `memfd`, not a pipe. libseccomp writes the program in one
+go, and a pipe holds only a bounded amount: a filter larger than the pipe
+buffer would block the export until somebody read the other end, and nobody
+does before the launch. A seekable descriptor has no such bound, so a large
+profile cannot deadlock the compilation. The descriptor is rewound to its
+start before it is handed over, so the backend reads the whole program.
+
+THE CALLER OWNS THE DESCRIPTOR. `compile_to_fd()` returns it and the caller
+closes it - on success and on every failure - and passes it to the child with
+`CommandSpec.pass_fds`.
 
 THE ARCHITECTURE IS LIBSECCOMP'S, AND THE ABI IS A LIMIT OF EVERY FILTER.
 libseccomp writes the filter for the architecture of THIS process, and a
@@ -166,15 +177,19 @@ def available() -> bool:
 def compile_to_fd(profile: SeccompProfile) -> int:
     """Compile `profile` into a BPF program and return a descriptor holding it.
 
-    The descriptor is a read end of a pipe with the exported program in it,
-    ready for a backend that takes a filter by descriptor. The CALLER owns
-    it and closes it: the program is already written, so it is closed when
-    the backend has read it, and not before.
+    The descriptor is a seekable in-memory file with the exported program in
+    it, rewound to its start, ready for a backend that takes a filter by
+    descriptor. The CALLER owns it and closes it: the program is already
+    written, so it is closed when the backend has read it, and not before.
+
+    A seekable descriptor is what keeps a LARGE filter from blocking: a pipe
+    would hold only its buffer, and the export would wait for a reader that
+    only starts at launch. Nothing waits here.
 
     Every error is a `SeccompUnavailable` with the reason: a name the library
     does not know, a rule it refuses, an export that fails. None of them is
     an empty filter - a filter that could not be built is a run that cannot
-    start.
+    start - and the descriptor is closed on every failure path.
     """
     library = _library()
     context = library.lib.seccomp_init(profile.default)
@@ -189,21 +204,38 @@ def compile_to_fd(profile: SeccompProfile) -> int:
                 raise SeccompUnavailable(
                     f"libseccomp refused the rule for {name!r}: {os.strerror(-answer)}"
                 )
-        read_fd, write_fd = os.pipe()
+        fd = _memfd()
         try:
-            answer = library.lib.seccomp_export_bpf(context, write_fd)
+            answer = library.lib.seccomp_export_bpf(context, fd)
             if answer != 0:
                 raise SeccompUnavailable(
                     f"libseccomp could not export the filter: {os.strerror(-answer)}"
                 )
+            # The backend reads the program from the start of the file, and
+            # the export left the offset at its end.
+            os.lseek(fd, 0, os.SEEK_SET)
         except BaseException:
-            # The program was not written, and the read end would be a
-            # descriptor nobody ever gets: a filter that could not be built
-            # is a run that cannot start, and it does not leak on the way.
-            os.close(read_fd)
+            # The program was not written, and the descriptor would be one
+            # nobody ever gets: a filter that could not be built is a run
+            # that cannot start, and it does not leak on the way.
+            os.close(fd)
             raise
-        finally:
-            os.close(write_fd)
-        return read_fd
+        return fd
     finally:
         library.lib.seccomp_release(context)
+
+
+def _memfd() -> int:
+    """A seekable, anonymous descriptor for the exported program.
+
+    `memfd_create` is the Linux interface for an in-memory file that needs no
+    name and no cleanup on disk. A host without it is refused rather than
+    quietly given a pipe, because a pipe is exactly the unbounded-write
+    problem this replaces.
+    """
+    try:
+        return os.memfd_create("process-kit-seccomp")
+    except (AttributeError, OSError) as error:
+        raise SeccompUnavailable(
+            f"a seekable descriptor for the filter could not be made: {error}"
+        ) from error

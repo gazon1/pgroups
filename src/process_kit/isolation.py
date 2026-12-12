@@ -56,6 +56,7 @@ own, and it does not claim that an inner id 0 is host root.
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 from dataclasses import dataclass, field
@@ -63,6 +64,7 @@ from dataclasses import dataclass, field
 __all__ = [
     "BindMount",
     "Bubblewrap",
+    "BubblewrapCapabilities",
     "IsolationProfile",
     "NamespaceSet",
     "NotIsolatable",
@@ -76,6 +78,48 @@ class NotIsolatable(RuntimeError):
     applied is a launch that never happened, and not a workload that runs
     with less isolation than it asked for.
     """
+
+
+@dataclass(frozen=True, slots=True)
+class BubblewrapCapabilities:
+    """What the installed Bubblewrap really offers, and what it does not.
+
+    The two halves are kept apart on purpose, because one of them is MEASURED
+    and the other is DECLARED:
+
+    - `version` and `flags` are the installed binary's own answers - its
+      `--version` line and the options its `--help` prints. They are what this
+      backend may actually pass, and `command()` checks every flag it builds
+      against `flags` before anything is started.
+    - `limits` are the promises the backend does NOT keep, in words. They are
+      not a capability detection and they are not presented as one: they say
+      what the mechanism cannot do, whatever version of it is installed.
+
+    A profile that needs something the binary does not have is refused by
+    `command()` with `NotIsolatable` - the refusal is per PROFILE and not a
+    line of this report - and nothing is ever run with a flag that was
+    silently dropped.
+    """
+
+    version: str
+    flags: frozenset[str]
+    limits: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.version, str) or not self.version:
+            raise ValueError("the version is a non-empty string")
+        if not isinstance(self.flags, frozenset) or not all(
+            isinstance(flag, str) and flag.startswith("--") for flag in self.flags
+        ):
+            raise ValueError("the flags are a set of long options")
+        if not isinstance(self.limits, tuple) or not all(
+            isinstance(limit, str) for limit in self.limits
+        ):
+            raise ValueError("the limits are a tuple of strings")
+
+    def supports(self, *flags: str) -> bool:
+        """Does the installed binary accept every one of `flags`?"""
+        return all(flag in self.flags for flag in flags)
 
 
 @dataclass(frozen=True, slots=True)
@@ -251,7 +295,9 @@ class Bubblewrap:
 
         The version is not trusted to imply a flag: the binary is asked, and
         a profile that needs a flag it does not have is refused instead of
-        being started with an option the binary would reject.
+        being started with an option the binary would reject. This is the
+        accessor `command()` checks against; the whole report, with the
+        version and the limits, is `capabilities()`.
         """
         try:
             answer = _help(self.executable)
@@ -264,13 +310,33 @@ class Bubblewrap:
                 flags.add(words[0].split("=")[0])
         return flags
 
-    def capabilities(self) -> tuple[str, ...]:
-        """The limits of this backend, in words - what bwrap does not promise.
+    def capabilities(self) -> BubblewrapCapabilities:
+        """What the installed backend really offers, and what it does not.
 
-        The limits are the package's own: the isolation is a set of VIEWS and
-        a filter, and the kernel is the boundary. They are reported rather
-        than discovered by a caller after a run, and none of them is a
-        silent fallback.
+        The version and the flags are the binary's own answers, measured now;
+        the limits are the promises the mechanism does not keep, and they are
+        kept apart from the measurement because they are not one. A caller
+        that asks "can this host do X" reads `supports()`, and a caller that
+        asks "what does X not protect me from" reads `limits`.
+        """
+        try:
+            version = _version(self.executable)
+        except OSError as error:
+            raise NotIsolatable(f"bwrap could not be asked about itself: {error}") from error
+        return BubblewrapCapabilities(
+            version=version,
+            flags=frozenset(self.supported_flags()),
+            limits=self.limits(),
+        )
+
+    def limits(self) -> tuple[str, ...]:
+        """The promises this backend does NOT keep, in words.
+
+        These are the package's own limits: the isolation is a set of VIEWS
+        and a filter, and the kernel is the boundary. They are reported
+        rather than discovered by a caller after a run, and none of them is a
+        silent fallback. They are not capability detection - see
+        `capabilities()` for the measured half.
         """
         return (
             "a namespace isolates a view and not the kernel: a workload that "
@@ -316,6 +382,17 @@ class Bubblewrap:
             raise ValueError("there is nothing to run")
         if not all(isinstance(arg, str) for arg in argv):
             raise ValueError("the command is a sequence of strings")
+        if profile.seccomp is not None:
+            # The descriptor is the caller's, and it is passed to the child by
+            # `CommandSpec.pass_fds`: a descriptor that is already closed
+            # could only fail the launch inside bwrap, and the profile that
+            # names it is refused here, before anything is started.
+            try:
+                os.fstat(profile.seccomp)
+            except OSError as error:
+                raise NotIsolatable(
+                    f"the seccomp descriptor {profile.seccomp} is not open: {error}"
+                ) from error
         flags = self.supported_flags()
         args: list[str] = [self.executable]
 
@@ -382,3 +459,17 @@ def _help(executable: str) -> str:
         [executable, "--help"], capture_output=True, text=True, check=False
     )
     return done.stdout + done.stderr
+
+
+def _version(executable: str) -> str:
+    """The version line of `bwrap --version`, as the binary prints it.
+
+    A binary that cannot say which version it is is not a backend whose
+    options can be trusted, so the failure is the caller's to hear: the empty
+    answer is refused by `BubblewrapCapabilities` and the OSError by
+    `capabilities()`.
+    """
+    done = subprocess.run(  # noqa: S603 - an explicit argv of a resolved executable
+        [executable, "--version"], capture_output=True, text=True, check=False
+    )
+    return (done.stdout + done.stderr).strip()

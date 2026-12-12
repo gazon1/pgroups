@@ -64,6 +64,17 @@ assert "run_command" in process_kit.__all__, process_kit.__all__
 print(process_kit.CommandSpec("true").argv)
 '
 
+echo "importing the optional isolation backend from the installed package"
+"$VIRTUAL_ENV/bin/python" -c '
+from process_kit.isolation import BindMount, Bubblewrap, IsolationProfile, NamespaceSet
+from process_kit.seccomp import SeccompProfile, SeccompUnavailable, available, compile_to_fd
+
+profile = IsolationProfile(namespaces=NamespaceSet(mount=True), mounts=(BindMount("/", "/x"),))
+assert profile.namespaces.asked() == ("mount",)
+assert SeccompProfile(default=0x7FFF0000).deny == ()
+print("isolation and seccomp import")
+'
+
 echo "running a real child from the installed package"
 "$work/venv/bin/python" -c '
 import sys
@@ -116,9 +127,11 @@ for source in (
     "budgets.py",
     "capture.py",
     "command.py",
+    "isolation.py",
     "lifecycle.py",
     "result.py",
     "runner.py",
+    "seccomp.py",
     "supervision.py",
 ):
     assert any(name.endswith("src/process_kit/" + source) for name in names), source
