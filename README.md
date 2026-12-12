@@ -775,6 +775,41 @@ limit of the listing is named only where the listing is not the whole truth
 for THIS process - a report that named it for a reader that sees everything
 would refuse a strategy the host supports.
 
+## The optional isolation backend, beside the core API
+
+The API above is the package's public contract, and it stays what it is: the
+lifecycle, the ownership and the result know nothing about namespaces,
+mounts or syscall filters. The isolation is a SEPARATE, OPT-IN module,
+`process_kit.isolation` (with `process_kit.seccomp` for the filter), and it
+is imported by a caller that wants it - it is not in `__all__`, and
+`run()` never uses it on its own.
+
+- **The backend is Bubblewrap.** `Bubblewrap.command(profile, argv)` turns an
+  `IsolationProfile` into the argv of a `bwrap` invocation; it does not
+  start anything. The profile names each capability explicitly - the
+  namespaces, the bind mounts and their read-only bit, a fresh `/proc` and
+  `/dev`, a UTS hostname, an explicit user namespace with an id mapping, a
+  seccomp descriptor - and the backend refuses a flag the installed `bwrap`
+  does not have instead of silently dropping it.
+- **The process lifecycle is still this package's.** `bwrap` is started by
+  `run()` as an ordinary child: the deadline, the cancellation, the capture,
+  the owned group and the reaping are the ones above. The HOST PID of
+  `bwrap` is the only pid the host-side management uses - a pid inside a PID
+  namespace is never passed to a signal, a wait, systemd or a cgroup.
+- **The filter is compiled by libseccomp**, not assembled by hand, and it is
+  installed by `bwrap` from a descriptor: a filter that cannot be built or
+  installed fails the LAUNCH, and the workload does not run without it.
+- **The profile is applied whole or refused.** `NotIsolatable` is raised
+  before the workload starts; there is no fallback that runs with less
+  isolation than the profile asked for.
+- **The namespaces are not the only boundary.** The LSM policy of the host is
+  neither changed nor disabled, an empty network namespace is not a deny
+  policy, and cgroup v2 stays a separate mechanism - it is measured in
+  `experiments/cgroup_v2` and is not mixed into this backend.
+
+The limits of the backend are reported by `Bubblewrap.capabilities()`, and
+the invariants are proved on real sandboxes in `tests/test_isolation.py`.
+
 ## One finalization path
 
 A normal exit, a timeout, a cancellation, a byte cap that reached the child,
