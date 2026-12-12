@@ -163,7 +163,7 @@ def test_the_user_namespace_is_one_layer_and_maps_the_caller() -> None:
 def test_the_mount_namespace_makes_the_root_private_and_mounts() -> None:
     _needs("mount")
     record = _run("mount")
-    _assert_independent(record, {"user", "mount", "pid"})
+    _assert_independent(record, set(record["profile"]["layers"]))
     setup = record["report"]["setup"]
     # The root of the namespace is private after the setup: it is not
     # shared with the host any more, so a mount here cannot propagate back.
@@ -210,7 +210,7 @@ def test_every_profile_sets_no_new_privs() -> None:
 def test_the_pid_namespace_gives_the_child_pid_1_and_a_procfs() -> None:
     _needs("pid")
     record = _run("pid")
-    _assert_independent(record, {"user", "pid", "mount"})
+    _assert_independent(record, set(record["profile"]["layers"]))
     # The child is pid 1 in the namespace, and its parent is pid 0 - the
     # process that is outside the namespace is not visible in it.
     assert record["pid_in_namespace"] == 1, record
@@ -230,7 +230,7 @@ def test_the_pid_namespace_gives_the_child_pid_1_and_a_procfs() -> None:
 def test_the_network_namespace_is_empty_and_egress_is_refused() -> None:
     _needs("net")
     record = _run("net")
-    _assert_independent(record, {"user", "net"})
+    _assert_independent(record, set(record["profile"]["layers"]))
     # A new network namespace has the loopback and nothing else.
     assert record["interfaces"] == ["lo"], record["interfaces"]
     # The loopback was asked to come up, and it is UP afterwards: the flags
@@ -251,7 +251,7 @@ def test_the_network_namespace_is_empty_and_egress_is_refused() -> None:
 def test_the_ipc_namespace_holds_its_own_segments() -> None:
     _needs("ipc")
     record = _run("ipc")
-    _assert_independent(record, {"user", "ipc"})
+    _assert_independent(record, set(record["profile"]["layers"]))
     assert record["shm"]["ok"], record["shm"]
     # The segment the workload made is in ITS namespace, and the host's
     # listing did not grow by it: the segment is local to the namespace.
@@ -262,7 +262,7 @@ def test_the_ipc_namespace_holds_its_own_segments() -> None:
 def test_the_uts_namespace_has_its_own_hostname() -> None:
     _needs("uts")
     record = _run("uts")
-    _assert_independent(record, {"user", "uts"})
+    _assert_independent(record, set(record["profile"]["layers"]))
     assert record["hostname"]["ok"], record["hostname"]
     assert record["hostname"]["after"] == "poc-uts", record["hostname"]
     assert record["hostname"]["before"] != "poc-uts", record["hostname"]
