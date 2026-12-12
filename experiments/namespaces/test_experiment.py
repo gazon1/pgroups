@@ -155,12 +155,15 @@ def test_the_user_namespace_is_one_layer_and_maps_the_caller() -> None:
     if record["range_mapping_available"]:
         assert record["range"]["identity"]["uid"][0] == 0
     # The OWNERSHIP translates: a file the workload made as uid 0 is owned on
-    # the HOST by the mapped uid - the caller's - and not by 0.
+    # the HOST by the uid that 0 is MAPPED to - the caller's - and the check is
+    # that equality.  It is NOT "the owner is nonzero": a root caller maps 0 to
+    # 0, and the translation is still the right one.
     ownership = record["file_ownership"]
     assert ownership["reaped"] == "REAPED", ownership
     assert ownership["host_sees_uid"] is not None, ownership
     assert ownership["host_sees_uid"] == ownership["host_uid"], ownership
-    assert ownership["host_sees_uid"] != 0, ownership
+    if ownership["host_uid"] != 0:
+        assert ownership["host_sees_uid"] != 0, ownership
     # The ORDER of the mapping is a prerequisite and not a style: the gid
     # map is refused before setgroups is denied.
     order = record["setgroups_before_gid_map"]
@@ -413,7 +416,7 @@ def test_bubblewrap_can_be_asked_for_a_subset() -> None:
     if not host.bwrap:
         pytest.skip("bwrap is not on this host")
     record = _run("bwrap")
-    subset = record["user_and_mount_only"]
+    subset = record["user_mount_ipc"]
     # bwrap is the backend agent-isolation uses.  The subset is either MADE or
     # REFUSED, and the two are told apart by its own output, not by the
     # exit code alone: a run that was made gives the user and the mount

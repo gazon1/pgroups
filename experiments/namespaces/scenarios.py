@@ -589,7 +589,7 @@ def scenario_bwrap() -> dict:
         name, _, rest = line.partition(":")
         if rest:
             namespaces[name] = rest
-    result["user_and_mount_only"] = {
+    result["user_mount_ipc"] = {
         "returncode": done.returncode,
         "stdout": done.stdout,
         "stderr": done.stderr.strip(),
