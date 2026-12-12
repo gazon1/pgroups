@@ -87,6 +87,14 @@ PR_SET_SECCOMP = 22
 SECCOMP_MODE_FILTER = 2
 SECCOMP_RET_ALLOW = 0x7FFF0000
 SECCOMP_RET_ERRNO = 0x00050000
+SECCOMP_RET_KILL_PROCESS = 0x80000000
+AUDIT_ARCH_X86_64 = 0xC000003E
+"""The architecture id `seccomp_data.arch` carries for native x86-64.
+
+The deny filter compares it before the syscall number: a 32-bit binary on an
+x86-64 kernel runs under another ABI with other numbers, and a filter that
+only read the number would let it through.
+"""
 
 
 class LayerUnavailable(Exception):
@@ -780,7 +788,16 @@ def install_seccomp(profile: str) -> int:
         program = _bpf([(0x06, 0, 0, SECCOMP_RET_ALLOW)])
     elif profile == "deny":
         denied = (SYS_mount, SYS_unshare)
-        instructions: list[tuple[int, int, int, int]] = [(0x20, 0, 0, 0)]  # ld nr
+        # The ARCHITECTURE is checked first: a filter that only reads the
+        # syscall number would let a process of another ABI (a 32-bit binary
+        # on an x86-64 kernel) through, because its numbers are different.
+        # Any architecture but the native one is killed, not filtered.
+        instructions: list[tuple[int, int, int, int]] = [
+            (0x20, 0, 0, 4),  # ld arch
+            (0x15, 1, 0, AUDIT_ARCH_X86_64),  # jeq arch, skip the kill
+            (0x06, 0, 0, SECCOMP_RET_KILL_PROCESS),  # ret KILL
+            (0x20, 0, 0, 0),  # ld nr
+        ]
         for number in denied:
             instructions.append((0x15, 0, 1, number))  # jeq nr, skip ret
             instructions.append((0x06, 0, 0, SECCOMP_RET_ERRNO | 1))  # ret EPERM
