@@ -221,6 +221,10 @@ def test_the_pid_namespace_gives_the_child_pid_1_and_a_procfs() -> None:
     assert int(nspid[0]) > 1, record["nspid"]
     # The fresh procfs shows exactly one process: the child itself.
     assert record["proc_entries"] == ["1"], record["proc_entries"]
+    # The mandatory baseline reaches the WORKLOAD and not only the runner: the
+    # flag is inherited at the fork, so a child that was forked before the
+    # flag was set would report 0 here.
+    assert record["workload_no_new_privs"] == "1", record["workload_no_new_privs"]
 
 
 def test_the_network_namespace_is_empty_and_egress_is_refused() -> None:
