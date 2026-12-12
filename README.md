@@ -809,6 +809,61 @@ mechanics, and the consumer keeps the policy. A port that changes a
 consumer's promise is not a port, and each adapter gets a parity test
 before the old implementation is removed.
 
+## The contract matrix
+
+The rules above are the contract, and the two consumers check them against
+the library they pin. `docs/contract-matrix.md` is the MAP: every contract,
+the library's own proof of it, and the test in `chatgpt-use` and in
+`agent-isolation` that checks the same promise - and the gaps, where a
+consumer checks nothing about it yet.
+
+The map is CHECKED, not written and forgotten: `tests/test_contract_matrix.py`
+reads it, and a name in it that does not exist - a library test that was
+renamed, or a consumer test that is not there at the pinned commit - fails
+the library's own suite. A malformed row, a reference that is twice in one
+cell, a reference that names a file and not a test, a cell that carries text
+around its references and a gap list that is not the gap list of the table
+fail it too.
+
+WHAT THE MAP IS NOT YET: a cross-repository compatibility gate. Both
+consumers pin a RELEASED wheel of this package, so a change made here
+reaches a consumer when it is released and the consumer bumps its pin, and
+not before - the consumer's own test runs against the wheel it pins. The
+checker proves that the promises and the proofs of the map are still there;
+it does not run a consumer's test against this branch, and a name that
+exists proves neither what the test means nor that the test runs this
+library. The ENFORCEMENT - the wiring that makes a change here arrive in a
+consumer as a broken test - is `chatgpt-use` #85 and `agent-isolation` #86,
+and this map is the inventory they are built on: it keeps every promise,
+every proof and every gap from going stale.
+
+The gate has nine rules - the pinned commit and nothing else, fail closed in
+CI, an explicit offline skip for a developer and never for a wrong answer,
+a server that answered and stayed down, a TLS failure or an error the
+checker does not know, bounded network work under ONE budget for the two
+consumers, a complete matrix, a reference that names ONE file of the tests
+and ONE declaration in it under the naming convention of the two
+repositories, exact gaps, no claim of semantic equivalence and no runtime
+coupling - and they are written out one by one in
+`docs/contract-matrix.md` under "The invariants".
+
+THE CHECKER IS A STATIC INVENTORY, AND NOT A SIMULATOR OF PYTEST. It
+proves that a DECLARATION with the name of the map is in the file the map
+names, at the pinned commit, read with the parser of Python, and it runs
+no code of a consumer. It does not prove that pytest COLLECTS that
+declaration: the configuration of pytest, the `conftest.py` of a consumer,
+its plugins, its hooks, its `testpaths` and its `norecursedirs` are the
+business of the pytest of the consumer, in the environment of the consumer,
+and the checker reads NONE of them. The proving of a collection is the work
+of the CI of the consumers themselves, and it is the work of
+`chatgpt-use` #85 and `agent-isolation` #86.
+
+Only the files the matrix NAMES are asked for, with the same machinery, the
+same retry policy and the same budget: a file nobody named is not a file
+of this check, and every request that is not asked for is one more way to
+fail. A file that is not there at the pinned commit is a FAILURE, and no
+other commit and no branch is asked about it.
+
 ## The experiments
 
 Two directories measure things the package deliberately does NOT do. They
