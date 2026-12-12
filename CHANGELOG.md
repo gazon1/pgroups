@@ -18,6 +18,32 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- THE NAMESPACE AND SECURITY-LAYER EXPERIMENT, AND IT IS OUTSIDE THE
+  PACKAGE. The directory `experiments/namespaces` measures which
+  isolation layers can be enabled INDEPENDENTLY around an owned workload:
+  the six namespaces the issue names - user, mount, PID, network, IPC and
+  UTS - and seccomp beside them. A profile enters exactly the layers it
+  names, and the measurement is the INODE of every namespace before and
+  after, so a layer enabled behind the caller's back is caught as a second
+  changed inode. On an unprivileged host the other namespaces exist only
+  inside a user namespace, and the experiment says that is a property of
+  THIS host - not a claim that the root Supervisor of #14 needs one. The
+  direct and the inside-a-user-namespace answers are measured apart, so a
+  host that can create a namespace directly is not described as one that
+  needs a user namespace. The
+  PID layer is measured through `pid_for_children`, because a PID
+  namespace is entered for the CHILDREN of the process that unshared it;
+  the host pid and the namespace-local pid are different numbers, and a
+  host kill by the local pid was measured to reach another process. An
+  empty network namespace is measured together with the refusal to join
+  the host's, because an empty namespace that can be left is not an
+  enforced deny policy. A seccomp profile that cannot be installed fails
+  CLOSED. The credential drop, the capability removal, the descriptor
+  hygiene and `no_new_privs` are the mandatory baseline of #14 and are not
+  repeated. Nothing in `src/process_kit` changed, and it still knows
+  nothing about namespaces. The measurements, the matrix and the limits
+  are in `experiments/namespaces/README.md`.
+
 - THE CGROUP V2 EXPERIMENT, AND IT IS OUTSIDE THE PACKAGE. The directory
   `experiments/cgroup_v2` measures what a supervisor can do with a cgroup
   v2 subtree: the ownership of a workload that leaves its session and its
