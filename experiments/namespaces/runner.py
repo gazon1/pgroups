@@ -74,6 +74,27 @@ def _hostname() -> str:
         return f"<unreadable: {exc}>"
 
 
+def _setns_fd_probe(fd: int) -> dict:
+    """Whether this process may JOIN the namespace of a descriptor it was given.
+
+    The descriptor was opened by the parent, which may read it, so the only
+    thing measured here is the `setns()` itself - the kernel's answer to a
+    process that tries to enter a namespace it does not own.
+    """
+
+    try:
+        os.setns(fd, 0)
+        return {"joined": True, "opened": True, "setns_attempted": True}
+    except OSError as exc:
+        return {
+            "joined": False,
+            "opened": True,
+            "setns_attempted": True,
+            "errno": exc.errno,
+            "error": exc.strerror,
+        }
+
+
 def _setup_mount_private() -> dict:
     """Make the root of the mount namespace private, and report the change.
 
@@ -205,17 +226,34 @@ def _setns_probe(path: str) -> dict:
     This is the difference between an EMPTY namespace and an ENFORCED deny
     policy: if the process can join the host's network namespace, an empty
     one it created is not a boundary.
+
+    The two failures are kept APART: a descriptor that could not be OPENED
+    says nothing about the boundary (a `/proc` this process may not read is
+    not a kernel refusal), and only a `setns()` that was really called and
+    really refused is a measurement of it.
     """
 
     try:
         fd = os.open(path, os.O_RDONLY)
     except OSError as exc:
-        return {"joined": False, "errno": exc.errno, "error": exc.strerror}
+        return {
+            "joined": False,
+            "opened": False,
+            "setns_attempted": False,
+            "errno": exc.errno,
+            "error": exc.strerror,
+        }
     try:
         os.setns(fd, 0)
-        return {"joined": True}
+        return {"joined": True, "opened": True, "setns_attempted": True}
     except OSError as exc:
-        return {"joined": False, "errno": exc.errno, "error": exc.strerror}
+        return {
+            "joined": False,
+            "opened": True,
+            "setns_attempted": True,
+            "errno": exc.errno,
+            "error": exc.strerror,
+        }
     finally:
         os.close(fd)
 
@@ -356,6 +394,8 @@ def main(argv: list[str]) -> int:
         report["setup"]["shm"] = _setup_shm()
     if "setns" in setup:
         report["setup"]["setns"] = _setns_probe(setup["setns"])
+    if "setns_fd" in setup:
+        report["setup"]["setns"] = _setns_fd_probe(setup["setns_fd"])
     if "pid-child" in setup:
         # The stop paths need a workload that stays alive until the HOST
         # stops it; the layers only need the child's report.  The lingering

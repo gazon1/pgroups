@@ -329,18 +329,43 @@ def scenario_net() -> dict:
     result["egress"] = record["egress"]
     result["lo"] = record["setup"].get("lo-up")
     # The difference between an EMPTY namespace and an ENFORCED deny policy:
-    # can this process JOIN the host's network namespace?
+    # can this process JOIN the host's network namespace?  The descriptor is
+    # opened by the SCENARIO, on the host, and handed to the runner by number:
+    # an unprivileged runner may not open /proc/1/ns/net itself, and a probe
+    # that could not open it would prove nothing about the join.
     host_net = layers.detect().namespaces.get("net", "")
-    path = "/proc/1/ns/net"
-    result["join_the_host"] = _join(profile, path)
+    result["join_the_host"] = _join(profile, _open_host_net())
     result["host_net_inode"] = host_net
     result["report"] = record
     return result
 
 
-def _join(profile: Profile, path: str) -> dict:
-    record = _run(profile, {"setns": path})
-    return record["setup"].get("setns", {})
+def _open_host_net() -> int | None:
+    """A descriptor of the host's network namespace, or None if not readable."""
+
+    for path in ("/proc/self/ns/net", "/proc/1/ns/net"):
+        try:
+            return os.open(path, os.O_RDONLY)
+        except OSError:
+            continue
+    return None
+
+
+def _join(profile: Profile, net_fd: int | None) -> dict:
+    if net_fd is None:
+        return {
+            "joined": False,
+            "opened": False,
+            "setns_attempted": False,
+            "error": "the host netns could not be opened",
+        }
+    try:
+        # The descriptor is inherited by the child: the runner joins by NUMBER.
+        os.set_inheritable(net_fd, True)
+        record = _run(profile, {"setns_fd": net_fd})
+        return record["setup"].get("setns", {})
+    finally:
+        os.close(net_fd)
 
 
 def scenario_ipc() -> dict:
