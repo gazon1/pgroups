@@ -213,12 +213,30 @@ def _probe(action) -> tuple[int | None, int | None]:
             os._exit(0)
     os.close(write_fd)
     chunks = []
+    import select
+    deadline = time.monotonic() + 10.0
+    timed_out = False
     while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            timed_out = True
+            break
+        ready, _, _ = select.select([read_fd], [], [], remaining)
+        if not ready:
+            timed_out = True
+            break
         chunk = os.read(read_fd, 4096)
         if not chunk:
             break
         chunks.append(chunk)
     os.close(read_fd)
+    if timed_out:
+        try:
+            os.kill(pid, 9)
+        except ProcessLookupError:
+            pass
+        _waited, status = os.waitpid(pid, 0)
+        raise ProbeCrashed("the probe child did not finish within 10s")
     _waited, status = os.waitpid(pid, 0)
     answer = b"".join(chunks).decode(errors="replace")
     if os.WIFSIGNALED(status):
@@ -254,13 +272,12 @@ def _can_unshare(flag: int) -> tuple[bool, str, int | None]:
 def _after_no_new_privs(flag: int) -> dict:
     """Whether a namespace can still be made AFTER `no_new_privs` and a drop.
 
-    This is the one part of the #14 privilege model that can be measured
-    WITHOUT root: a workload runs with `no_new_privs=1` and no capabilities
-    (the mandatory baseline).  The probe sets the flag, drops every capability
-    it can, and then tries the unshare - inside a user namespace, which is
-    where an unprivileged process can create the others.  The answer says
-    whether the baseline itself is what stands between the workload and a new
-    namespace, or whether the user namespace was doing the work all along.
+    This probe measures ONLY the effect of `no_new_privs` (plus a user
+    namespace, which is how an unprivileged process can create the others).
+    It does NOT drop supplementary groups, UID/GID, capabilities or perform
+    FD hygiene: those belong to the credential baseline of #14 and are not
+    exercised here.  Do not read its result as a measurement of the full
+    #14 baseline.
 
     It does NOT measure the root Supervisor: with root there is no user
     namespace needed, and that is a different model.

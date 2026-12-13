@@ -46,8 +46,15 @@ def _real_argv() -> list[str] | None:
     one: this is a comparison with another project, not a coupling to it.
     """
 
-    repo = Path("/home/max/agent-isolation")
-    if not (repo / "src").is_dir():
+    repo_env = os.environ.get("AGENT_ISOLATION_REPO")
+    candidates = [Path(repo_env)] if repo_env else []
+    candidates.append(Path("/home/max/agent-isolation"))
+    repo = None
+    for c in candidates:
+        if c and (c / "src").is_dir():
+            repo = c
+            break
+    if repo is None:
         return None
     script = (
         "import json;"
