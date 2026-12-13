@@ -407,6 +407,30 @@ def test_an_inherited_stream_is_not_captured(capfd: pytest.CaptureFixture[str]) 
     assert "to the terminal" in capfd.readouterr().out
 
 
+def test_the_same_command_runs_under_different_policies() -> None:
+    """A command is a VALUE: it may be run again, under another policy.
+
+    The command says WHAT to run, and the policy says how it is
+    supervised. The same command may be run under two of them, and it
+    answers the same both times.
+    """
+    spec = CommandSpec(PYTHON, ("-c", "import sys; sys.stdout.write('reuse')"))
+    grouped = run(
+        spec,
+        ProcessPolicy(
+            strategy=OwnedProcessGroup(drain_grace=0.5),
+            timeout=5.0,
+            streams=StreamMode.CAPTURED,
+        ),
+    )
+    direct = run(
+        spec,
+        ProcessPolicy(strategy=DirectChildOnly(), timeout=5.0, streams=StreamMode.CAPTURED),
+    )
+    assert grouped.outcome == Exited() and grouped.stdout == b"reuse"
+    assert direct.outcome == Exited() and direct.stdout == b"reuse"
+
+
 # --- run_command convenience API ---
 #
 # These tests pin only what is NEW about the convenience entry point: that
@@ -644,27 +668,21 @@ def test_run_command_rejects_a_cap_on_an_inherited_stream() -> None:
         _run("pass", timeout=1.0, streams=StreamMode.INHERITED, output_limit=1)
 
 
-@pytest.mark.parametrize("timeout", [5.0, None])
-def test_run_command_matches_run_for_an_equivalent_configuration(
-    tmp_path: Path, timeout: float | None
-) -> None:
+def test_run_command_matches_run_for_an_equivalent_configuration(tmp_path: Path) -> None:
     """The adapter is a TRANSLATION: the same configuration, the same answer.
 
-    The deadline is part of the configuration, and `None` - no deadline
-    at all - is one of the values the adapter has to hand over
-    unchanged. The child waits a second before it answers, so a run that
-    stopped it early would not have answered alike - and the two calls
-    differ in nothing but the way they were written.
+    The two calls differ in nothing but the way they were written, and
+    they answer alike - in the outcome, in the bytes, in the exit status
+    and in the ownership of the child.
     """
     code = (
-        "import os, sys, time; time.sleep(1.0); "
-        "sys.stdout.write(sys.stdin.read() + os.environ.get('M','') + sys.argv[1])"
+        "import os, sys; sys.stdout.write(sys.stdin.read() + os.environ.get('M','') + sys.argv[1])"
     )
     env = {"M": "ark"}
     spec = CommandSpec(PYTHON, ("-c", code, "arg"), cwd=tmp_path, env=env)
     policy = ProcessPolicy(
         strategy=OwnedProcessGroup(drain_grace=0.5),
-        timeout=timeout,
+        timeout=5.0,
         streams=StreamMode.CAPTURED,
         stdout_cap=64,
     )
@@ -675,7 +693,7 @@ def test_run_command_matches_run_for_an_equivalent_configuration(
         env=env,
         stdin=b"hi",
         strategy=OwnedProcessGroup(drain_grace=0.5),
-        timeout=timeout,
+        timeout=5.0,
         streams=StreamMode.CAPTURED,
         stdout_cap=64,
     )
@@ -688,6 +706,27 @@ def test_run_command_matches_run_for_an_equivalent_configuration(
     assert core.truncated == convenience.truncated
     assert core.stopped == convenience.stopped
     assert (core.left_running is None) == (convenience.left_running is None)
+
+
+def test_run_command_with_no_deadline_waits_for_the_child() -> None:
+    """`timeout=None` is NO DEADLINE: the run ends when the child ends.
+
+    The child works for a second and then answers, and the run waits for
+    it and reports its own exit. The bound below is a lower one, and not
+    a tolerance: the child itself takes the second, so the run cannot
+    have finished before it. What is promised is that nothing stopped
+    the child early - not that the run took a certain number of seconds.
+    """
+    began = time.monotonic()
+    result = _run(
+        "import sys, time; time.sleep(1.0); sys.stdout.write('late')",
+        timeout=None,
+    )
+    elapsed = time.monotonic() - began
+    assert result.outcome == Exited()
+    assert result.returncode == 0
+    assert result.stdout == b"late"
+    assert elapsed >= 0.5, elapsed
 
 
 def test_run_command_forwards_the_cancellation_flag(tmp_path: Path) -> None:
@@ -721,10 +760,16 @@ def test_run_command_forwards_the_cancellation_flag(tmp_path: Path) -> None:
     assert (core.left_running is None) == (convenience.left_running is None)
 
 
-def test_commandspec_is_reusable_and_immune_to_caller_mutation() -> None:
-    # Caller mutation of the collections handed to run_command cannot
-    # change the run that already happened, nor a CommandSpec built from
-    # them...
+def test_run_command_does_not_mutate_the_collections_of_the_caller() -> None:
+    """The adapter reads the collections of the caller, and changes nothing.
+
+    The `argv` and the environment the caller passed are still the
+    caller's own after the call: the adapter copies what it needs and
+    leaves the rest alone. The immutability of `CommandSpec` itself and
+    its reusability under different policies are the contracts of the
+    core API, and they are proven in the tests of `CommandSpec` and of
+    `run()` - not here, through a second entry point.
+    """
     argv = [PYTHON, "-c", "import os; print(os.environ.get('MARKER','<none>'))"]
     env = {"MARKER": "ok"}
     result = run_command(
@@ -736,35 +781,7 @@ def test_commandspec_is_reusable_and_immune_to_caller_mutation() -> None:
     # The caller's own collections are left as they were.
     assert argv == [PYTHON, "-c", "import os; print(os.environ.get('MARKER','<none>'))"]
     assert env == {"MARKER": "ok"}
-    argv.append("--oops")
-    env["MARKER"] = "bad"
-    env["NEW"] = "x"
     assert result.stdout.strip() == b"ok"
-
-    # ...and one CommandSpec runs under different policies unchanged.
-    args = ["-c", "import sys; sys.stdout.write('reuse')"]
-    spec_env = {"MARKER": "ok"}
-    spec = CommandSpec(PYTHON, args, env=spec_env)
-    args.append("--oops")
-    args[1] = "import sys; sys.stdout.write('changed')"
-    spec_env["MARKER"] = "bad"
-    assert spec.args == ("-c", "import sys; sys.stdout.write('reuse')")
-    assert dict(spec.env or {}) == {"MARKER": "ok"}
-
-    grouped = run(
-        spec,
-        ProcessPolicy(
-            strategy=OwnedProcessGroup(drain_grace=0.5),
-            timeout=5.0,
-            streams=StreamMode.CAPTURED,
-        ),
-    )
-    direct = run(
-        spec,
-        ProcessPolicy(strategy=DirectChildOnly(), timeout=5.0, streams=StreamMode.CAPTURED),
-    )
-    assert grouped.outcome == Exited() and grouped.stdout == b"reuse"
-    assert direct.outcome == Exited() and direct.stdout == b"reuse"
 
 
 def test_a_merged_stream_is_one_interleaved_log() -> None:
