@@ -70,7 +70,7 @@ def _bwrap() -> str | None:
 def _baseline_bwrap_argv(scratch: Path) -> list[str]:
     # Minimal sandbox shape. We intentionally do not guess agent-isolation's
     # full argv here; parity.py measures that separately against the real
-    # consumer. This probe measures the target execution model.
+    # consumer. This probe measures Bubblewrap under the host_root model.
     return [
         "--die-with-parent",
         "--unshare-user",
@@ -122,7 +122,7 @@ def _python_in_sandbox() -> str:
 
 def _probe_script(report_path: str) -> str:
     return r"""
-import json, os, socket
+import json, os, time
 from pathlib import Path
 
 def ns():
@@ -174,6 +174,8 @@ temporary = target.with_suffix(target.suffix + ".tmp")
 temporary.write_text(json.dumps(report))
 os.replace(temporary, target)
 print(json.dumps({"ok": True}))
+while True:
+    time.sleep(3600)
 """.replace("REPORT", repr(report_path))
 
 
@@ -186,26 +188,36 @@ def _start_inherited_socket() -> tuple[
     try:
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
+        listener.settimeout(0.2)
     except OSError:
         listener.close()
         raise
     port = listener.getsockname()[1]
     stop = threading.Event()
+    ready = threading.Event()
 
     def accept_one() -> None:
-        listener.settimeout(0.2)
+        ready.set()
         while not stop.is_set():
             try:
                 conn, _ = listener.accept()
-            except OSError:
+            except TimeoutError:
                 continue
+            except OSError:
+                return
             with conn, contextlib.suppress(OSError):
                 conn.recv(16)
 
     t = threading.Thread(target=accept_one, daemon=True)
     t.start()
+    if not ready.wait(10):
+        stop.set()
+        listener.close()
+        t.join(timeout=10)
+        raise OSError("the inherited-socket server did not become ready")
     client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
+        client.settimeout(10)
         client.connect(("127.0.0.1", port))
         inode = os.readlink(f"/proc/self/fd/{client.fileno()}")
     except OSError:
@@ -260,22 +272,34 @@ def _identity_matches(report_ids: dict[str, Any], identity: hr_host.WorkloadIden
 
 
 def _fd_problems(
-    fds: dict[str, Any], allowed_inodes: set[str], inherited_socket_inode: str
+    fds: dict[str, Any], allowed_numbers: set[str], inherited_socket_inode: str
 ) -> list[str]:
     problems: list[str] = []
+    missing = allowed_numbers - set(fds)
+    if missing:
+        problems.append(f"workload is missing contract descriptors: {sorted(missing)}")
     for name, target in fds.items():
+        if name not in allowed_numbers:
+            problems.append(f"unexpected inherited descriptor in workload: {name} -> {target!r}")
+        if not isinstance(target, str):
+            problems.append(f"descriptor {name} could not be identified: {target!r}")
+            continue
         if target == inherited_socket_inode:
             problems.append(
                 f"inherited host-connected socket leaked into workload: {name} -> {target}"
             )
-        if isinstance(target, str) and target.startswith("socket:"):
-            # Sockets are not expected in this probe; inherited host socket would show up here.
-            inode = target.removeprefix("socket:[").removesuffix("]")
-            if inode not in allowed_inodes:
-                problems.append(f"unexpected socket fd in workload: {name} -> {target}")
-        if isinstance(target, str) and "cgroup" in target and "/sys/fs/cgroup" in target:
+        if target.startswith("socket:"):
+            problems.append(f"unexpected socket fd in workload: {name} -> {target}")
+        if "cgroup" in target and "/sys/fs/cgroup" in target:
             problems.append(f"cgroup fd leaked into workload: {name} -> {target}")
     return problems
+
+
+def _cgroup_path(text: str) -> str | None:
+    for line in text.splitlines():
+        if line.startswith("0::"):
+            return line[3:]
+    return None
 
 
 def _effective_caps(
@@ -309,7 +333,7 @@ def run_bwrap_under_supervisor() -> dict[str, Any]:
     prereq = hr_host.detect(unit, identity, boundary)
     if not prereq.ok:
         return _missing_prereq(
-            "host_root prerequisites are not satisfied for target-model integration",
+            "host_root prerequisites are not satisfied for privileged integration",
             problems=prereq.problems,
             absent=prereq.absent,
             broken=prereq.broken,
@@ -403,6 +427,15 @@ def run_bwrap_under_supervisor() -> dict[str, Any]:
             return result
         result["workload_report"] = report
 
+        expected_cgroup = (launch.membership or {}).get("expected")
+        members = hr_supervisor.cgroup_procs(sup.workload_cgroup)
+        member_cgroups = {str(member): hr_supervisor.process_cgroup(member) for member in members}
+        result["membership_after_report"] = {
+            "expected": expected_cgroup,
+            "members": members,
+            "member_cgroups": member_cgroups,
+        }
+
         # Stop workload and prove cgroup cleanup.
         stop_result = sup.stop_workload()
         reap_result = sup.reap(launch.pid)
@@ -441,7 +474,8 @@ def run_bwrap_under_supervisor() -> dict[str, Any]:
             if value not in (None, "0000000000000000"):
                 problems.append(f"host-side {name} is not empty: {value!r}")
 
-        # Cgroup membership was verified by Supervisor before exec.
+        # Cgroup membership was verified by Supervisor before exec, and the
+        # payload itself must report the same cgroup.
         if not launch.membership:
             problems.append("Supervisor did not record cgroup membership evidence")
         else:
@@ -449,6 +483,18 @@ def run_bwrap_under_supervisor() -> dict[str, Any]:
             actual = launch.membership.get("actual")
             if expected != actual:
                 problems.append(f"workload cgroup membership mismatch: {actual!r} != {expected!r}")
+            workload_cgroup = _cgroup_path(str(report.get("cgroup", "")))
+            if workload_cgroup != expected:
+                problems.append(
+                    f"workload /proc/self/cgroup is {workload_cgroup!r}, not {expected!r}"
+                )
+        if not members:
+            problems.append("no live workload process was visible in the expected cgroup")
+        for member, actual in member_cgroups.items():
+            if actual != expected_cgroup:
+                problems.append(
+                    f"workload process {member} is in {actual!r}, not {expected_cgroup!r}"
+                )
 
         # Namespace requested/effective.
         ns = report.get("ns") or {}
@@ -467,15 +513,20 @@ def run_bwrap_under_supervisor() -> dict[str, Any]:
             )
 
         # FD boundary.
-        allowed = set()
-        for target in (launch.bootstrap_descriptors or {}).get("targets", {}).values():
-            if isinstance(target, str) and target.startswith("pipe:["):
-                allowed.add(target.removeprefix("pipe:[").removesuffix("]"))
-        problems.extend(_fd_problems(report.get("fds") or {}, allowed, inherited_socket_inode))
+        problems.extend(
+            _fd_problems(report.get("fds") or {}, {"0", "1", "2"}, inherited_socket_inode)
+        )
 
         # Cleanup proof.
         if not cleanup.get("proven"):
             problems.append(f"cgroup cleanup was not proven: {cleanup.get('reason')}")
+        cleanup_facts = cleanup.get("facts") or {}
+        if cleanup_facts.get("workload_empty") is not True:
+            problems.append(f"workload cgroup was not proven empty: {cleanup_facts}")
+        if cleanup_facts.get("cgroup_removed") is not True:
+            problems.append(f"workload cgroup was not removed: {cleanup_facts}")
+        if cleanup.get("members"):
+            problems.append(f"processes remained in the workload cgroup: {cleanup.get('members')}")
         if left:
             problems.append(f"cgroups left behind: {left}")
         if not reap_result.get("reaped"):

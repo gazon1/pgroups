@@ -157,7 +157,9 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   PID layer is measured through `pid_for_children`, because a PID
   namespace is entered for the CHILDREN of the process that unshared it;
   the host pid and the namespace-local pid are different numbers, and a
-  host kill by the local pid was measured to reach another process. An
+  host-side signal is addressed only through a pidfd whose `(pid,starttime)`
+  identity is rechecked after the open; the namespace-local pid is never
+  signalled. An
   empty network namespace is measured together with the refusal to join
   the host's, because an empty namespace that can be left is not an
   enforced deny policy. A seccomp profile that cannot be installed fails

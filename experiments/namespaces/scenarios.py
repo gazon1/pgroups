@@ -20,9 +20,9 @@ changed inode.
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -33,6 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import layers
 import linux
+import process_identity
 import results as results_module
 from layers import LayerBroken, LayerNotTested, LayerUnavailable, Profile
 
@@ -73,6 +74,43 @@ class _Scratch:
 
     def close(self) -> str:
         return linux.remove_tree(self.directory)
+
+
+def _host_control_keys() -> list[int]:
+    seed = ((os.getpid() << 16) ^ time.monotonic_ns()) & 0x7FFFFFFF
+    return [((seed + offset) & 0x7FFFFFFF) or 1 for offset in range(32)]
+
+
+def _create_host_control_segment(keys: list[int] | None = None) -> dict:
+    """Create an owned host IPC segment, never reusing a foreign key."""
+
+    for key in keys or _host_control_keys():
+        if key == 0:
+            continue
+        try:
+            identifier = linux.shmget(
+                key,
+                4096,
+                linux.IPC_CREAT | linux.IPC_EXCL | 0o600,
+            )
+        except OSError as exc:
+            if exc.errno == errno.EEXIST:
+                continue
+            raise LayerBroken(f"the host control segment could not be created: {exc}") from exc
+        return {"created": True, "key": key, "id": identifier}
+    raise LayerBroken("could not allocate a unique System V shared-memory key")
+
+
+def _remove_owned_host_control_segment(control: dict | None) -> str:
+    """Remove only the segment this scenario proved it created."""
+
+    if not control or not control.get("created"):
+        return ""
+    try:
+        linux.shm_remove(int(control["id"]))
+    except OSError as exc:
+        return f"the owned host control segment {control['id']} was not removed: {exc}"
+    return ""
 
 
 def _run(
@@ -312,62 +350,26 @@ def scenario_user() -> dict:
 
 
 def _file_ownership() -> dict:
-    """The owner and the ACL of a file made inside the user namespace, from the HOST.
-
-    Inside the namespace the writer is uid 0; the host reads the owner of the
-    file and it must be the uid that 0 is MAPPED to - the caller's own - and
-    not 0.  That is the translation a consumer depends on, and a mapping that
-    only looks right in /proc/self/uid_map can still hand it a file owned by
-    somebody else.
-
-    The ACL is measured beside the owner: an entry granted to a uid INSIDE the
-    namespace must translate to the same uid on the host, or a consumer that
-    reads the ACL gets somebody else's.  `setfacl`/`getfacl` are the tools of
-    the host, and a host without them records the ACL as unmeasured instead of
-    claiming one.
-    """
+    """Read the HOST ownership of a file created as namespace uid 0."""
 
     directory = Path(tempfile.mkdtemp(prefix="poc-ns-owner-"))
     result: dict = {}
     try:
         # The directory stays PRIVATE: the workload writes as namespace uid 0,
-        # which is the caller's own uid on the host, so it needs no permission
-        # from anybody else - and a world-writable directory holding a script
-        # that is then executed is a script another local user could replace.
+        # which is the caller's own uid on the host.
         target = directory / "owned"
-        acl_attempt_path = directory / "acl-attempt.json"
         profile = Profile(layers=("user",))
         script_path = directory / "make.py"
-        acl_uid = 1  # a uid that exists only inside the namespace
         script_path.write_text(
-            "import os, pathlib, shutil, subprocess\n"
-            f"path = pathlib.Path({str(target)!r})\n"
-            "path.write_text('x')\n"
-            "if shutil.which('setfacl'):\n"
-            f"    done = subprocess.run(['setfacl', '-m', 'u:{acl_uid}:rw', str(path)],"
-            " capture_output=True, text=True, timeout=10)\n"
-            f"    pathlib.Path({str(acl_attempt_path)!r}).write_text(__import__('json').dumps("
-            "{'present': True, 'returncode': done.returncode, 'stderr': done.stderr}))\n"
-            "else:\n"
-            f"    pathlib.Path({str(acl_attempt_path)!r}).write_text(__import__('json').dumps("
-            "{'present': False}))\n"
+            f"import pathlib\npath = pathlib.Path({str(target)!r})\npath.write_text('x')\n"
         )
         spec = {"report": str(directory / "report.json"), "setup": {}, "profile": profile.record()}
         pid = layers.spawn(profile, spec, directory, argv=[sys.executable, "-I", str(script_path)])
         answer = layers.reap_status(pid)
-        owner = target.stat().st_uid if target.exists() else None
-        acl_attempt = None
-        if acl_attempt_path.exists():
-            try:
-                acl_attempt = json.loads(acl_attempt_path.read_text())
-            except ValueError as exc:
-                acl_attempt = {"unreadable": str(exc)}
         result = {
             "reaped": answer,
             "host_uid": os.getuid(),
-            "host_sees_uid": owner,
-            "acl": _host_acl(target, acl_uid),
-            "setfacl_attempt": acl_attempt,
+            "host_sees_uid": target.stat().st_uid if target.exists() else None,
         }
         return result
     finally:
@@ -377,41 +379,6 @@ def _file_ownership() -> dict:
                 result["scratch_cleanup_error"] = cleanup_error
             else:
                 print(cleanup_error, file=sys.stderr)
-
-
-def _host_acl(target: Path, acl_uid: int) -> dict:
-    """The ACL of a file as the HOST reads it, and the uid its entry translates to.
-
-    The entry was granted to `acl_uid` INSIDE the namespace; the host reads the
-    ACL and asks which host uid the entry names.  It must be the uid that
-    `acl_uid` is mapped to - which, for a single-id mapping, is no entry at all
-    (only uid 0 is mapped) - so the record says what the host saw instead of
-    assuming a translation.
-    """
-
-    getfacl = shutil.which("getfacl")
-    if not target.exists() or not getfacl:
-        return {"measured": False, "reason": "no target or no getfacl"}
-    try:
-        done = subprocess.run(
-            [getfacl, "-c", "-n", str(target)],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return {"measured": False, "reason": f"getfacl failed: {exc}"}
-    entries = [line.strip() for line in done.stdout.splitlines() if line.startswith("user:")]
-    return {
-        "measured": done.returncode == 0,
-        "error": done.stderr.strip() if done.returncode != 0 else "",
-        "inside_uid": acl_uid,
-        "host_entries": entries,
-        # The granted uid is a namespace uid; the host sees the mapped one.  For
-        # a single-id mapping only uid 0 is mapped, so a uid named `acl_uid`
-        # cannot be shown as a real user on the host - and that is an answer.
-        "names_the_inside_uid": f"user:{acl_uid}:" in "".join(entries),
-    }
 
 
 def _setgroups_order() -> dict:
@@ -603,16 +570,20 @@ def _inherited_connection(profile: Profile) -> dict:
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.bind(("127.0.0.1", 0))
     listener.listen(4)
+    listener.settimeout(0.2)
     address = list(listener.getsockname())
     stop = threading.Event()
+    ready = threading.Event()
 
     def serve() -> None:
-        listener.settimeout(0.2)
+        ready.set()
         while not stop.is_set():
             try:
                 conn, _ = listener.accept()
-            except OSError:
+            except TimeoutError:
                 continue
+            except OSError:
+                return
             with conn:
                 try:
                     data = conn.recv(16)
@@ -623,10 +594,16 @@ def _inherited_connection(profile: Profile) -> dict:
 
     thread = threading.Thread(target=serve, daemon=True)
     thread.start()
+    if not ready.wait(10):
+        stop.set()
+        listener.close()
+        thread.join(timeout=10)
+        raise LayerBroken("the inherited-connection server did not become ready")
     client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    client.connect(tuple(address))
-    fd = client.fileno()
+    client.settimeout(10)
     try:
+        client.connect(tuple(address))
+        fd = client.fileno()
         os.set_inheritable(fd, True)
         record = _run(profile, {"inherited_connection": [fd, address]})
         result = record["setup"].get("inherited_connection", {})
@@ -638,7 +615,9 @@ def _inherited_connection(profile: Profile) -> dict:
         client.close()
         stop.set()
         listener.close()
-        thread.join(timeout=2)
+        thread.join(timeout=10)
+        if thread.is_alive() and sys.exc_info()[1] is None:
+            raise LayerBroken("the inherited-connection server thread did not stop")
 
 
 def _open_host_net() -> tuple[int | None, dict]:
@@ -687,24 +666,23 @@ def scenario_ipc() -> dict:
     """The IPC namespace: a System V segment is local to it."""
 
     profile = _profile("ipc")
-    key = ((os.getpid() << 8) ^ (time.monotonic_ns() & 0x7FFFFFFF)) & 0x7FFFFFFF
-    key = key or 1
     result: dict = {}
-    host_id: int | None = None
+    control: dict | None = None
     try:
-        host_id = linux.shmget(key)
-        result["host_control_segment"] = host_id
-        record = _run(profile, {"shm": key})
+        control = _create_host_control_segment()
+        result["host_control_segment"] = control
+        record = _run(profile, {"shm": control["key"]})
         result.update(_profile_record(profile, record))
         shm = record["setup"].get("shm") or {}
         result["shm"] = shm
         return result
     finally:
-        if host_id is not None:
-            try:
-                linux.shm_remove(host_id)
-            except OSError as exc:
-                result["host_control_cleanup_error"] = str(exc)
+        cleanup_error = _remove_owned_host_control_segment(control)
+        if cleanup_error:
+            if sys.exc_info()[1] is not None:
+                print(cleanup_error, file=sys.stderr)
+            else:
+                result["host_control_cleanup_error"] = cleanup_error
 
 
 def scenario_uts() -> dict:
@@ -737,7 +715,7 @@ def scenario_seccomp() -> dict:
         raise LayerBroken(answer.reason)
     if not layers.libseccomp_available():
         raise LayerNotTested("libseccomp is not available (required for the seccomp experiment)")
-    result: dict = {"profiles": {}}
+    result: dict = {"profiles": {}, "namespace_evidence": {}}
     for name in ("allow", "deny", "deny-fork", "invalid", "unresolvable"):
         # No layer is asked for: seccomp is a filter and not a namespace, and
         # the install sets `no_new_privs` itself.  A host that gives seccomp
@@ -745,20 +723,12 @@ def scenario_seccomp() -> dict:
         profile = Profile(layers=(), seccomp=name)
         record = _run(profile, measure_seccomp_refusal=name in {"invalid", "unresolvable"})
         result["profiles"][name] = record.get("seccomp")
+        result["namespace_evidence"][name] = _layers_of(record, profile)
     return result
 
 
 def scenario_lsm() -> dict:
-    """The LSM label the workload carries, and where it comes from.
-
-    The label is measured INSIDE a profile and beside the LAYER it was asked
-    for: a host with an enforcing policy can refuse a namespace operation,
-    and the record then carries the label of the process that was refused -
-    so an EPERM is read with the policy it happened under, and an LSM refusal
-    is not silently reported as an ordinary permission failure.  The
-    experiment does not install or change a policy: it records what the host
-    does to the workload.
-    """
+    """Record observable LSM metadata without claiming enforcement."""
 
     host = layers.detect()
     result = {
@@ -773,27 +743,26 @@ def scenario_lsm() -> dict:
         if not answer.available:
             if answer.state == results_module.FAILED:
                 raise LayerBroken(f"the {name} capability probe failed: {answer.reason}")
-            result["per_layer"][name] = {"measured": False, "reason": answer.reason}
+            result["per_layer"][name] = {
+                "state": answer.state,
+                "measured": False,
+                "reason": answer.reason,
+            }
             continue
         profile = _profile(name)
         record = _run(profile)
         result["per_layer"][name] = {
+            "state": results_module.SUPPORTED,
             "measured": True,
             "label": record.get("lsm"),
             "layers": _profile_record(profile, record)["layers"],
         }
-    # The DIFFERENCE between an LSM denial and a capability/namespace denial:
-    # both surface as EPERM, and the errno alone does not say which one it
-    # was.  Two operations are measured side by side: one a capability would
-    # allow but the policy may refuse, one that fails only for lack of a
-    # capability.  The record keeps what each produced.
-    result["denial_sources"] = _denial_sources(host)
-    result["enforcement"] = _lsm_enforcement(host, result["per_layer"], result["denial_sources"])
+    result["enforcement"] = _lsm_enforcement(host, result["per_layer"])
     return result
 
 
-def _lsm_enforcement(host: layers.Host, per_layer: dict, denial_sources: dict) -> dict:
-    """State whether a concrete denial was attributed to an active LSM."""
+def _lsm_enforcement(host: layers.Host, per_layer: dict) -> dict:
+    """Keep enforcement not-tested until a controlled denial experiment exists."""
 
     evidence = {
         "kernel_lsm": host.lsm,
@@ -803,102 +772,14 @@ def _lsm_enforcement(host: layers.Host, per_layer: dict, denial_sources: dict) -
         "profile_labels": {
             name: answer.get("label") for name, answer in per_layer.items() if answer["measured"]
         },
-        "denial_sources": denial_sources,
     }
-    if not host.lsm:
-        result = results_module.unsupported("the kernel reports no active LSM", **evidence).record()
-    else:
-        result = results_module.not_tested(
-            "no controlled action was proven to be denied by this LSM; a DAC, "
-            "capability or namespace refusal is not LSM enforcement evidence",
-            **evidence,
-        ).record()
+    result = results_module.not_tested(
+        "no controlled action was proven to be denied by an LSM; labels and errno "
+        "do not establish enforcement",
+        **evidence,
+    ).record()
     result["capability"] = "lsm-enforcement"
     return result
-
-
-def _denial_sources(host: layers.Host) -> dict:
-    """EPERM from an LSM, and EPERM from a capability, told apart.
-
-    A mount in a namespace this process may not create fails for the
-    CAPABILITY; an operation the SELinux policy forbids fails for the LSM.
-    The errno is the same, so the experiment records the label and the
-    kernel's audit answer (the AVC, when it is readable) beside each, instead
-    of claiming one cause from the errno.
-
-    The AppArmor half is only measured where AppArmor is present: on a host
-    without it, that is a LIMITATION of the measurement and not a proof that
-    AppArmor is compatible.
-    """
-
-    result: dict = {
-        "selinux": host.selinux,
-        "apparmor": host.apparmor,
-        "label": linux.lsm_label(),
-    }
-    # A capability answer already measured in a child: never unshare the
-    # scenario process itself just to observe a refusal.
-    direct = host.direct["mount"]
-    result["capability_denial"] = {
-        "operation": "unshare(CLONE_NEWNS)",
-        "state": direct.state,
-        "available": direct.available,
-        "errno": direct.errno,
-        "error": direct.reason,
-    }
-    # An LSM-relevant access: reading a file whose type is protected
-    # (`/etc/shadow`, `shadow_t`).  Under an enforcing policy a confined domain
-    # is refused; under an UNCONFINED one it may succeed - and the record says
-    # which happened instead of manufacturing a denial.  A success here is a
-    # fact about the label, not a proof that the policy never refuses anything.
-    shadow = Path("/etc/shadow")
-    try:
-        shadow.read_bytes()
-    except OSError as exc:
-        result["lsm_access"] = {
-            "operation": f"read {shadow}",
-            "type": _selinux_type(shadow),
-            "errno": exc.errno,
-            "error": exc.strerror,
-        }
-    else:
-        result["lsm_access"] = {
-            "operation": f"read {shadow}",
-            "type": _selinux_type(shadow),
-            "allowed": True,
-            "why": "the domain is unconfined: no LSM denial is expected",
-        }
-    result["recent_avc"] = _recent_avc()
-    return result
-
-
-def _selinux_type(path: Path) -> str | None:
-    """The SELinux type of a path, from `ls -Z`'s context, if SELinux is on."""
-
-    try:
-        done = subprocess.run(
-            ["stat", "-c", "%C", str(path)], capture_output=True, text=True, timeout=10
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    context = done.stdout.strip()
-    if not context or "?" in context:
-        return None
-    return context.split(":")[2] if context.count(":") >= 3 else context
-
-
-def _recent_avc() -> list[str]:
-    """The most recent SELinux AVC lines, if the audit log is readable."""
-
-    for path in ("/var/log/audit/audit.log", "/var/log/messages"):
-        try:
-            lines = Path(path).read_text(errors="replace").splitlines()
-        except OSError:
-            continue
-        avc = [line for line in lines if "avc:  denied" in line]
-        if avc:
-            return avc[-5:]
-    return []
 
 
 def _bwrap_runtime_binds() -> list[str]:
@@ -1106,7 +987,7 @@ def _parse_bwrap_namespaces(stdout: str) -> tuple[dict[str, str], int | None]:
     return namespaces, uid
 
 
-_SUPERVISOR = r"""
+_BWRAP_PARENT_PROBE = r"""
 import json, os, signal, subprocess, sys, time
 token, record, ready_dir, mode = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 
@@ -1198,7 +1079,7 @@ while time.monotonic() < deadline:
     time.sleep(0.05)
 
 result = {
-    'supervisor': proc_identity(os.getpid()),
+    'parent': proc_identity(os.getpid()),
     'bwrap_pid': child.pid,
     'bwrap_identity': proc_identity(child.pid),
     'token': token,
@@ -1240,20 +1121,26 @@ if descendant_host is None:
 else:
     result['descendant_ready'] = descendant_host
     result['descendant_workload_view'] = descendant_workload_view
+result['readiness'] = {
+    'ready': leader_host is not None and descendant_host is not None,
+    'leader_ready_error': result.get('leader_ready_error') or result.get('leader_identity_error'),
+    'descendant_ready_error': result.get('descendant_identity_error'),
+}
 result['before'] = before
 write_json(record, result)
+if not result['readiness']['ready']:
+    sys.exit(12)
 os.kill(os.getpid(), 9)
 """
 
 
-def scenario_supervisor_death() -> dict:
-    """The chain supervisor -> bwrap(--die-with-parent) -> workload -> descendant.
+def scenario_bwrap_parent_death() -> dict:
+    """Measure Bubblewrap parent death, not systemd/cgroup lifecycle.
 
-    The SUPERVISOR is the process killed, not bwrap: a supervisor that dies
-    without a chance to clean up cannot signal anything, and what is left is
-    the kernel's own `--die-with-parent`. The scenario uses explicit readiness
-    files from the workload leader and descendant before recording state and
-    killing the supervisor. Process identity is (pid,starttime), not pid/name.
+    A synthetic parent process starts bwrap, waits for the workload leader and
+    descendant to report readiness, and then SIGKILLs itself.  This measures
+    `--die-with-parent` and PID-namespace init death only.  Whole-workload
+    lifecycle belongs to the existing host_root systemd/cgroup experiment.
     """
 
     host = layers.detect()
@@ -1261,7 +1148,7 @@ def scenario_supervisor_death() -> dict:
         raise LayerNotTested("bwrap is not on this host")
     results: dict = {}
     for mode in ("plain", "pid"):
-        results[mode] = _supervisor_death_once(host, mode)
+        results[mode] = _bwrap_parent_death_once(host, mode)
     return results
 
 
@@ -1281,80 +1168,35 @@ def _sandbox_python() -> str:
 
 
 def _proc_identity(pid: int) -> dict:
-    identity: dict[str, object] = {"pid": pid}
-    try:
-        stat = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-        identity["starttime"] = stat[19]
-        identity["ppid"] = int(stat[1])
-        identity["sid"] = int(stat[3])
-        identity["comm"] = Path(f"/proc/{pid}/comm").read_text().strip()
-    except OSError as exc:
-        identity["missing"] = str(exc)
-    return identity
-
-
-def _alive(identity: dict | None) -> bool:
-    if not identity or "pid" not in identity or "starttime" not in identity:
-        return False
-    pid = int(identity["pid"])
-    current = _proc_identity(pid)
-    return current.get("starttime") == identity.get("starttime") and "missing" not in current
+    return process_identity.snapshot(pid)
 
 
 def _wait_gone(identity: dict | None, *, deadline_seconds: float) -> dict:
-    deadline = time.monotonic() + deadline_seconds
-    samples = 0
-    while time.monotonic() < deadline:
-        samples += 1
-        if not _alive(identity):
-            return {"gone": True, "samples": samples}
-        time.sleep(0.05)
-    return {
-        "gone": False,
-        "samples": samples,
-        "last": _proc_identity(int(identity["pid"])) if identity else None,
-    }
+    if not identity or identity.get("starttime") is None:
+        return {"gone": True, "samples": 0, "reason": "no stable host identity"}
+    return process_identity.wait_gone(identity, deadline_seconds)
 
 
 def _signal_host_identity(identity: dict, signum: int) -> dict:
-    """Signal a host process by pidfd after checking its (pid, starttime)."""
+    """The single verified pidfd signal path used by the experiment."""
 
-    pid = identity.get("pid")
-    starttime = identity.get("starttime")
-    if not isinstance(pid, int) or starttime is None:
-        return {"sent": False, "reason": "no stable host identity"}
-    current = _proc_identity(pid)
-    if current.get("starttime") != starttime or "missing" in current:
-        return {"sent": False, "reason": "the pid no longer names the measured process"}
-    try:
-        fd = os.pidfd_open(pid)
-    except AttributeError:
-        return {"sent": False, "reason": "pidfd_open is unavailable"}
-    except OSError as exc:
-        return {"sent": False, "reason": f"pidfd_open failed: {exc}"}
-    try:
-        import signal
-
-        signal.pidfd_send_signal(fd, signum)
-        return {"sent": True, "pidfd": True}
-    except OSError as exc:
-        return {"sent": False, "reason": f"pidfd_send_signal failed: {exc}"}
-    finally:
-        os.close(fd)
+    return process_identity.signal_verified(identity, signum)
 
 
-def _supervisor_death_once(host: layers.Host, mode: str) -> dict:
+def _bwrap_parent_death_once(host: layers.Host, mode: str) -> dict:
     scratch = _Scratch()
     record_path = scratch.directory / "record.json"
     ready_dir = scratch.directory / "ready"
     ready_dir.mkdir()
-    token = f"poc-dwd-{os.getpid()}-{time.monotonic_ns()}"
-    program = _SUPERVISOR.replace("BWRAP", repr(host.bwrap)).replace(
+    token = f"poc-bwrap-death-{os.getpid()}-{time.monotonic_ns()}"
+    record: dict = {}
+    program = _BWRAP_PARENT_PROBE.replace("BWRAP", repr(host.bwrap)).replace(
         "PYTHON", repr(_sandbox_python())
     )
-    supervisor = None
+    parent = None
+    parent_identity: dict | None = None
     try:
-        supervisor = subprocess.Popen(
+        parent = subprocess.Popen(
             [sys.executable, "-I", "-c", program, token, str(record_path), str(ready_dir), mode],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -1362,61 +1204,71 @@ def _supervisor_death_once(host: layers.Host, mode: str) -> dict:
             text=True,
             start_new_session=True,
         )
-        exit_status = supervisor.wait(timeout=15)
-        stdout, stderr = supervisor.communicate(timeout=5)
+        parent_identity = process_identity.snapshot(parent.pid)
+        stdout, stderr = parent.communicate(timeout=15)
+        exit_status = parent.returncode
         deadline = time.monotonic() + 5
         while not record_path.exists() and time.monotonic() < deadline:
             time.sleep(0.05)
         if not record_path.exists():
             return {
-                "supervisor_exit": exit_status,
-                "error": "the supervisor left no record",
+                "parent_exit": exit_status,
+                "error": "the synthetic parent left no record",
                 "stdout": stdout,
                 "stderr": stderr,
             }
         record = json.loads(record_path.read_text())
-        record["supervisor_exit"] = exit_status
-        record["supervisor_killed"] = exit_status == -9
-        record["supervisor_stdout"] = stdout
-        record["supervisor_stderr"] = stderr
+        record["parent_exit"] = exit_status
+        record["parent_killed"] = exit_status == -9
+        record["parent_stdout"] = stdout
+        record["parent_stderr"] = stderr
+        if not (record.get("readiness") or {}).get("ready"):
+            return {
+                **record,
+                "error": "readiness was not reached; parent death was not measured",
+            }
 
         bwrap_identity = record.get("bwrap_identity") or {"pid": record.get("bwrap_pid")}
         leader_ready = (record.get("leader_ready") or {}).get("leader")
         descendant_ready = record.get("descendant_ready")
 
-        # The contract under test: --die-with-parent terminates bwrap after the
-        # supervisor is killed. Poll with a monotonic deadline (no snapshots).
+        # The contract under test: --die-with-parent terminates bwrap after its
+        # synthetic parent is killed. Poll with a monotonic deadline.
         record["bwrap_gone"] = _wait_gone(bwrap_identity, deadline_seconds=5)
         # Workload leader is inside bwrap; once bwrap is dead, leader must be gone.
         record["leader_gone"] = _wait_gone(leader_ready, deadline_seconds=5)
         # Descendant fate is mechanism-specific and observed, not assumed.
         record["descendant_gone"] = _wait_gone(descendant_ready, deadline_seconds=5)
 
-        # Survivors by token are diagnostic; identities make them attributable.
         survivors = _procs_with(token)
         record["after"] = survivors
-        record["survivor_identities"] = {str(pid): _proc_identity(pid) for pid in survivors}
+        record["survivor_identities"] = {str(pid): identity for pid, identity in survivors.items()}
         return record
     finally:
         primary_error = sys.exc_info()[1] is not None
         cleanup_errors: list[str] = []
-        # Bounded cleanup: kill the supervisor session if it still exists, then
-        # kill any remaining token-matched processes by their observed pids.
-        if supervisor is not None and supervisor.poll() is None:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(supervisor.pid, 9)
+        # Stop the synthetic parent through its verified identity.  Bubblewrap
+        # then follows --die-with-parent; any remaining token process is stopped
+        # by its own pidfd and checked for disappearance.
+        if parent is not None and parent.poll() is None and parent_identity is not None:
+            _signal_host_identity(parent_identity, 9)
             with contextlib.suppress(Exception):
-                supervisor.communicate(timeout=5)
+                parent.communicate(timeout=5)
         leaked = _procs_with(token)
-        for _pid, identity in leaked.items():
-            _signal_host_identity(identity, 9)
-        if leaked:
-            deadline = time.monotonic() + 5
-            while _procs_with(token) and time.monotonic() < deadline:
-                time.sleep(0.05)
-            leaked_after = _procs_with(token)
-            if leaked_after:
-                cleanup_errors.append(f"supervisor-death scenario leaked processes: {leaked_after}")
+        for identity in leaked.values():
+            outcome = _signal_host_identity(identity, 9)
+            gone = _wait_gone(identity, deadline_seconds=5)
+            if not gone["gone"]:
+                cleanup_errors.append(
+                    f"the owned process {identity.get('pid')} was not stopped: {outcome} {gone}"
+                )
+        leaked_after = _procs_with(token)
+        if leaked_after:
+            cleanup_errors.append(f"bwrap-parent-death scenario leaked processes: {leaked_after}")
+        record["cleanup"] = {
+            "survivors_after": leaked_after,
+            "complete": not leaked_after and not cleanup_errors,
+        }
         scratch_cleanup = scratch.close()
         if scratch_cleanup:
             cleanup_errors.append(scratch_cleanup)
@@ -1508,10 +1360,11 @@ else:
     os.unlink("/usr/.poc-bwrap-write")
 
 rows = [line.split() for line in open("/proc/self/mountinfo")]
-root = [row for row in rows if row[4] == "/"][0]
-optional = root[6:root.index("-")]
+roots = [row for row in rows if row[4] == "/"]
 result["root_propagation"] = [
-    field for field in optional
+    field
+    for root in roots
+    for field in root[6:root.index("-")]
     if field.split(":")[0] in ("shared", "master", "propagate_from", "unbindable")
 ]
 usr = [row for row in rows if row[4] == "/usr"][0]
@@ -1563,15 +1416,26 @@ def scenario_profiles() -> dict:
             # attempted: the spawn would die entering the layer and the run
             # would be a failure instead of a statement about the host.  The
             # baseline and the other profiles are still measured.
+            missing_states = [host.layers[layer].state for layer in missing]
+            state = (
+                results_module.UNSUPPORTED
+                if all(item == results_module.UNSUPPORTED for item in missing_states)
+                else results_module.NOT_TESTED
+            )
             result[name] = {
                 "profile": Profile(layers=names).record(),
                 "unavailable": {layer: host.layers[layer].reason for layer in missing},
+                "state": state,
                 "measured": False,
             }
             continue
         profile = Profile(layers=names)
         record = _run(profile)
-        result[name] = {**_profile_record(profile, record), "measured": True}
+        result[name] = {
+            **_profile_record(profile, record),
+            "state": results_module.SUPPORTED,
+            "measured": True,
+        }
     return result
 
 
@@ -1594,6 +1458,7 @@ def scenario_pid_paths() -> dict:
     proc_target = scratch.directory / "proc"
     pid = 0
     result: dict = {}
+    workload_identity: dict | None = None
     try:
         profile = _profile("pid", "mount")
         report_path = scratch.report("pid-paths")
@@ -1605,12 +1470,15 @@ def scenario_pid_paths() -> dict:
         }
         pid = layers.spawn(profile, spec, scratch.directory)
         # Wait for the report, which the runner writes after the child is up.
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + 30
         while not report_path.exists() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        record = json.loads(report_path.read_text()) if report_path.exists() else {}
+            time.sleep(0.02)
+        if not report_path.exists():
+            raise LayerBroken("the PID workload wrote no readiness report")
+        record = json.loads(report_path.read_text())
         child = record.get("setup", {}).get("pid-child", {})
         child_pid = child.get("host_pid")  # the HOST pid of the grandchild
+        workload_identity = child.get("host_identity")
         result = {
             "host_pid_of_the_workload": child_pid,
             "host_identity": child.get("host_identity"),
@@ -1634,7 +1502,7 @@ def scenario_pid_paths() -> dict:
             result["a_host_kill_by_the_local_pid_would_reach"] = _what_pid_is(local)
             # The identity of the workload itself, so that the test compares
             # the local pid with the workload and not with a name of this host.
-            workload_identity = child.get("host_identity") or _what_pid_is(child_pid)
+            workload_identity = workload_identity or _what_pid_is(child_pid)
             result["workload_identity"] = workload_identity
             # The IDENTITY that survives reuse is (pid, start time) and not the
             # pid: the kernel reuses pids, so a consumer that keeps only the
@@ -1669,7 +1537,7 @@ def scenario_pid_paths() -> dict:
         if child_pid:
             workload_identity = result.get("workload_identity") or _proc_identity(child_pid)
             result["stop"] = _signal_host_identity(workload_identity, 9)
-            result["stop_observed"] = _wait_gone(workload_identity, deadline_seconds=5)
+            result["stop_observed"] = _wait_gone(workload_identity, deadline_seconds=10)
         reaped = layers.reap_status(pid)
         result["runner_reaped"] = reaped["state"]
         result["runner_exit"] = reaped
@@ -1680,23 +1548,33 @@ def scenario_pid_paths() -> dict:
             pid = 0
         return result
     finally:
-        # The runner is a child of this process and it is reaped on EVERY
-        # path out - an exception while the report was read must not leave it
-        # (and its workload) alive.
+        primary_error = sys.exc_info()[1] is not None
+        cleanup_errors: list[str] = []
+        # A failed scenario still owns the workload whose identity it already
+        # recorded.  Stop that exact process before reaping its runner.
+        if workload_identity and process_identity.matches(
+            workload_identity, process_identity.snapshot(int(workload_identity["pid"]))
+        ):
+            outcome = _signal_host_identity(workload_identity, 9)
+            gone = _wait_gone(workload_identity, deadline_seconds=10)
+            if not gone["gone"]:
+                cleanup_errors.append(
+                    f"the PID workload {workload_identity.get('pid')} was not stopped: "
+                    f"{outcome} {gone}"
+                )
         if pid:
             with_scratch = layers.reap(pid)
-            if result:
-                result["runner_reaped_on_the_way_out"] = with_scratch
-            else:
-                print(
-                    f"the runner {pid} was reaped on the way out: {with_scratch}", file=sys.stderr
-                )
+            if with_scratch not in ("REAPED", "GONE"):
+                cleanup_errors.append(f"the runner {pid} was not reaped: {with_scratch}")
         result_scratch = scratch.close()
         if result_scratch:
-            if result:
-                result["scratch_cleanup_error"] = result_scratch
-            else:
-                print(result_scratch, file=sys.stderr)
+            cleanup_errors.append(result_scratch)
+        if cleanup_errors:
+            message = "; ".join(cleanup_errors)
+            if primary_error:
+                print(message, file=sys.stderr)
+            elif result:
+                result["cleanup_errors"] = cleanup_errors
 
 
 def _nspid_of(pid: int) -> str:
@@ -1738,85 +1616,6 @@ def _what_pid_is(pid: int) -> dict:
     }
 
 
-def scenario_target_model() -> dict:
-    """Namespace operations available under the TARGET privilege model.
-
-    The target model (issue #14): a root Supervisor running as a systemd
-    system service with ``Delegate=yes``, owning a delegated cgroup v2
-    subtree, launching the workload under a separate unprivileged host
-    UID/GID, and applying the mandatory credential baseline (supplementary
-    groups, capabilities, ``no_new_privs``, FD hygiene) BEFORE untrusted
-    code runs.
-
-    This scenario does NOT substitute a user namespace for that model.  It
-    reports, for each layer, whether it can be entered DIRECTLY (without a
-    user namespace) by a root process, and whether it still can after the
-    credential baseline is applied.  On an unprivileged host or outside a
-    delegated unit it returns ``unsupported`` with the reason.
-    """
-    import os
-
-    if os.geteuid() != 0:
-        raise LayerNotTested(
-            "the target model needs a root Supervisor (euid 0); this process is unprivileged"
-        )
-    cg = __import__("pathlib").Path("/sys/fs/cgroup")
-    if not (cg / "cgroup.controllers").exists():
-        raise LayerNotTested("cgroup v2 is not mounted")
-    probe = cg / "poc-target-probe"
-    try:
-        probe.mkdir()
-        probe.rmdir()
-    except OSError as exc:
-        raise LayerNotTested(f"not inside a delegated cgroup subtree: {exc}") from exc
-    host_rec = scenario_host()
-    direct = {name: bool(ans.get("available")) for name, ans in host_rec["layers"].items()}
-    after = host_rec.get("layers_after_no_new_privs", {})
-    after_available = {name: bool(v.get("available")) for name, v in after.items()}
-    return {
-        "model": "root-supervisor-systemd-delegated",
-        "uid": os.getuid(),
-        "direct": direct,
-        "after_credential_baseline": after_available,
-        "note": (
-            "Layers that are available directly but not after the baseline "
-            "require a different ordering or extra privileges; layers "
-            "available only inside a user namespace are recorded separately "
-            "by scenario_host / scenario_user and are NOT the target model."
-        ),
-    }
-
-
-def scenario_network_fds() -> dict:
-    """Network namespace plus inherited socket/file descriptors.
-
-    A new network namespace is empty, but access can still leak through
-    descriptors opened before unshare.  This scenario reports whether an
-    inherited TCP socket remains usable.
-    """
-    import socket
-
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        s.bind(("127.0.0.1", 0))
-        s.listen(1)
-        port = s.getsockname()[1]
-        inherited_usable = True
-        inh_err = None
-    except OSError as exc:
-        inherited_usable = False
-        port = None
-        inh_err = str(exc)
-    record = {
-        "inherited_socket_created": inherited_usable,
-        "inherited_socket_port": port,
-    }
-    if inh_err:
-        record["inherited_socket_error"] = inh_err
-    s.close()
-    return record
-
-
 SCENARIOS = {
     "host": scenario_host,
     "user": scenario_user,
@@ -1830,10 +1629,8 @@ SCENARIOS = {
     "bwrap": scenario_bwrap,
     "profiles": scenario_profiles,
     "pid-paths": scenario_pid_paths,
-    "supervisor-death": scenario_supervisor_death,
+    "bwrap-parent-death": scenario_bwrap_parent_death,
     "parity": scenario_parity,
-    "target-model": scenario_target_model,
-    "network-fds": scenario_network_fds,
     "integration": scenario_integration,
 }
 

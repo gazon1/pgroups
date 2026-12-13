@@ -14,12 +14,14 @@ other reason is a failure.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -29,6 +31,9 @@ sys.path.insert(0, str(HERE))
 
 import layers  # noqa: E402
 import linux  # noqa: E402
+import process_identity  # noqa: E402
+import results  # noqa: E402
+import runner as runner_module  # noqa: E402
 import scenarios  # noqa: E402
 
 TIMEOUT = 120
@@ -44,6 +49,11 @@ Debian host of recent years does, unless the sysctl was turned off."""
 def _required() -> bool:
     value = __import__("os").environ.get("NAMESPACE_EXPERIMENT_REQUIRED", "")
     return value.lower() in {"1", "true", "yes", "required"}
+
+
+def _parity_required() -> bool:
+    value = os.environ.get("NAMESPACE_PARITY_REQUIRED", "")
+    return value.lower() in {"1", "true", "yes", "required"} or _required()
 
 
 def _skip_or_fail(reason: str, *, unsupported: bool = False) -> None:
@@ -79,6 +89,7 @@ def _run(name: str, *, env: dict[str, str] | None = None) -> dict:
 
     scratch_base = Path(tempfile.mkdtemp(prefix=f"poc-ns-run-{name}-"))
     run_env["POC_NS_SCRATCH_BASE"] = str(scratch_base)
+    run_env["POC_NS_RUN_TOKEN"] = str(scratch_base)
     proc = subprocess.Popen(
         [sys.executable, "-I", str(HERE / "scenarios.py"), name],
         stdout=subprocess.PIPE,
@@ -92,19 +103,14 @@ def _run(name: str, *, env: dict[str, str] | None = None) -> dict:
         try:
             stdout, stderr = proc.communicate(timeout=TIMEOUT)
         except subprocess.TimeoutExpired:
-            # Bounded cleanup: TERM the whole session, then KILL, then reap.
-            with __import__("contextlib").suppress(ProcessLookupError):
-                __import__("os").killpg(proc.pid, 15)
-            try:
+            # Bounded cleanup of processes that carry BOTH this harness's PGID
+            # and its unique environment token.  Every signal still goes to a
+            # verified (pid,starttime) through a pidfd.
+            survivors, leftover = _cleanup_session(proc.pid, run_env["POC_NS_RUN_TOKEN"])
+            with contextlib.suppress(Exception):
                 stdout, stderr = proc.communicate(timeout=5)
-            except subprocess.TimeoutExpired:
-                with __import__("contextlib").suppress(ProcessLookupError):
-                    __import__("os").killpg(proc.pid, 9)
-                stdout, stderr = proc.communicate(timeout=5)
-            survivors = _session_survivors(proc.pid)
             # Best-effort cleanup of harness-owned scratch base after killing.
             linux.remove_tree(scratch_base)
-            leftover = _session_survivors(proc.pid)
             pytest.fail(
                 f"scenario {name!r} timed out after {TIMEOUT}s and was killed; "
                 f"survivors_before_cleanup={survivors} survivors_after_cleanup={leftover} "
@@ -149,31 +155,52 @@ def _run(name: str, *, env: dict[str, str] | None = None) -> dict:
                 f"scenario {name!r} failed ({proc.returncode}): "
                 f"{record.get('broken') or record}\nstderr:\n{stderr}"
             )
+        survivors = _session_survivors(proc.pid, run_env["POC_NS_RUN_TOKEN"])
+        if survivors:
+            before, leftover = _cleanup_session(proc.pid, run_env["POC_NS_RUN_TOKEN"])
+            pytest.fail(
+                f"scenario {name!r} left active processes after normal completion: "
+                f"before={before} after={leftover}\nstderr:\n{stderr}"
+            )
         return record
     finally:
         # The scenario owns its own scratch cleanup; the harness removes the
         # per-run base only after the scenario process is gone.
+        cleanup_errors: list[str] = []
+        primary_error = sys.exc_info()[1] is not None
         if proc.poll() is None:
-            with __import__("contextlib").suppress(ProcessLookupError):
-                __import__("os").killpg(proc.pid, 9)
+            _cleanup_session(proc.pid, run_env["POC_NS_RUN_TOKEN"])
             with __import__("contextlib").suppress(Exception):
                 proc.communicate(timeout=5)
+        leftover = _session_survivors(proc.pid, run_env["POC_NS_RUN_TOKEN"])
+        if leftover:
+            _, leftover = _cleanup_session(proc.pid, run_env["POC_NS_RUN_TOKEN"])
+            if leftover:
+                cleanup_errors.append(f"scenario {name!r} left active processes: {leftover}")
         cleanup_error = linux.remove_tree(scratch_base)
         if cleanup_error:
-            if sys.exc_info() == (None, None, None):
-                pytest.fail(cleanup_error)
-            print(cleanup_error, file=sys.stderr)
+            cleanup_errors.append(cleanup_error)
+        if cleanup_errors:
+            message = "; ".join(cleanup_errors)
+            if primary_error:
+                print(message, file=sys.stderr)
+            else:
+                pytest.fail(message)
 
 
-def _session_survivors(pgid: int) -> list[int]:
-    """Best-effort list of processes still in a test scenario process group."""
-    alive: list[int] = []
+def _session_survivors(
+    pgid: int, token: str, *, include_zombies: bool = False
+) -> list[dict[str, object]]:
+    """Processes owned by one harness run, with stable identities."""
+
+    alive: list[dict[str, object]] = []
     for entry in Path("/proc").iterdir():
         if not entry.name.isdigit():
             continue
         pid = int(entry.name)
         try:
             stat = (entry / "stat").read_text()
+            environment = (entry / "environ").read_bytes()
         except OSError:
             continue
         # format: pid (comm) state ppid pgid ...
@@ -181,15 +208,43 @@ def _session_survivors(pgid: int) -> list[int]:
         if len(parts) != 2:
             continue
         fields = parts[1].split()
-        if len(fields) < 3:
+        if len(fields) < 20:
             continue
         try:
             proc_pgid = int(fields[2])
         except ValueError:
             continue
         if proc_pgid == pgid:
-            alive.append(pid)
+            if token.encode() not in environment:
+                continue
+            state = fields[0]
+            if state == "Z" and not include_zombies:
+                continue
+            alive.append(
+                {
+                    "pid": pid,
+                    "starttime": fields[19],
+                    "state": state,
+                    "ppid": int(fields[1]),
+                }
+            )
     return alive
+
+
+def _cleanup_session(
+    pgid: int, token: str
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    """Stop one harness-owned session and return its before/after evidence."""
+
+    before = _session_survivors(pgid, token)
+    for identity in before:
+        process_identity.signal_verified(identity, 9)
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if not _session_survivors(pgid, token):
+            break
+        time.sleep(0.05)
+    return before, _session_survivors(pgid, token)
 
 
 def _host() -> layers.Host:
@@ -375,26 +430,6 @@ def test_the_user_namespace_is_one_layer_and_maps_the_caller() -> None:
     assert ownership["host_sees_uid"] == ownership["host_uid"], ownership
     if ownership["host_uid"] != 0:
         assert ownership["host_sees_uid"] != 0, ownership
-    # The ACL translates too, or the record says it could not be measured: an
-    # entry granted inside the namespace is read on the host, and the uid it
-    # names is the MAPPED one - a namespace uid that is not mapped is not
-    # silently shown as a host user.
-    acl = ownership["acl"]
-    attempt = ownership["setfacl_attempt"]
-    assert attempt is not None, ownership
-    if not attempt.get("present"):
-        assert acl["measured"] is False and acl.get("reason"), acl
-    elif attempt.get("returncode") == 0:
-        if not acl["measured"]:
-            _skip_not_tested(f"ACL was applied but could not be read back: {acl.get('reason')}")
-        assert "host_entries" in acl, acl
-        if acl["names_the_inside_uid"]:
-            assert ownership["host_uid"] != 0 or acl["inside_uid"] == 0, acl
-    else:
-        # A namespace-only uid cannot be represented in the host ACL. The
-        # failure is part of the measurement, not a passing ACL check.
-        assert isinstance(attempt.get("returncode"), int), attempt
-        assert attempt.get("stderr"), attempt
     # The ORDER of the mapping is a prerequisite and not a style: the gid
     # map is refused before setgroups is denied.
     order = record["setgroups_before_gid_map"]
@@ -414,48 +449,64 @@ def test_the_user_namespace_is_one_layer_and_maps_the_caller() -> None:
     ), order
 
 
-def test_the_mount_namespace_makes_the_root_private_and_mounts() -> None:
+@pytest.fixture(scope="module")
+def mount_record() -> dict:
     _needs("mount")
-    record = _run("mount")
+    return _run("mount")
+
+
+def test_every_root_mount_record_is_private(mount_record: dict) -> None:
+    record = mount_record
     _assert_independent(record, set(record["profile"]["layers"]))
     setup = record["report"]["setup"]
-    # The root of the namespace is private after the setup, whatever it was
-    # before. A host whose root was already private is a satisfied precondition.
     private = setup["mount-private"]
     assert private["ok"], private
-    assert private["after"][0]["propagation"] == [], "the root is still shared with the host"
-    # A bind mount works, and its content is visible through it.
+    assert private["after"], private
+    for root in private["after"]:
+        propagation = root["propagation"]
+        assert not any(
+            field.startswith(("shared:", "master:", "propagate_from:")) for field in propagation
+        ), root
+
+
+def test_the_mount_namespace_binds_and_resolves_symlinks(mount_record: dict) -> None:
+    setup = mount_record["report"]["setup"]
     bind = setup["bind"]
     assert bind["bind"] == "ok", bind
     assert "one" in bind["visible"], bind
-    # A refused remount does not prove read-only. The direct-userns probe
-    # cannot claim this contract on such a host; Bubblewrap's ro-bind is
-    # measured separately and must produce EROFS.
-    if bind["readonly"] != "ok":
-        _skip_not_tested(f"the read-only remount was refused: {bind}")
-    assert bind["writable"] is False, bind
-    assert bind["write_errno"] == errno.EROFS, bind
-    # Symlink is seen through the bind and resolves inside it.
     link = bind["symlink_source"]
     assert link["created"], link
     assert link["target"] == "one", link
     assert link["resolves_to"] is not None and link["resolves_to"].endswith("/one"), link
-    # A bind mount is not a chroot. The escape attempt is recorded as
-    # evidence; only the Bubblewrap parity test claims a restricted root.
     assert isinstance(link["escaped_bind"], bool), link
-    # Public effect: the mount did not propagate back to the host.
-    assert record["host_mount_at_target"] is False, record
-    assert record["host_sees_bind_target"] is False, record
-    # PID namespace was requested with mount in this profile and the mounted
-    # procfs is the one for that namespace (child sees itself as pid 1).
+
+
+def test_mounts_do_not_propagate_back_to_the_host(mount_record: dict) -> None:
+    assert mount_record["host_mount_at_target"] is False, mount_record
+    assert mount_record["host_sees_bind_target"] is False, mount_record
+
+
+def test_the_mounted_procfs_belongs_to_the_pid_namespace(mount_record: dict) -> None:
+    setup = mount_record["report"]["setup"]
     assert setup["pid-child"]["proc"]["ok"] is True, setup["pid-child"]
     assert setup["pid-child"]["pid_in_namespace"] == 1, setup["pid-child"]
-    # The proc mount must not show unrelated host PIDs; pid 1 must be present.
     entries = setup["pid-child"]["proc"].get("entries") or []
     assert "1" in entries, setup["pid-child"]
-    # No obvious host-PID leak: every entry is a numeric PID and 1 is present.
     assert all(e.isdigit() for e in entries), entries
-    assert "readonly_errno" not in bind or bind["bind"] == "ok", bind
+
+
+def test_read_only_remount_refuses_write_with_eros(mount_record: dict) -> None:
+    bind = mount_record["report"]["setup"]["bind"]
+    if bind.get("readonly") != "ok":
+        refused_errno = bind.get("readonly_errno")
+        if refused_errno in {errno.EACCES, errno.EPERM, errno.EINVAL, errno.ENOSYS}:
+            _skip_or_fail(
+                f"this host refuses read-only remount with errno {refused_errno}: {bind}",
+                unsupported=True,
+            )
+        pytest.fail(f"read-only remount failed for an unexpected reason: {bind}")
+    assert bind["writable"] is False, bind
+    assert bind["write_errno"] == errno.EROFS, bind
 
 
 def test_every_profile_sets_no_new_privs() -> None:
@@ -464,9 +515,15 @@ def test_every_profile_sets_no_new_privs() -> None:
     _needs_userns()
     record = _run("profiles")
     for name, profile in record.items():
+        assert profile["state"] in {"supported", "unsupported", "failed", "not-tested"}, (
+            name,
+            profile,
+        )
+        assert profile["measured"] is (profile["state"] == "supported"), (name, profile)
         if not profile["measured"]:
             # A profile this host cannot measure is reported, not asserted.
             assert profile["unavailable"], (name, profile)
+            assert profile["state"] in {"unsupported", "not-tested"}, (name, profile)
             continue
         nnp = profile.get("no_new_privs")
         assert "scratch_cleanup_error" not in profile, (name, profile)
@@ -611,6 +668,10 @@ def test_seccomp_allow_deny_and_an_uninstallable_profile() -> None:
     assert allow["control"]["succeeded"] is True, allow["control"]
     # The allow filter permits the same syscall.
     assert allow["probe"]["succeeded"] is True, allow["probe"]
+    for name, evidence in record["namespace_evidence"].items():
+        assert all(
+            not item["changed"] for layer, item in evidence.items() if layer != "_capabilities"
+        ), (name, evidence)
     deny = record["profiles"]["deny"]
     assert deny["installed"], deny
     assert deny["control"]["succeeded"] is True, deny["control"]
@@ -618,6 +679,7 @@ def test_seccomp_allow_deny_and_an_uninstallable_profile() -> None:
     # one the control made successfully.
     assert deny["probe"]["succeeded"] is False, deny["probe"]
     assert deny["probe"]["errno"] == errno.EPERM, deny["probe"]
+    assert deny["probe"]["conclusive"] is True, deny["probe"]
     # A profile that cannot be installed is refused and not silently skipped:
     # fail closed. The observable contract is "not installed" and an error record;
     # we do not assert compiler text shape.
@@ -655,6 +717,8 @@ def test_the_lsm_label_is_reported_and_carried_into_a_profile() -> None:
     # The label is recorded, not assumed: a userns transition may move the
     # workload under a different AppArmor profile on another host.
     for name, answer in record["per_layer"].items():
+        assert answer["state"] in {"supported", "unsupported", "not-tested"}, (name, answer)
+        assert answer["measured"] is (answer["state"] == "supported"), (name, answer)
         if not answer["measured"]:
             assert answer["reason"], name
             continue
@@ -662,39 +726,11 @@ def test_the_lsm_label_is_reported_and_carried_into_a_profile() -> None:
         # The layer was asked for and it happened - or the label would be of a
         # profile that measured nothing.
         assert answer["layers"][name]["changed"], (name, answer["layers"][name])
-    # An LSM denial and a capability denial are told apart by more than the
-    # errno: both are EPERM/EACCES, and the record keeps the label and the
-    # audit answer beside each.  What is ASSERTED is only what was measured:
-    # the capability denial is the kernel's, and the LSM access carries its
-    # SELinux type - not a claim that the policy was the cause, which an
-    # errno alone does not prove.
-    sources = record["denial_sources"]
-    assert sources["selinux"] in ("enforcing", "permissive", "absent", "unknown")
-    denial = sources["capability_denial"]
-    assert denial["state"] in {"supported", "unsupported"}, sources
-    if denial["state"] == "unsupported":
-        assert isinstance(denial.get("errno"), int), sources
-    else:
-        assert denial["available"] is True, sources
-    access = sources["lsm_access"]
-    if access.get("type"):
-        # The access was made against a labeled file, and the outcome is
-        # whatever the enforcing policy did - allowed under an unconfined
-        # domain, or refused with an errno.
-        assert access.get("allowed") is True or isinstance(access.get("errno"), int), sources
-    # AppArmor is measured only where it is present.  On a host without it there
-    # is nothing to measure, and the README records that as a limitation - the
-    # experiment makes no claim of AppArmor compatibility it did not measure.
-    assert sources["apparmor"] in ("enabled", "disabled", "absent")
+    assert "denial_sources" not in record, record
     enforcement = record["enforcement"]
     assert enforcement["capability"] == "lsm-enforcement", enforcement
-    assert enforcement["state"] in {"supported", "unsupported", "failed", "not-tested"}, enforcement
-    if enforcement["state"] == "supported":
-        evidence = enforcement["evidence"]
-        assert evidence.get("operation") and evidence.get("lsm"), enforcement
-        assert evidence.get("denied") is True, enforcement
-    else:
-        assert enforcement.get("reason"), enforcement
+    assert enforcement["state"] == "not-tested", enforcement
+    assert enforcement.get("reason"), enforcement
 
 
 # --- The independent-option matrix ------------------------------------------
@@ -719,6 +755,10 @@ def test_a_named_profile_enables_exactly_its_layers() -> None:
     assert set(record.keys()) == set(EXPECTED_PROFILES.keys())
     for name, expected_layers in EXPECTED_PROFILES.items():
         profile = record[name]
+        assert profile["state"] in {"supported", "unsupported", "failed", "not-tested"}, (
+            name,
+            profile,
+        )
         if not profile["measured"]:
             # Unmeasured is reported with the refusing layer and its reason;
             # it is not quietly skipped over (I8).
@@ -778,6 +818,7 @@ def test_the_host_pid_is_the_one_the_host_side_uses() -> None:
     _needs("pid")
     record = _run("pid-paths")
     assert "scratch_cleanup_error" not in record, record
+    assert "cleanup_errors" not in record, record
     # The workload has TWO numbers: the host's and the one of its own
     # namespace. Only the host-side number is used for host operations.
     assert record["host_pid_of_the_workload"], record
@@ -809,7 +850,9 @@ def test_the_host_pid_is_the_one_the_host_side_uses() -> None:
     # The stop is BEHAVIOUR, not a /proc reading: the scenario signals the
     # workload through a pidfd opened for its HOST pid, after checking the
     # same (pid,starttime), and then observes that identity disappear.
-    assert record["stop"] == {"sent": True, "pidfd": True}, record
+    assert record["stop"]["sent"] is True, record
+    assert record["stop"]["pidfd"] is True, record
+    assert record["stop"]["signal"] == 9, record
     assert record["stop_observed"]["gone"] is True, record
     assert record["runner_reaped"] == "REAPED", record
 
@@ -920,6 +963,8 @@ def test_the_sandbox_matches_what_agent_isolation_really_builds() -> None:
     # Parity with the REAL consumer argv, read from agent_isolation itself.
     reason = _bwrap_unavailable()
     if reason:
+        if _parity_required():
+            pytest.fail(f"parity-required mode has no Bubblewrap: {reason}")
         _skip_not_tested(reason)
 
     # Run parity scenario directly so we can preserve the not-tested contract.
@@ -935,10 +980,12 @@ def test_the_sandbox_matches_what_agent_isolation_really_builds() -> None:
     assert lines, f"parity emitted no record: {proc.stderr}"
     record = json.loads(lines[-1])
     if proc.returncode == scenarios.UNSUPPORTED_EXIT and record.get("unsupported"):
+        if _parity_required():
+            pytest.fail(f"parity is required but unsupported: {record}")
         _skip_or_fail(f"parity unsupported: {record['unsupported']}", unsupported=True)
     state = record.get("state")
     if state == "not-tested":
-        if _required():
+        if _parity_required():
             pytest.fail(f"parity not-tested in required mode: {record}")
         pytest.skip(f"parity not-tested (local non-required): {record.get('reason')}")
     if state == "failed" or proc.returncode != 0 or not record.get("measured"):
@@ -948,6 +995,8 @@ def test_the_sandbox_matches_what_agent_isolation_really_builds() -> None:
     assert "cleanup_error" not in record, record
     assert record["capability"] == "consumer-parity", record
     assert record["consumer_mechanism"] == "bubblewrap", record
+    assert record["repo_head"] == record["pinned_ref"], record
+    assert record["pinned_ref"] == "61773d3fa53cb4159c1016f9064cc9757e1dd7f4", record
     # Filesystem visibility: the runtime baseline is there, an unnamed path is
     # not.
     assert record["usr_present"] is True, record
@@ -958,7 +1007,13 @@ def test_the_sandbox_matches_what_agent_isolation_really_builds() -> None:
     # The developer's home is hidden, while the declared project tree is
     # bound from its original path by the consumer's own namespace argv.
     assert record["home_is_tmpfs"] is True, record
+    assert record["dev_home_secret_errno"] == errno.ENOENT, record
     assert record["project_file"] == "the real file", record
+    assert record["project_write_errno"] is None, record
+    assert record["readonly_file"] == "read-only resource", record
+    assert record["readonly_read_errno"] is None, record
+    assert record["readonly_write_errno"] == errno.EROFS, record
+    assert record["unexpected_fds"] == {}, record
     # Symlink resolution inside the sandbox.
     assert record["link_reads_as"] == "usr", record
     assert record["link_resolves"] == "/usr", record
@@ -982,11 +1037,12 @@ def test_consumer_parity_is_never_a_pass_without_the_consumer(monkeypatch) -> No
 
     monkeypatch.delenv("AGENT_ISOLATION_REPO", raising=False)
     monkeypatch.delenv("NAMESPACE_EXPERIMENT_REQUIRED", raising=False)
+    monkeypatch.delenv("NAMESPACE_PARITY_REQUIRED", raising=False)
     local = parity.measure()
     assert local["state"] == "not-tested", local
     assert local["measured"] is False, local
 
-    monkeypatch.setenv("NAMESPACE_EXPERIMENT_REQUIRED", "1")
+    monkeypatch.setenv("NAMESPACE_PARITY_REQUIRED", "1")
     required = parity.measure()
     assert required["state"] == "failed", required
     assert required["measured"] is False, required
@@ -1004,24 +1060,20 @@ def test_privileged_integration_is_not_tested_without_root() -> None:
     assert record["measured"] is False, record
 
 
-def test_the_workload_dies_with_its_supervisor() -> None:
-    # The SUPERVISOR is the process killed, not bwrap. The scenario uses an
-    # explicit readiness protocol and stable (pid,starttime) identities.
+def test_bubblewrap_parent_death_is_not_cgroup_lifecycle() -> None:
+    # The synthetic process that started bwrap is killed, not a systemd
+    # service. This proves --die-with-parent and PID-init death only.
     host = _host()
     if not host.bwrap:
         _skip_not_tested("bwrap is not on this host")
-    record = _run("supervisor-death")
+    record = _run("bwrap-parent-death")
 
     for mode in ("plain", "pid"):
         measured = record[mode]
         assert "error" not in measured, (mode, measured)
-        # Readiness: supervisor recorded the live chain before killing itself.
-        assert measured["supervisor_killed"] is True, (mode, measured)
+        assert measured["readiness"]["ready"] is True, (mode, measured)
+        assert measured["parent_killed"] is True, (mode, measured)
         assert measured["bwrap_alive_before"] is True, (mode, measured)
-        assert "supervisor" in measured and measured["supervisor"].get("starttime"), (
-            mode,
-            measured,
-        )
         assert "bwrap_identity" in measured and measured["bwrap_identity"].get("starttime"), (
             mode,
             measured,
@@ -1035,7 +1087,7 @@ def test_the_workload_dies_with_its_supervisor() -> None:
         )
         # Readiness is the contract (no sleeps): the leader and the
         # descendant wrote their ready files with stable (host-side)
-        # identities BEFORE the supervisor was killed, and the supervisor
+        # identities BEFORE the synthetic parent was killed, and the parent
         # recorded them. In a PID namespace the workload's own view of its
         # pid differs from the host's; the identities compared here are
         # the host-side ones those files carry, so a pid-number coincidence
@@ -1047,9 +1099,11 @@ def test_the_workload_dies_with_its_supervisor() -> None:
             assert found is not None, (mode, identity, before)
             assert found["starttime"] == identity["starttime"], (mode, identity, found)
 
-        # --die-with-parent: bwrap dies after the supervisor is killed.
+        # --die-with-parent: bwrap dies after its synthetic parent is killed.
         assert measured["bwrap_gone"]["gone"] is True, (mode, measured["bwrap_gone"])
         assert isinstance(measured["leader_gone"].get("gone"), bool), (mode, measured)
+        assert measured["cleanup"]["complete"] is True, (mode, measured["cleanup"])
+        assert measured["cleanup"]["survivors_after"] == {}, (mode, measured["cleanup"])
 
     # The PID-namespace case gives the leader and its subtree an init whose
     # death ends them. The plain case only promises the death of bwrap.
@@ -1072,10 +1126,231 @@ def test_the_workload_dies_with_its_supervisor() -> None:
     assert "descendant_gone" in plain and isinstance(plain["descendant_gone"].get("gone"), bool), (
         plain
     )
-    # The bwrap death contract still holds in plain mode (checked above).
-    # Descendant may survive reparenting; if it survived, it was observed.
+    # The bwrap death contract still holds in plain mode (checked above). A
+    # descendant may survive the parent chain before the harness cleanup; that
+    # is the measured limitation and is not evidence about cgroup lifecycle.
     if plain["descendant_gone"]["gone"] is False:
         assert str(plain["descendant_ready"]["pid"]) in (plain.get("after") or {}), plain
+
+
+def test_the_four_result_states_have_one_serialized_contract() -> None:
+    records = {
+        state: results.Result(state, "reason", {"value": 1}).record()
+        for state in results.ALL_STATES
+    }
+    payload = json.dumps(records, sort_keys=True)
+    decoded = json.loads(payload)
+    assert set(decoded) == {"supported", "unsupported", "failed", "not-tested"}
+    assert results.exit_code_for(decoded["supported"]) == 0
+    assert results.exit_code_for(decoded["failed"]) == 1
+    assert results.exit_code_for(decoded["unsupported"]) == 3
+    assert results.exit_code_for(decoded["not-tested"]) == 3
+
+
+def test_the_ipc_control_segment_never_reuses_or_removes_a_sentinel() -> None:
+    keys = scenarios._host_control_keys()[:2]
+    sentinel_id = linux.shmget(keys[0], 4096, linux.IPC_CREAT | linux.IPC_EXCL | 0o600)
+    control: dict | None = None
+    try:
+        control = scenarios._create_host_control_segment(keys)
+        assert control["key"] != keys[0], control
+        assert linux.shmget(keys[0], 0, 0) == sentinel_id
+        assert scenarios._remove_owned_host_control_segment(control) == ""
+        assert linux.shmget(keys[0], 0, 0) == sentinel_id
+        with pytest.raises(OSError) as missing:
+            linux.shmget(int(control["key"]), 0, 0)
+        assert missing.value.errno == errno.ENOENT
+    finally:
+        if control is not None:
+            with contextlib.suppress(OSError):
+                linux.shm_remove(int(control["id"]))
+        with contextlib.suppress(OSError):
+            linux.shm_remove(sentinel_id)
+
+
+@pytest.mark.parametrize("failure_point", ["run", "profile-record"])
+def test_ipc_cleanup_owns_only_its_segment_on_failure(
+    monkeypatch: pytest.MonkeyPatch, failure_point: str
+) -> None:
+    keys = scenarios._host_control_keys()[:2]
+    sentinel_id = linux.shmget(keys[0], 4096, linux.IPC_CREAT | linux.IPC_EXCL | 0o600)
+    monkeypatch.setattr(scenarios, "_host_control_keys", lambda: keys)
+    monkeypatch.setattr(scenarios, "_profile", lambda *names: layers.Profile(layers=tuple(names)))
+
+    def fail(*_args, **_kwargs):
+        raise RuntimeError(failure_point)
+
+    if failure_point == "run":
+        monkeypatch.setattr(scenarios, "_run", fail)
+    else:
+        monkeypatch.setattr(
+            scenarios,
+            "_run",
+            lambda *args, **kwargs: {"setup": {}, "ns": {}, "host_ns": {}},
+        )
+        monkeypatch.setattr(scenarios, "_profile_record", fail)
+    try:
+        with pytest.raises(RuntimeError, match=failure_point):
+            scenarios.scenario_ipc()
+        assert linux.shmget(keys[0], 0, 0) == sentinel_id
+        with pytest.raises(OSError) as missing:
+            linux.shmget(keys[1], 0, 0)
+        assert missing.value.errno == errno.ENOENT
+    finally:
+        with contextlib.suppress(OSError):
+            linux.shm_remove(sentinel_id)
+
+
+def _fake_pidfd(monkeypatch: pytest.MonkeyPatch):
+    read_fd, write_fd = os.pipe()
+    monkeypatch.setattr(process_identity.os, "pidfd_open", lambda _pid: read_fd, raising=False)
+    return read_fd, write_fd
+
+
+def test_verified_pidfd_signals_the_matching_identity(monkeypatch) -> None:
+    _read_fd, write_fd = _fake_pidfd(monkeypatch)
+    identity = {"pid": 4242, "starttime": "17"}
+    monkeypatch.setattr(process_identity, "snapshot", lambda _pid: {**identity, "present": True})
+    calls = []
+    monkeypatch.setattr(
+        process_identity.signal,
+        "pidfd_send_signal",
+        lambda fd, signum: calls.append((fd, signum)),
+    )
+    try:
+        answer = process_identity.signal_verified(identity, 15)
+    finally:
+        os.close(write_fd)
+    assert answer["sent"] is True, answer
+    assert calls and calls[0][1] == 15, calls
+
+
+def test_pidfd_open_failure_has_no_kill_fallback(monkeypatch) -> None:
+    def refuse(_pid: int):
+        raise ProcessLookupError(errno.ESRCH, os.strerror(errno.ESRCH))
+
+    monkeypatch.setattr(process_identity.os, "pidfd_open", refuse, raising=False)
+    monkeypatch.setattr(
+        process_identity.signal,
+        "pidfd_send_signal",
+        lambda *_args: pytest.fail("signal must not be sent after pidfd_open failed"),
+    )
+    answer = process_identity.signal_verified({"pid": 4242, "starttime": "17"}, 9)
+    assert answer["sent"] is False, answer
+    assert answer["errno"] == errno.ESRCH, answer
+
+
+def test_reused_pid_is_rejected_after_pidfd_open(monkeypatch) -> None:
+    _read_fd, write_fd = _fake_pidfd(monkeypatch)
+    identity = {"pid": 4242, "starttime": "17"}
+    monkeypatch.setattr(
+        process_identity,
+        "snapshot",
+        lambda _pid: {"pid": 4242, "starttime": "99", "present": True, "state": "S"},
+    )
+    monkeypatch.setattr(
+        process_identity.signal,
+        "pidfd_send_signal",
+        lambda *_args: pytest.fail("a reused pid must not receive the signal"),
+    )
+    try:
+        answer = process_identity.signal_verified(identity, 9)
+    finally:
+        os.close(write_fd)
+    assert answer["sent"] is False, answer
+    assert "identity changed" in answer["reason"], answer
+
+
+def test_pidfd_send_error_is_preserved(monkeypatch) -> None:
+    _read_fd, write_fd = _fake_pidfd(monkeypatch)
+    identity = {"pid": 4242, "starttime": "17"}
+    monkeypatch.setattr(process_identity, "snapshot", lambda _pid: {**identity, "present": True})
+
+    def refuse(_fd: int, _signum: int):
+        raise OSError(errno.EPERM, os.strerror(errno.EPERM))
+
+    monkeypatch.setattr(process_identity.signal, "pidfd_send_signal", refuse)
+    try:
+        answer = process_identity.signal_verified(identity, 9)
+    finally:
+        os.close(write_fd)
+    assert answer["sent"] is False, answer
+    assert answer["errno"] == errno.EPERM, answer
+
+
+def test_seccomp_control_classifies_the_same_syscall(monkeypatch) -> None:
+    monkeypatch.setattr(runner_module.os, "getpgid", lambda _pid: 77)
+    allowed = runner_module._probe_getpgid()
+    assert allowed["succeeded"] is True, allowed
+    assert allowed["allowed"] is True, allowed
+
+    def denied(_pid: int):
+        raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+
+    monkeypatch.setattr(runner_module.os, "getpgid", denied)
+    blocked = runner_module._probe_getpgid()
+    assert blocked["succeeded"] is False, blocked
+    assert blocked["denied"] is True, blocked
+    assert blocked["errno"] == errno.EPERM, blocked
+    assert blocked["conclusive"] is True, blocked
+
+    def unexpected(_pid: int):
+        raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+    monkeypatch.setattr(runner_module.os, "getpgid", unexpected)
+    broken = runner_module._probe_getpgid()
+    assert broken["denied"] is False, broken
+    assert broken["conclusive"] is False, broken
+
+
+def test_harness_cleanup_uses_verified_owned_processes() -> None:
+    token = f"poc-cleanup-test-{os.getpid()}-{time.monotonic_ns()}"
+    environment = os.environ.copy()
+    environment["POC_NS_RUN_TOKEN"] = token
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env=environment,
+        start_new_session=True,
+    )
+    try:
+        before, after = _cleanup_session(child.pid, token)
+        assert [item["pid"] for item in before] == [child.pid], before
+        assert after == [], after
+        assert child.wait(timeout=10) == -9
+    finally:
+        if child.poll() is None:
+            process_identity.signal_verified(process_identity.snapshot(child.pid), 9)
+            child.wait(timeout=10)
+
+
+def test_integration_fd_allowlist_rejects_unknown_handles() -> None:
+    import integration
+
+    inherited = "socket:[1234]"
+    assert (
+        integration._fd_problems(
+            {"0": "/dev/null", "1": "/dev/null", "2": "/dev/null"},
+            {"0", "1", "2"},
+            inherited,
+        )
+        == []
+    )
+    problems = integration._fd_problems(
+        {
+            "0": "/dev/null",
+            "1": "/dev/null",
+            "2": "/dev/null",
+            "3": "/some/host/file",
+            "4": inherited,
+        },
+        {"0", "1", "2"},
+        inherited,
+    )
+    assert any("unexpected inherited descriptor" in item for item in problems), problems
+    assert any("socket leaked" in item for item in problems), problems
 
 
 # --- Target privilege model --------------------------------------------------

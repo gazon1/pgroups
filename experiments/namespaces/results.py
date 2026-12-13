@@ -76,6 +76,15 @@ def is_required() -> bool:
     return value.lower() in {"1", "true", "yes", "required"}
 
 
+def is_parity_required() -> bool:
+    """Whether consumer parity specifically must not become a silent skip."""
+
+    import os
+
+    value = os.environ.get("NAMESPACE_PARITY_REQUIRED", "")
+    return value.lower() in {"1", "true", "yes", "required"} or is_required()
+
+
 # The exit-code contract shared by every scenario entry point (scenarios.py,
 # integration.py, parity via scenarios): 0 = supported/measured, 1 = failed,
 # 3 = unsupported or not-tested (the measurement did not happen). A required
@@ -97,7 +106,7 @@ def exit_code_for(record: dict[str, Any]) -> int:
     return EXIT_FAILED
 
 
-def missing_prerequisite(reason: str, **evidence: Any) -> Result:
+def missing_prerequisite(reason: str, *, required: bool | None = None, **evidence: Any) -> Result:
     """A prerequisite that is absent.
 
     In required mode the measurement was owed, so this is `failed`; locally
@@ -106,4 +115,5 @@ def missing_prerequisite(reason: str, **evidence: Any) -> Result:
     one.
     """
 
-    return Result(FAILED if is_required() else NOT_TESTED, reason, evidence)
+    owed = is_required() if required is None else required
+    return Result(FAILED if owed else NOT_TESTED, reason, evidence)

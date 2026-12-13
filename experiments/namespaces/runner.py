@@ -21,15 +21,16 @@ import ctypes
 import errno
 import json
 import os
+import signal
 import socket
 import sys
-import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import layers
 import linux
+import process_identity
 
 
 def _status() -> dict[str, str]:
@@ -331,17 +332,17 @@ def _setup_inherited_connection(fd: int, address: list) -> dict:
         os.close(fd)
         return {**result, "inherited_usable": False, "errno": exc.errno, "error": exc.strerror}
     try:
+        sock.settimeout(10)
         try:
             sock.sendall(b"x")
             result["inherited_send"] = "ok"
-            sock.settimeout(2)
             result["inherited_echo"] = sock.recv(1).decode(errors="replace")
         except OSError as exc:
             result["inherited_send"] = f"refused {exc.errno}: {exc.strerror}"
         # A NEW connection to the same host-side listener, from this namespace.
         fresh = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
-            fresh.settimeout(2)
+            fresh.settimeout(10)
             fresh.connect(tuple(address))
             result["new_connection"] = "connected"
         except OSError as exc:
@@ -444,9 +445,11 @@ def _pid_child(proc_target: str, linger: bool = False) -> dict:
                 os.dup2(devnull, fd)
             if devnull > 2:
                 os.close(devnull)
-            # The workload waits to be stopped by the host, and it does not
-            # wait for ever: a stop that never comes ends here.
-            time.sleep(30)
+            # The host signals this exact process through a pidfd.  Waiting for
+            # that explicit stop is the control protocol; no timeout fallback
+            # is allowed to keep a leaked workload alive after its harness.
+            while True:
+                signal.pause()
         os._exit(0)
     os.close(write_fd)
     chunks = []
@@ -483,19 +486,11 @@ def _host_identity(pid: int) -> dict:
         return {"pid": pid, "error": str(exc)}
 
 
-def _probe_syscall() -> dict:
-    """Try the syscall the deny filter blocks, and say exactly what happened.
-
-    The syscall is `unshare(CLONE_NEWUSER)`, and it is chosen because it
-    SUCCEEDS on this host when it is permitted: a probe that can only fail
-    for a reason of its own (a mount to a path that does not exist) cannot
-    tell "allowed" from "denied by something else".  Here a permitted call
-    returns 0, a seccomp-denied one raises EPERM, and any other errno is an
-    inconclusive measurement - not a success.
-    """
+def _probe_getpgid() -> dict:
+    """Call the same always-available syscall in control and filtered runs."""
 
     try:
-        os.unshare(os.CLONE_NEWUSER)
+        process_group = os.getpgid(0)
     except OSError as exc:
         return {
             "succeeded": False,
@@ -505,59 +500,14 @@ def _probe_syscall() -> dict:
             "denied": exc.errno == errno.EPERM,
             "conclusive": exc.errno == errno.EPERM,
         }
-    return {"succeeded": True, "errno": None, "allowed": True, "denied": False, "conclusive": True}
-
-
-def _probe_in_child() -> dict:
-    """Run the probe in a CHILD, so its namespace never reaches this process.
-
-    The probe really creates a user namespace when it succeeds, and a
-    namespace cannot be undone: run in the runner it would change the
-    runner's own namespaces (and make the inode comparison of the layers
-    read a namespace nobody asked for).  A child inherits the seccomp filter
-    across the fork, so a filtered probe is the same filter, measured where
-    it may be measured.
-    """
-
-    read_fd, write_fd = os.pipe()
-    try:
-        pid = os.fork()
-    except OSError as exc:
-        # The filter denied the FORK itself - a real answer about the filter,
-        # not a crash of the measurement: the probe could not be run because
-        # the filter forbids running anything.
-        os.close(read_fd)
-        os.close(write_fd)
-        return {
-            "succeeded": False,
-            "errno": exc.errno,
-            "error": exc.strerror,
-            "fork_denied": True,
-            "conclusive": False,
-        }
-    if pid == 0:  # pragma: no cover - the child never returns
-        os.close(read_fd)
-        try:
-            answer = _probe_syscall()
-        finally:
-            os.write(write_fd, json.dumps(answer).encode())
-            os.close(write_fd)
-            os._exit(0)
-    os.close(write_fd)
-    chunks = []
-    while True:
-        chunk = os.read(read_fd, 4096)
-        if not chunk:
-            break
-        chunks.append(chunk)
-    os.close(read_fd)
-    reaped = layers.reap_status(pid, timeout=5)
-    if reaped["state"] == "TIMED OUT":
-        return {"error": "the syscall probe child did not exit after its report"}
-    try:
-        return json.loads(b"".join(chunks))
-    except ValueError:
-        return {"error": b"".join(chunks).decode(errors="replace")}
+    return {
+        "succeeded": True,
+        "errno": None,
+        "process_group": process_group,
+        "allowed": True,
+        "denied": False,
+        "conclusive": True,
+    }
 
 
 def _workflow() -> dict:
@@ -593,11 +543,9 @@ def _workflow() -> dict:
         steps["fork"] = "ok"
         steps["exec_in_child"] = os.read(read_fd, 16).decode() or "?"
         os.close(read_fd)
-        try:
-            os.kill(pid, signal.SIGTERM)
-            steps["signal"] = "ok"
-        except OSError as exc:
-            steps["signal"] = f"refused {exc.errno}: {exc.strerror}"
+        child_identity = process_identity.snapshot(pid)
+        signalled = process_identity.signal_verified(child_identity, signal.SIGTERM)
+        steps["signal"] = "ok" if signalled.get("sent") else signalled.get("reason", "refused")
         reaped = layers.reap_status(pid, timeout=5)
         steps["wait"] = reaped["state"]
         steps["child_exit"] = reaped.get("exit_code", reaped.get("signal"))
@@ -616,11 +564,10 @@ def _workflow() -> dict:
 
 
 def _seccomp(profile: str) -> dict:
-    # The CONTROL is the same syscall with NO filter: it must really succeed,
-    # or "the deny filter blocked it" would be a claim about a call that
-    # fails anyway.  The probe then runs again in a child that INHERITED the
-    # filter, so the filter is what changed between the two answers.
-    control = _probe_in_child()
+    # The CONTROL is the same syscall with NO filter.  getpgid(0) needs no
+    # namespace permission, so this comparison remains valid on a host that
+    # refuses CLONE_NEWUSER.
+    control = _probe_getpgid()
     # libseccomp is the one supported mechanism. There is no fallback to a
     # hand-built BPF program: a filter this path cannot build is reported
     # as not installed, and the caller fails closed (I6).
@@ -637,7 +584,7 @@ def _seccomp(profile: str) -> dict:
             "error": result.get("error", "seccomp install failed"),
             "control": control,
         }
-    probe = _probe_in_child()
+    probe = _probe_getpgid()
     return {
         "installed": True,
         "profile": profile,

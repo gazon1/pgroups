@@ -88,6 +88,7 @@ def sethostname(name: str) -> None:
 
 
 IPC_CREAT = 0o1000
+IPC_EXCL = 0o2000
 IPC_RMID = 0
 
 
@@ -182,7 +183,7 @@ def loopback_probe() -> dict:
         address = server.getsockname()
         client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
-            client.settimeout(2)
+            client.settimeout(10)
             client.connect(address)
             return {"connected": True, "address": list(address)}
         except OSError as exc:

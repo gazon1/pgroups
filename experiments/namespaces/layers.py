@@ -39,9 +39,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+import process_identity
 import seccomp as seccomp_module
 
-ENTER_ORDER = ("user", "mount", "pid", "net", "ipc", "uts")
 LayerName = Literal["user", "mount", "pid", "net", "ipc", "uts"]
 """The order the layers are entered in.
 
@@ -50,24 +50,6 @@ gives the process the capability to create the others.  The PID namespace
 is entered before the fork that runs the workload, because a PID namespace
 applies to the CHILDREN of the process that unshared it.
 """
-
-CLONE = {
-    "user": os.CLONE_NEWUSER,
-    "mount": os.CLONE_NEWNS,
-    "pid": os.CLONE_NEWPID,
-    "net": os.CLONE_NEWNET,
-    "ipc": os.CLONE_NEWIPC,
-    "uts": os.CLONE_NEWUTS,
-}
-
-NS_FILE = {
-    "user": "user",
-    "mount": "mnt",
-    "pid": "pid",
-    "net": "net",
-    "ipc": "ipc",
-    "uts": "uts",
-}
 
 
 class LayerUnavailable(Exception):
@@ -82,17 +64,17 @@ class LayerBroken(Exception):
     """The layer was entered and cannot be used."""
 
 
-class ProbeCrashed(Exception):
-    """The probe child died without saying what it measured."""
-
-
 # Host detection, namespace inode reading and capability probes live in
 # host.py; they are re-exported here because every consumer of this
 # experiment (scenarios, runner, tests) reaches them through `layers`.
 from host import (  # noqa: E402
+    CLONE,
+    ENTER_ORDER,
+    NS_FILE,
     PR_SET_NO_NEW_PRIVS,
     Answer,
     Host,
+    ProbeCrashed,
     _subid,
     detect,
     inode,
@@ -103,10 +85,14 @@ from host import (  # noqa: E402
 )
 
 __all__ = [
+    "CLONE",
+    "ENTER_ORDER",
+    "NS_FILE",
     "PR_SET_NO_NEW_PRIVS",
     "Answer",
     "Host",
     "LayerName",
+    "ProbeCrashed",
     "_subid",
     "detect",
     "inode",
@@ -412,8 +398,9 @@ def reap_status(pid: int, timeout: float = 10.0) -> dict:
             break
         time.sleep(0.01)
     with contextlib.suppress(OSError):
-        os.kill(pid, 9)
-        killed = True
+        identity = process_identity.snapshot(pid)
+        outcome = process_identity.signal_verified(identity, 9)
+        killed = bool(outcome.get("sent"))
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
         try:

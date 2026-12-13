@@ -67,7 +67,7 @@ PROFILES: dict[str, Profile] = {
     # Allow everything (mechanism probe / usability baseline).
     "allow": Profile("allow", SCMP_ACT_ALLOW, ()),
     # Deny selected syscalls with EPERM; allow the rest.
-    "deny": Profile("deny", SCMP_ACT_ALLOW, ("mount", "umount2", "unshare", "setns")),
+    "deny": Profile("deny", SCMP_ACT_ALLOW, ("getpgid", "mount", "umount2", "unshare", "setns")),
     # Deny fork/clone family so workflow probe can prove breakage.
     "deny-fork": Profile("deny-fork", SCMP_ACT_ALLOW, ("clone", "clone3", "fork", "vfork")),
     # A requested rule that libseccomp cannot resolve must fail the compile;

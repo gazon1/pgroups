@@ -7,7 +7,6 @@ platform claims.
 
 from __future__ import annotations
 
-import contextlib
 import ctypes
 import errno
 import json
@@ -19,6 +18,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+import process_identity
 from results import FAILED, NOT_TESTED, SUPPORTED, UNSUPPORTED
 
 ENTER_ORDER = ("user", "mount", "pid", "net", "ipc", "uts")
@@ -52,10 +52,6 @@ CONFIRMED_REFUSAL_ERRNOS = {
     errno.EINVAL,
     errno.ENOSYS,
 }
-
-
-class LayerUnavailable(Exception):
-    """The host will not give this layer, and the reason is the message."""
 
 
 class ProbeCrashed(Exception):
@@ -184,15 +180,13 @@ def _probe(action) -> tuple[int | None, int | None]:
         chunks.append(chunk)
     os.close(read_fd)
     if timed_out:
-        with contextlib.suppress(ProcessLookupError):
-            os.kill(pid, 9)
+        process_identity.signal_verified(process_identity.snapshot(pid), 9)
         if _waitpid_bounded(pid) is None:
             raise ProbeCrashed(f"the probe child {pid} was not reaped after the timeout")
         raise ProbeCrashed("the probe child did not finish within 10s")
     status = _waitpid_bounded(pid)
     if status is None:
-        with contextlib.suppress(ProcessLookupError):
-            os.kill(pid, 9)
+        process_identity.signal_verified(process_identity.snapshot(pid), 9)
         if _waitpid_bounded(pid) is None:
             raise ProbeCrashed(f"the probe child {pid} was not reaped after EOF")
         raise ProbeCrashed("the probe child held its pipe open past the deadline")

@@ -8,8 +8,8 @@ Environment:
   AGENT_ISOLATION_REPO  Path to an agent-isolation checkout. Required in
                         required CI mode. In local mode, absence yields
                         a not-tested result.
-  NAMESPACE_EXPERIMENT_REQUIRED=1  Missing consumer / import / timeout are
-                        failures instead of not-tested.
+  NAMESPACE_PARITY_REQUIRED=1  Missing consumer, wrong ref, missing
+                        Bubblewrap or failed measurement is a failure.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from results import Result, failed, missing_prerequisite, unsupported
+from results import Result, failed, is_parity_required, missing_prerequisite, unsupported
 
 # The consumer ref this experiment pins. It is the same ref the repository's
 # compatibility matrix measures against (docs/compatibility-matrix.md), so
@@ -57,7 +57,8 @@ def _consumer_repo() -> tuple[Path | None, Result | None]:
             )
         return repo, None
     return None, missing_prerequisite(
-        "agent-isolation consumer was not provided; set AGENT_ISOLATION_REPO to measure parity"
+        "agent-isolation consumer was not provided; set AGENT_ISOLATION_REPO to measure parity",
+        required=is_parity_required(),
     )
 
 
@@ -77,7 +78,7 @@ def _git_head(repo: Path) -> str | None:
 
 
 def _real_argv(
-    repo: Path, dev_home: Path, tree: Path, agent_home: Path
+    repo: Path, dev_home: Path, tree: Path, agent_home: Path, read_only: Path
 ) -> tuple[dict[str, Any] | None, Result | None]:
     script = (
         "import json\n"
@@ -90,8 +91,9 @@ def _real_argv(
         f"dev_home = Path({str(dev_home)!r})\n"
         f"tree = Path({str(tree)!r})\n"
         f"agent_home = Path({str(agent_home)!r})\n"
+        f"read_only = Path({str(read_only)!r})\n"
         "cfg = Config(dev_name='poc-dev', dev_home=dev_home)\n"
-        "plan = ExecutionPlan(read_write_paths=(tree,))\n"
+        "plan = ExecutionPlan(read_write_paths=(tree,), read_only_paths=(read_only,))\n"
         "argv = namespace_argv(cfg, plan, agent_home, {}, cwd=tree)\n"
         "print(json.dumps({'mechanism': MECHANISM, 'bwrap': BWRAP, "
         "'reason': unavailable_reason(), 'argv': argv}))\n"
@@ -143,6 +145,7 @@ def _real_argv(
     if not isinstance(bwrap, str) or not os.access(bwrap, os.X_OK):
         return None, missing_prerequisite(
             f"agent-isolation Bubblewrap binary is not executable: {bwrap!r}",
+            required=is_parity_required(),
             repo=str(repo),
             bwrap=bwrap,
         )
@@ -164,6 +167,21 @@ _PROBE = r"""
 import errno, json, os
 
 result = {}
+result["fds"] = {}
+for name in os.listdir("/proc/self/fd"):
+    try:
+        target = os.readlink(f"/proc/self/fd/{name}")
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            continue
+        result["fds"][name] = {"error": str(exc), "errno": exc.errno}
+        continue
+    if target.startswith("/proc/") and target.endswith("/fd"):
+        continue
+    result["fds"][name] = target
+result["unexpected_fds"] = {
+    name: target for name, target in result["fds"].items() if name not in {"0", "1", "2"}
+}
 # 1. Visibility: a baseline path is there, and /root (never named) is not.
 result["usr_present"] = os.path.isdir("/usr")
 result["root_visible"] = os.path.exists("/root")
@@ -178,21 +196,52 @@ else:
     os.unlink("/usr/.poc-parity-write")
 # 3. The developer's home is a tmpfs, while the declared project tree is
 #    bound later from its original path by the real consumer argv.
-result["home_is_tmpfs"] = os.path.ismount(HOME)
+result["home_is_tmpfs"] = os.path.ismount(__DEV_HOME__)
 try:
-    result["project_file"] = open(SECRET).read()
+    open(__DEV_SECRET__, encoding="utf-8").read()
+except OSError as exc:
+    result["dev_home_secret_errno"] = exc.errno
+else:
+    result["dev_home_secret_errno"] = None
+try:
+    result["project_file"] = open(__PROJECT_SECRET__, encoding="utf-8").read()
 except OSError as exc:
     result["project_file"] = f"refused {exc.errno}: {exc.strerror}"
+try:
+    with open(os.path.join(__PROJECT_TREE__, "parity-write"), "w") as handle:
+        handle.write("writable")
+except OSError as exc:
+    result["project_write_errno"] = exc.errno
+else:
+    result["project_write_errno"] = None
+    os.unlink(os.path.join(__PROJECT_TREE__, "parity-write"))
+try:
+    result["readonly_file"] = open(__READONLY_SECRET__, encoding="utf-8").read()
+except OSError as exc:
+    result["readonly_read_errno"] = exc.errno
+else:
+    result["readonly_read_errno"] = None
+try:
+    with open(os.path.join(__READONLY_TREE__, "parity-write"), "w") as handle:
+        handle.write("must-fail")
+except OSError as exc:
+    result["readonly_write_errno"] = exc.errno
+else:
+    result["readonly_write_errno"] = None
+    os.unlink(os.path.join(__READONLY_TREE__, "parity-write"))
 # 4. Symlink resolution inside the sandbox.
 os.symlink("usr", "/poc-link") if not os.path.lexists("/poc-link") else None
 result["link_reads_as"] = os.readlink("/poc-link")
 result["link_resolves"] = os.path.realpath("/poc-link")
 # 5. Propagation of the sandbox's root.
 rows = [line.split() for line in open("/proc/self/mountinfo")]
-root = [row for row in rows if row[4] == "/"][0]
-optional = root[6:root.index("-")]
-result["root_propagation"] = [f for f in optional
-                              if f.split(":")[0] in ("shared", "master", "propagate_from")]
+roots = [row for row in rows if row[4] == "/"]
+result["root_propagation"] = [
+    field
+    for root in roots
+    for field in root[6:root.index("-")]
+    if field.split(":")[0] in ("shared", "master", "propagate_from")
+]
 # 6. Namespaces agent-isolation does not unshare keep the host's inode.
 result["ns"] = {}
 for name in ("user", "mnt", "pid", "net", "ipc", "uts", "cgroup"):
@@ -260,9 +309,13 @@ def _measure_scratch(repo: Path, scratch: Path) -> dict[str, Any]:
     dev_home = scratch / "dev-home"
     tree = scratch / "project"
     agent_home = scratch / "agent-home"
+    read_only = scratch / "readonly"
     tree.mkdir()
     agent_home.mkdir()
     dev_home.mkdir()
+    read_only.mkdir()
+    (dev_home / "secret").write_text("hidden developer home")
+    (read_only / "secret").write_text("read-only resource")
     try:
         done = subprocess.run(
             ["git", "-C", str(tree), "init", "-q"],
@@ -282,7 +335,7 @@ def _measure_scratch(repo: Path, scratch: Path) -> dict[str, Any]:
     secret = tree / "secret"
     secret.write_text("the real file")
 
-    contract, contract_result = _real_argv(repo, dev_home, tree, agent_home)
+    contract, contract_result = _real_argv(repo, dev_home, tree, agent_home, read_only)
     if contract_result is not None:
         return _record_from_result(contract_result, repo=str(repo))
     assert contract is not None
@@ -293,6 +346,7 @@ def _measure_scratch(repo: Path, scratch: Path) -> dict[str, Any]:
         return _record_from_result(
             missing_prerequisite(
                 "no Python interpreter is visible in the consumer runtime baseline",
+                required=is_parity_required(),
                 repo=str(repo),
             )
         )
@@ -304,7 +358,12 @@ def _measure_scratch(repo: Path, scratch: Path) -> dict[str, Any]:
         python,
         "-I",
         "-c",
-        _PROBE.replace("HOME", repr(str(dev_home))).replace("SECRET", repr(str(secret))),
+        _PROBE.replace("__DEV_HOME__", repr(str(dev_home)))
+        .replace("__DEV_SECRET__", repr(str(dev_home / "secret")))
+        .replace("__PROJECT_TREE__", repr(str(tree)))
+        .replace("__PROJECT_SECRET__", repr(str(secret)))
+        .replace("__READONLY_TREE__", repr(str(read_only)))
+        .replace("__READONLY_SECRET__", repr(str(read_only / "secret"))),
     ]
     try:
         done = subprocess.run(argv, capture_output=True, text=True, timeout=60)
