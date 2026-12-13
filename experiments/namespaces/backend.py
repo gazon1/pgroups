@@ -17,12 +17,10 @@ import json
 import os
 import shutil
 import subprocess
-from dataclasses import dataclass, field
-from pathlib import Path
+from dataclasses import dataclass
 from typing import Any
 
-from results import Result, failed, not_tested, supported, unsupported
-
+from results import failed, not_tested, supported
 
 NAMESPACE_FLAGS = {
     "user": "--unshare-user",
@@ -118,7 +116,9 @@ def _read_ns(prefix: str = "/proc/self/ns") -> dict[str, str | dict[str, Any]]:
     return out
 
 
-def observe_effective_capabilities(host_ns: dict[str, Any], sandbox_ns: dict[str, Any]) -> dict[str, Any]:
+def observe_effective_capabilities(
+    host_ns: dict[str, Any], sandbox_ns: dict[str, Any]
+) -> dict[str, Any]:
     """Compare namespace inodes. Never treats unreadable values as unchanged."""
 
     def inode(value: Any) -> str | None:
@@ -156,7 +156,7 @@ def run_probe(
 
     bwrap = bwrap_path()
     if not bwrap:
-        return unsupported("bwrap is not installed").record()
+        return not_tested("bwrap is not installed").record()
 
     host_ns = _read_ns()
     if "_error" in host_ns:
@@ -189,7 +189,7 @@ def run_probe(
 
     try:
         payload = json.loads(done.stdout.strip().splitlines()[-1])
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         record.update(failed(f"bwrap probe output was not JSON: {exc}").record())
         return record
 
@@ -216,14 +216,26 @@ def run_probe(
     }
 
     if caps["unknown"]:
-        record.update(failed("namespace comparison had unreadable values", unknown=caps["unknown"]).record())
+        record.update(
+            failed("namespace comparison had unreadable values", unknown=caps["unknown"]).record()
+        )
         return record
     if missing_requested:
-        record.update(failed("requested namespaces were not effective", missing_requested=missing_requested).record())
+        record.update(
+            failed(
+                "requested namespaces were not effective", missing_requested=missing_requested
+            ).record()
+        )
         return record
     if undeclared:
-        record.update(failed("backend created undeclared namespaces", undeclared_effective=undeclared).record())
+        record.update(
+            failed(
+                "backend created undeclared namespaces", undeclared_effective=undeclared
+            ).record()
+        )
         return record
 
-    record.update(supported("bwrap probe completed; requested/effective capabilities observed").record())
+    record.update(
+        supported("bwrap probe completed; requested/effective capabilities observed").record()
+    )
     return record

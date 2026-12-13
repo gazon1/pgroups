@@ -1,16 +1,18 @@
 """Unified result states for the namespace/security experiment.
 
-Every probe, scenario and integration check ends in one of four states.
-The states are not booleans: "the host cannot do it" is not "it worked",
-and "we could not tell" is not "it failed".
+This module is the ONE place that classifies outcomes (I8). The states are
+not booleans: "the host cannot do it" is not "it worked", and "we could not
+tell" is not "it failed".
 
-    supported   - measured and the mechanism works for this scenario
-    unsupported - the host/backend does not provide it
-    failed      - it was provided/required and did not work, or the
-                  measurement itself broke
-    not-tested  - the scenario did not run / was not measured
+    supported   - measured and the public contract held
+    unsupported - a CONFIRMED platform/backend refusal (a kernel errno, a
+                  missing kernel feature) - never a crashed measurement
+    failed      - the measurement broke, or the contract was violated
+    not-tested  - the measurement did not happen (a prerequisite is absent)
 
-``not-tested`` is never a success. A required CI check must not return it.
+``not-tested`` and ``unsupported`` are never successes. In required mode a
+missing prerequisite is `failed` (see `missing_prerequisite`), and a
+required check that ends unmeasured must exit non-zero (`exit_code_for`).
 """
 
 from __future__ import annotations
@@ -72,3 +74,36 @@ def is_required() -> bool:
 
     value = os.environ.get("NAMESPACE_EXPERIMENT_REQUIRED", "")
     return value.lower() in {"1", "true", "yes", "required"}
+
+
+# The exit-code contract shared by every scenario entry point (scenarios.py,
+# integration.py, parity via scenarios): 0 = supported/measured, 1 = failed,
+# 3 = unsupported or not-tested (the measurement did not happen). A required
+# run must treat 3 as an error; a local run may skip only on `unsupported`,
+# never on `not-tested` silently read as success.
+EXIT_OK = 0
+EXIT_FAILED = 1
+EXIT_NOT_MEASURED = 3
+
+
+def exit_code_for(record: dict[str, Any]) -> int:
+    """The process exit code for a result record. The one mapping, everywhere."""
+
+    state = record.get("state")
+    if state == SUPPORTED:
+        return EXIT_OK
+    if state in (UNSUPPORTED, NOT_TESTED):
+        return EXIT_NOT_MEASURED
+    return EXIT_FAILED
+
+
+def missing_prerequisite(reason: str, **evidence: Any) -> Result:
+    """A prerequisite that is absent.
+
+    In required mode the measurement was owed, so this is `failed`; locally
+    it is `not-tested`. It is never `unsupported`: unsupported is reserved
+    for a confirmed platform refusal, and a missing checkout/binary is not
+    one.
+    """
+
+    return Result(FAILED if is_required() else NOT_TESTED, reason, evidence)

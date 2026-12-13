@@ -17,7 +17,7 @@ The runner is not part of `process-kit` and imports nothing of it.
 
 from __future__ import annotations
 
-import contextlib
+import ctypes
 import errno
 import json
 import os
@@ -29,6 +29,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import layers
+import linux
 
 
 def _status() -> dict[str, str]:
@@ -60,10 +61,18 @@ def _status() -> dict[str, str]:
 
 
 def _identity() -> dict:
+    def mapping(path: str) -> list[str]:
+        try:
+            return [" ".join(line.split()) for line in Path(path).read_text().splitlines()]
+        except OSError as exc:
+            return [f"<unreadable: {exc}>"]
+
     return {
         "uid": [*os.getresuid(), os.stat("/proc/self").st_uid],
         "gid": [*os.getresgid(), os.stat("/proc/self").st_gid],
         "groups": os.getgroups(),
+        "uid_map": mapping("/proc/self/uid_map"),
+        "gid_map": mapping("/proc/self/gid_map"),
     }
 
 
@@ -130,12 +139,12 @@ def _setup_mount_private() -> dict:
     minimal propagation to be proven and not assumed.
     """
 
-    before = [row for row in layers.mountinfo() if row["mount_point"] == "/"]
+    before = [row for row in linux.mountinfo() if row["mount_point"] == "/"]
     try:
-        layers.make_root_private()
+        linux.make_root_private()
     except OSError as exc:
         return {"ok": False, "errno": exc.errno, "error": exc.strerror, "before": before}
-    after = [row for row in layers.mountinfo() if row["mount_point"] == "/"]
+    after = [row for row in linux.mountinfo() if row["mount_point"] == "/"]
     return {"ok": True, "before": before, "after": after}
 
 
@@ -149,7 +158,7 @@ def _setup_mount_proc(target: str) -> dict:
 
     Path(target).mkdir(parents=True, exist_ok=True)
     try:
-        layers.mount("proc", target, "proc", 0)
+        linux.mount("proc", target, "proc", 0)
     except OSError as exc:
         return {"ok": False, "errno": exc.errno, "error": exc.strerror}
     try:
@@ -172,14 +181,14 @@ def _setup_bind(source: str, target: str, readonly: bool) -> dict:
     Path(target).mkdir(parents=True, exist_ok=True)
     result: dict = {"readonly_requested": readonly}
     try:
-        layers.mount(source, target, None, layers.MS_BIND)
+        linux.mount(source, target, None, linux.MS_BIND)
         result["bind"] = "ok"
     except OSError as exc:
         result.update({"bind": "refused", "bind_errno": exc.errno, "bind_error": exc.strerror})
         return result
     if readonly:
         try:
-            layers.mount(None, target, None, layers.MS_BIND | layers.MS_REMOUNT | layers.MS_RDONLY)
+            linux.mount(None, target, None, linux.MS_BIND | linux.MS_REMOUNT | linux.MS_RDONLY)
             result["readonly"] = "ok"
         except OSError as exc:
             result.update(
@@ -229,27 +238,35 @@ def _symlink_probe(source: str, target: str) -> dict:
 def _setup_hostname(name: str) -> dict:
     before = _hostname()
     try:
-        layers.sethostname(name)
+        linux.sethostname(name)
     except OSError as exc:
         return {"ok": False, "errno": exc.errno, "error": exc.strerror, "before": before}
     return {"ok": True, "before": before, "after": _hostname()}
 
 
 def _setup_lo_up() -> dict:
-    result = layers.set_lo_up()
+    result = linux.set_lo_up()
     # The flags are one fact and the traffic is another: the loopback is
     # probed after it was asked to come up, and the probe is a real connect
     # to a listener on 127.0.0.1 - not the IFF_UP bit.
-    result["loopback_after"] = layers.loopback_probe()
+    result["loopback_after"] = linux.loopback_probe()
     return result
 
 
-def _setup_shm() -> dict:
+def _setup_shm(host_key: int | None = None) -> dict:
+    visible = None
+    if host_key is not None:
+        try:
+            linux.shmget(host_key, 4096, 0)
+        except OSError as exc:
+            visible = {"visible": False, "errno": exc.errno, "error": exc.strerror}
+        else:
+            visible = {"visible": True}
     try:
-        identifier = layers.shmget()
+        identifier = linux.shmget()
     except OSError as exc:
         return {"ok": False, "errno": exc.errno, "error": exc.strerror}
-    lines = layers.sysvipc("shm")
+    lines = linux.sysvipc("shm")
     ids = []
     for line in lines:
         parts = line.split()
@@ -258,7 +275,13 @@ def _setup_shm() -> dict:
                 ids.append(int(parts[1]))
             except ValueError:
                 continue
-    return {"ok": True, "id": identifier, "sysvipc": lines, "ids": ids}
+    return {
+        "ok": True,
+        "id": identifier,
+        "sysvipc": lines,
+        "ids": ids,
+        "host_key_probe": visible,
+    }
 
 
 def _setup_inherited_connection(fd: int, address: list) -> dict:
@@ -414,8 +437,27 @@ def _pid_child(proc_target: str, linger: bool = False) -> dict:
         report = json.loads(b"".join(chunks))
     except ValueError:
         report = {"error": b"".join(chunks).decode(errors="replace")}
-    report["child_pid"] = pid
+    # `pid` is the fork return in the RUNNER, so it is a host PID. The
+    # child-reported `pid_in_namespace` is never copied into a host field.
+    report["host_pid"] = pid
+    report["host_identity"] = _host_identity(pid)
     return report
+
+
+def _host_identity(pid: int) -> dict:
+    """Read the stable host identity of a process from /proc."""
+
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text()
+        fields = raw.rsplit(")", 1)[1].split()
+        return {
+            "pid": pid,
+            "starttime": fields[19],
+            "state": fields[0],
+            "ppid": int(fields[1]),
+        }
+    except (OSError, IndexError, ValueError) as exc:
+        return {"pid": pid, "error": str(exc)}
 
 
 def _probe_syscall() -> dict:
@@ -486,7 +528,9 @@ def _probe_in_child() -> dict:
             break
         chunks.append(chunk)
     os.close(read_fd)
-    os.waitpid(pid, 0)
+    reaped = layers.reap_status(pid, timeout=5)
+    if reaped["state"] == "TIMED OUT":
+        return {"error": "the syscall probe child did not exit after its report"}
     try:
         return json.loads(b"".join(chunks))
     except ValueError:
@@ -531,9 +575,12 @@ def _workflow() -> dict:
             steps["signal"] = "ok"
         except OSError as exc:
             steps["signal"] = f"refused {exc.errno}: {exc.strerror}"
-        _waited, status = os.waitpid(pid, 0)
-        steps["wait"] = "ok"
-        steps["child_exit"] = os.waitstatus_to_exitcode(status)
+        reaped = layers.reap_status(pid, timeout=5)
+        steps["wait"] = reaped["state"]
+        steps["child_exit"] = reaped.get("exit_code", reaped.get("signal"))
+        if reaped["state"] == "TIMED OUT":
+            steps["error"] = "the workflow child did not exit after SIGTERM"
+            return steps
         with tempfile.NamedTemporaryFile("w+", delete=True) as handle:
             handle.write("data")
             handle.flush()
@@ -551,46 +598,22 @@ def _seccomp(profile: str) -> dict:
     # fails anyway.  The probe then runs again in a child that INHERITED the
     # filter, so the filter is what changed between the two answers.
     control = _probe_in_child()
-    # Prefer libseccomp-built filters (production direction). Fall back to the
-    # legacy BPF probe only when libseccomp is unavailable, and record engine.
+    # libseccomp is the one supported mechanism. There is no fallback to a
+    # hand-built BPF program: a filter this path cannot build is reported
+    # as not installed, and the caller fails closed (I6).
     engine = "libseccomp"
-    try:
-        import seccomp as seccomp_mod
+    import seccomp as seccomp_mod
 
-        result = seccomp_mod.install_or_error(profile)
-        if not result.get("installed"):
-            # Keep the old "invalid" semantic: invalid profile means refused.
-            return {
-                "installed": False,
-                "profile": profile,
-                "engine": engine,
-                "errno": None,
-                "error": result.get("error", "seccomp install failed"),
-                "control": control,
-            }
-    except Exception as exc:
-        # libseccomp path unavailable/broken: use legacy probe but say so.
-        engine = "legacy-bpf"
-        try:
-            layers.install_seccomp(profile)
-        except layers.SeccompRefused as err:
-            return {
-                "installed": False,
-                "profile": profile,
-                "engine": engine,
-                "errno": err.errno,
-                "error": str(err),
-                "control": control,
-            }
-        except layers.SeccompCompileError as err:
-            return {
-                "installed": False,
-                "profile": profile,
-                "engine": engine,
-                "compile_error": str(err),
-                "error": str(err),
-                "control": control,
-            }
+    result = seccomp_mod.install_or_error(profile)
+    if not result.get("installed"):
+        return {
+            "installed": False,
+            "profile": profile,
+            "engine": engine,
+            "errno": None,
+            "error": result.get("error", "seccomp install failed"),
+            "control": control,
+        }
     probe = _probe_in_child()
     return {
         "installed": True,
@@ -615,10 +638,10 @@ def main(argv: list[str]) -> int:
         "status": _status(),
         "identity": _identity(),
         "hostname": _hostname(),
-        "lsm": layers.lsm_label(),
-        "mountinfo": layers.mountinfo(),
-        "interfaces": layers.interfaces(),
-        "egress": layers.egress_probe(),
+        "lsm": linux.lsm_label(),
+        "mountinfo": linux.mountinfo(),
+        "interfaces": linux.interfaces(),
+        "egress": linux.egress_probe(),
         "setup": {},
     }
 
@@ -634,12 +657,14 @@ def main(argv: list[str]) -> int:
         # measured - the setup is not run and no workload is created.  The
         # report is written anyway, so that the reason is a record and not a
         # child that dies without a word.
-        err = layers.ctypes.get_errno()
+        err = ctypes.get_errno()
         report["no_new_privs"] = {"set": False, "errno": err, "error": os.strerror(err)}
+        report["baseline"] = {"no_new_privs": {"required": True, "effective": False}}
         report["refused"] = "no_new_privs could not be set: the profile is not measured"
         layers.write_report(spec["report"], report)
         return 1
     report["no_new_privs"] = {"set": True}
+    report["baseline"] = {"no_new_privs": {"required": True, "effective": True}}
 
     if "mount-private" in setup:
         report["setup"]["mount-private"] = _setup_mount_private()
@@ -651,7 +676,7 @@ def main(argv: list[str]) -> int:
     if "lo-up" in setup:
         report["setup"]["lo-up"] = _setup_lo_up()
     if "shm" in setup:
-        report["setup"]["shm"] = _setup_shm()
+        report["setup"]["shm"] = _setup_shm(setup.get("shm"))
     if "setns" in setup:
         report["setup"]["setns"] = _setns_probe(setup["setns"])
     if "setns_fd" in setup:
@@ -668,18 +693,23 @@ def main(argv: list[str]) -> int:
         report["setup"]["pid-child"] = child
     if spec.get("seccomp"):
         report["seccomp"] = _seccomp(spec["seccomp"])
+        if not report["seccomp"].get("installed") and not spec.get("measure_seccomp_refusal"):
+            report["refused"] = "seccomp policy could not be installed: fail closed"
+            layers.write_report(spec["report"], report)
+            return 1
 
     report["ns_after"] = layers.ns_inodes()
     report["status_after"] = _status()
-    report["mountinfo_after_count"] = len(layers.mountinfo())
+    report["mountinfo_after_count"] = len(linux.mountinfo())
     layers.write_report(spec["report"], report)
-    if spec.get("linger") and report["setup"].get("pid-child", {}).get("child_pid"):
+    if spec.get("linger") and report["setup"].get("pid-child", {}).get("host_pid"):
         # The host has the report now, and it stops the workload by its HOST
         # pid.  This runner waits for the child and reaps it: a child that
         # is not reaped is a corpse of this process.
-        child_pid = report["setup"]["pid-child"]["child_pid"]
-        with contextlib.suppress(ChildProcessError):
-            os.waitpid(child_pid, 0)
+        child_pid = report["setup"]["pid-child"]["host_pid"]
+        reaped = layers.reap_status(child_pid, timeout=30)
+        if reaped["state"] == "TIMED OUT":
+            return 1
     return 0
 
 

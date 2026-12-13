@@ -1,12 +1,29 @@
 # The library's own gate: lint, type check, the real-process tests and the
 # wheel and sdist smoke test. The package is stdlib-only, so the matrix is
 # narrow on purpose - Linux and the Python the consumers run.
+#
+# Nothing in the ordinary gate needs root, and nothing in it runs on a
+# self-hosted runner. The privileged namespace integration (root Supervisor,
+# delegated cgroup v2, systemd) is a SEPARATE, manual-only job below: it
+# runs arbitrary PR code as root, so it must never sit on a permanent
+# self-hosted runner reachable from pull requests. It belongs on an
+# ephemeral, single-use runner/VM with minimal credentials and guaranteed
+# teardown; until such a runner is provisioned, it is dispatched by hand
+# (`gh workflow run ci.yml --ref <branch> -f run_privileged=true` on a host
+# prepared for it) and its absence from the PR gate is visible, not hidden
+# behind a green check that measured nothing.
 name: ci
 
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      run_privileged:
+        description: "Run the privileged namespace-integration job (root, systemd, cgroup v2). Requires the ephemeral privileged runner described above."
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -40,15 +57,48 @@ jobs:
         run: uv run pytest experiments/host_root
       - name: The namespace and security-layer experiment, where the host allows it
         run: uv run pytest experiments/namespaces
+      - name: The wheel and the sdist install and run a real child
+        run: bash scripts/smoke-wheel.sh
 
-  # Real target-model integration: root Supervisor + delegated cgroup v2 +
-  # systemd + Bubblewrap + libseccomp. This job must not skip on missing
-  # prerequisites; the runner is selected to provide them.
+  # Privileged namespace integration: root Supervisor + delegated cgroup v2
+  # + systemd + Bubblewrap + libseccomp, plus consumer parity against the
+  # pinned agent-isolation checkout.
+  #
+  # SAFETY: this job executes the checked-out code as root. It is therefore
+  # (a) manual-only (workflow_dispatch with run_privileged=true, never on
+  # pull_request), (b) pinned to the `privileged-ephemeral` runner label --
+  # a single-use VM/runner that is destroyed after the run, with no other
+  # credentials than this workflow's read-only token -- and (c) without
+  # `persist-credentials` on checkout. A permanent self-hosted runner must
+  # NOT carry this label. If no such runner exists, dispatching this job
+  # fails to find a runner and stays visibly un-run; that is the honest
+  # state, not a passed check.
+  #
+  # Required mode: a missing prerequisite or a missing consumer checkout is
+  # a FAILURE here (NAMESPACE_EXPERIMENT_REQUIRED=1), never a skip, and the
+  # steps assert the measured result state, not merely a zero exit code.
   namespace-integration:
-    runs-on: [self-hosted, linux, systemd-cgroupv2]
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_privileged }}
+    runs-on: [self-hosted, linux, privileged-ephemeral]
     timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      # The consumer ref parity.py pins (same pin as
+      # docs/compatibility-matrix.md). Required CI must not measure parity
+      # against an unpinned or absent checkout.
+      AGENT_ISOLATION_REF: "61773d3fa53cb4159c1016f9064cc9757e1dd7f4"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Check out the pinned agent-isolation consumer
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: gazon1/agent-isolation
+          ref: ${{ env.AGENT_ISOLATION_REF }}
+          path: agent-isolation
+          persist-credentials: false
       - name: Install uv
         uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
@@ -57,13 +107,23 @@ jobs:
         run: uv sync --locked
       - name: Host prerequisites are present (fail, not skip)
         run: |
-          set -eu
+          set -euo pipefail
           test "$(id -u)" -eq 0
           command -v systemctl >/dev/null
           command -v bwrap >/dev/null
           test -f /sys/fs/cgroup/cgroup.controllers
-          test -f /usr/lib64/libseccomp.so.2 -o -f /lib64/libseccomp.so.2 -o -f /usr/lib/x86_64-linux-gnu/libseccomp.so.2
           python3 -c 'import ctypes.util,sys; sys.exit(0 if ctypes.util.find_library("seccomp") else 1)'
+          test "$(cat agent-isolation/src/agent_isolation/namespace.py >/dev/null 2>&1 && echo ok)" = ok
+      - name: Install the delegated Supervisor unit (fail, not skip)
+        run: |
+          set -euo pipefail
+          # No `|| true`: a unit that could not be installed means the
+          # integration below would measure an unknown system state, so
+          # the job stops here instead of continuing on a guess.
+          bash experiments/host_root/install.sh poc-workload
+          systemctl cat poc-supervisor.service >/dev/null
+          test "$(systemctl show poc-supervisor.service -p Delegate --value)" = yes
+          test "$(systemctl show poc-supervisor.service -p KillMode --value)" = control-group
       - name: Run namespace integration over real host_root Supervisor lifecycle
         env:
           NAMESPACE_EXPERIMENT_REQUIRED: "1"
@@ -71,14 +131,60 @@ jobs:
           POC_WORKLOAD_UID: "65534"
           POC_WORKLOAD_GID: "65534"
         run: |
-          set -eu
-          # The experiment expects a delegated systemd unit (host_root model).
-          # Install/refresh the unit and run the integration scenario.
-          bash experiments/host_root/install.sh poc-workload || true
-          uv run python -I experiments/namespaces/scenarios.py integration
-      - name: Run namespace experiment tests in required mode
+          set -euo pipefail
+          # Run inside a fresh delegated systemd unit, not merely in the
+          # runner's process cgroup. The unit is unique to this job and is
+          # stopped/collected on every exit.
+          unit="poc-ns-integration-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-0}"
+          out="$(mktemp)"
+          err="$(mktemp)"
+          cleanup() {
+            if ! systemctl stop "$unit" >/dev/null 2>&1; then :; fi
+            if ! systemctl reset-failed "$unit" >/dev/null 2>&1; then :; fi
+            rm -f -- "$out" "$err"
+          }
+          trap cleanup EXIT
+          uv_path="$(command -v uv)"
+          set +e
+          systemd-run --quiet --wait --pipe --collect \
+            --unit="$unit" \
+            --property=Delegate=yes \
+            --property=KillMode=control-group \
+            --working-directory="$GITHUB_WORKSPACE" \
+            --setenv=NAMESPACE_EXPERIMENT_REQUIRED=1 \
+            --setenv=POC_UNIT="$POC_UNIT" \
+            --setenv=POC_WORKLOAD_UID="$POC_WORKLOAD_UID" \
+            --setenv=POC_WORKLOAD_GID="$POC_WORKLOAD_GID" \
+            -- "$uv_path" run python -I experiments/namespaces/scenarios.py integration \
+            >"$out" 2>"$err"
+          unit_status=$?
+          set -e
+          cat "$err" >&2
+          python3 - "$out" "$unit_status" <<'PY'
+          import json, sys
+          lines = [
+              line
+              for line in open(sys.argv[1], encoding="utf-8").read().splitlines()
+              if line.strip()
+          ]
+          if not lines:
+              raise SystemExit("integration emitted no JSON record")
+          record = json.loads(lines[-1])
+          unit_status = int(sys.argv[2])
+          if unit_status != 0:
+              print(f"integration unit failed with status {unit_status}: {record}", file=sys.stderr)
+              raise SystemExit(1)
+          if record.get("state") != "supported" or record.get("measured") is not True:
+              print(f"integration was not measured as supported: {record}", file=sys.stderr)
+              raise SystemExit(1)
+          if record.get("problems"):
+              print(f"integration reported contract problems: {record['problems']}", file=sys.stderr)
+              raise SystemExit(1)
+          PY
+      - name: Run namespace experiment tests in required mode (incl. consumer parity)
         env:
           NAMESPACE_EXPERIMENT_REQUIRED: "1"
+          AGENT_ISOLATION_REPO: ${{ github.workspace }}/agent-isolation
         run: uv run pytest -q experiments/namespaces
       - name: The wheel and the sdist install and run a real child
         run: bash scripts/smoke-wheel.sh

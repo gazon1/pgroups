@@ -26,16 +26,16 @@ The short answer this experiment gives is measured, not argued:
   same call after `CLONE_NEWUSER` succeeds.  That is a property of this
   host and this privilege model: it is NOT a proof that the root Supervisor
   of #14 needs a user namespace, and this experiment does not claim it;
-- the PID namespace gives the workload pid 1 and a procfs of its own, and
-  the HOST pid and the namespace-local pid are DIFFERENT numbers: a host
-  kill by the local pid would reach ANOTHER process (on this host, the
-  process that has that pid - `systemd` was what the local pid 1 named);
+- the PID namespace gives the workload pid 1 and a procfs of its own; every
+  host-side observation and stop uses the HOST pid plus the stable
+  `(pid,starttime)` identity, and the stop is sent through a pidfd;
 - an empty network namespace is NOT an enforced deny policy by itself, and
   the experiment measures both halves: egress is refused for want of a
   route, and the process may NOT join the host's network namespace
   (`setns` is refused with `EPERM`);
-- seccomp is an independent layer as well: an allow filter, a deny filter,
-  and a profile that CANNOT be installed - which fails CLOSED;
+- seccomp is built with libseccomp: an allow filter, a deny filter, and
+  profiles that cannot be installed (including an unresolved mandatory
+  syscall name) - which fail CLOSED;
 - the LSM label is carried into the namespace unchanged, and the
   experiment records it instead of claiming an isolation it does not have.
 
@@ -65,7 +65,9 @@ do it and does not is a FAILURE, and never a skip.
 ```bash
 uv run pytest experiments/namespaces          # local proofs (host-dependent scenarios may skip/not-test)
 uv run python experiments/namespaces/scenarios.py host
-uv run python experiments/namespaces/scenarios.py integration   # requires root + delegated systemd cgroup v2 + bwrap
+sudo bash experiments/host_root/install.sh poc-workload
+sudo systemd-run --wait --pipe --property=Delegate=yes --property=KillMode=control-group \
+  uv run python -I experiments/namespaces/scenarios.py integration
 ```
 
 Required CI mode (no silent skip for missing prerequisites/consumer):
@@ -73,6 +75,37 @@ Required CI mode (no silent skip for missing prerequisites/consumer):
 ```bash
 NAMESPACE_EXPERIMENT_REQUIRED=1 AGENT_ISOLATION_REPO=/path/to/agent-isolation uv run pytest experiments/namespaces
 ```
+
+`AGENT_ISOLATION_REPO` must be a checkout at the pinned ref
+(`61773d3fa53cb4159c1016f9064cc9757e1dd7f4`, the same pin as
+`docs/compatibility-matrix.md`; override with `AGENT_ISOLATION_REF`). In
+required mode an absent or wrong-ref consumer is a **failure**, never a
+skip and never a pass: consumer parity is then honestly `not-tested`
+locally and `failed` in required CI. Locally, without the consumer, the
+parity test skips as `not-tested`.
+
+The privileged integration job (`namespace-integration` in
+`.github/workflows/ci.yml`) is **manual-only** and runs on a
+single-use ephemeral runner (`privileged-ephemeral` label): it executes
+checked-out code as root (Supervisor unit install, delegated cgroup v2),
+so it must never run on a permanent self-hosted runner or on
+`pull_request`. Dispatch it only against a prepared ephemeral host:
+
+```bash
+gh workflow run ci.yml --ref <branch> -f run_privileged=true
+```
+
+Until such a runner is provisioned the job stays visibly un-run rather
+than green; the ordinary PR gate needs no root and measures everything
+that can be measured without it.
+
+The four result states are not interchangeable: `supported` means the
+measurement happened and the public contract held; `unsupported` means a
+confirmed platform refusal with the kernel errno; `failed` means the
+measurement broke or the contract was violated; `not-tested` means the
+measurement did not happen.  Required mode turns a missing prerequisite or
+consumer into `failed`, and the integration job checks both the measured
+state and the scenario's contract findings rather than only the process exit.
 
 The scenarios are:
 
@@ -169,12 +202,12 @@ and here the answer is only "on this host, for this privilege model, yes".
 
 The child is pid 1 inside the namespace and its parent is pid 0 - the
 process outside the namespace is not visible in it.  `NSpid` is the CHAIN
-of pids, the host one first and the local one last.  Measured on this
-host: the workload's host pid was e.g. `1602558`, its local pid `1`, and a
-host kill by the LOCAL pid `1` would have reached `systemd`.  So the
-namespace-local pid is NEVER passed to a host kill or to a systemd API,
-and the stop path was measured by killing the workload with its HOST pid -
-the runner (its parent) reaped it.
+of pids, the host one first and the local one last.  The namespace-local
+pid is NEVER passed to a host kill, a pidfd, `/proc` identity lookup or a
+systemd API.  The stop path opens a pidfd for the HOST pid, checks the same
+`(pid,starttime)` before signalling, observes that identity disappear, and
+then reaps the runner.  A numeric coincidence between a local pid and a
+host pid is neither expected nor used as evidence.
 
 The `pid` namespace is entered for the CHILDREN of the process that
 unshared it: the process itself keeps its `pid` namespace and only
@@ -207,19 +240,16 @@ worked is not reported as a failed one.
 
 ### 6. Seccomp: allow, deny, and fail closed
 
-An allow filter is installed and permits the mount (which fails for a
-reason of its own - a path that does not exist).  A deny filter is
-installed and refuses the mount with `EPERM`.  A profile the kernel cannot
-install is REFUSED with `EINVAL` - the experiment fails CLOSED and does not
-silently skip a profile that was asked for.
-
-The deny filter names syscall NUMBERS, and they are x86_64 numbers: on
-another architecture the same program would deny the wrong calls.  So the
-seccomp scenario is refused on an architecture the numbers are not written
-for, instead of being measured wrongly - a guard and not a portable filter.
-The filter also checks `seccomp_data.arch` before the number: a process of
-another ABI (a 32-bit binary on an x86-64 kernel) has other numbers, and it
-is killed rather than filtered by numbers that do not name its calls.
+An allow filter is installed and permits the same syscall the deny control
+is measured against.  A deny filter is installed and refuses that syscall
+with `EPERM`; the control without a filter succeeds.  libseccomp resolves
+syscall NAMES for the current architecture, so there is no hand-kept
+syscall-number table.  Every rule in a requested profile is mandatory: an
+unknown name fails compilation, an empty resolved deny set fails, a missing
+`no_new_privs` or `seccomp_load` failure returns `installed=false`, and a
+normal launch of the runner fails closed instead of continuing with a
+weaker filter.  The libseccomp context is released on every success and
+error path.
 
 ### 7. The LSM label is carried, not changed
 
@@ -289,11 +319,11 @@ refusal.
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | **user** | namespace created, uid/gid mapped, ownership translated | child unshares `CLONE_NEWUSER`, parent writes `setgroups`/`uid_map`/`gid_map`, host reads the owner of a file made as uid 0 | measured | `EPERM` (direct, this host) | unprivileged userns enabled; a range needs subuid/subgid + `newuidmap` | nothing | that the root Supervisor needs one (that is #6) |
 | **mount** | private root, bind, read-only, symlink, no host propagation | `mount --make-rprivate /`, bind, `MS_REMOUNT|MS_RDONLY`, write probe, host-side mountinfo | measured | `EPERM` (RO remount in a userns) | a mount namespace (needs a userns here) | bwrap ALWAYS makes one | that a mount is read-only unless the write says `EROFS` |
-| **PID** | child is pid 1, `pid_for_children` changed, own procfs, host lookup | fork inside the namespace, read `NSpid`, mount a fresh procfs, read `/proc/<hostpid>/status` | measured | - (entered) | a PID namespace | none | that the root Supervisor's host PID consumers all use the host pid |
-| **network** | new netns, no route, loopback, cannot rejoin host | `if_nameindex`, UDP connect, loopback connect, `setns` to an OPEN host fd | measured | `ENETUNREACH` (egress), `EPERM` (`setns`) | a network namespace | none | that an empty netns is a deny policy: it is not, without the boundary |
+| **PID** | child is pid 1, `pid_for_children` changed, own procfs, host lookup and pidfd stop | fork inside the namespace, read `NSpid`, mount a fresh procfs, identify by host pid + starttime, stop through pidfd | measured | - (entered) | a PID namespace | none | that the root Supervisor's host PID consumers all use the host pid |
+| **network** | new netns, no route, loopback, cannot rejoin host | `if_nameindex`, UDP connect, loopback connect, `setns` to an OPEN host fd | measured | routed egress is refused; `EPERM` (`setns`) | a network namespace | none | that an empty netns is a deny policy: it is not, without the boundary |
 | **IPC** | a System V segment is local | `shmget` inside, `/proc/sysvipc/shm` on the host unchanged | measured | - (entered) | an IPC namespace | none | anything about a shared segment handed across the boundary |
 | **UTS** | hostname is local | `sethostname` inside, `gethostname` before/after | measured | - (entered) | a UTS namespace | none | that the hostname is a security boundary |
-| **seccomp** | filter installed, syscall blocked, control succeeds | install a filter, call `unshare(CLONE_NEWUSER)`, compare with a NO-filter control in a child | measured | `EPERM` (denied), `EINVAL` (uninstallable) | `no_new_privs`; x86_64 for the deny numbers | none | that the filter is a policy: it is a PoC |
+| **seccomp** | filter installed, syscall blocked, control succeeds, unresolved rule fails closed | libseccomp compiles names, installs the filter, calls `unshare(CLONE_NEWUSER)`, and compares with a NO-filter control in a child | measured | `EPERM` (denied); compile/install error for an invalid or unresolved profile | libseccomp and `no_new_privs` | none | that the filter is a policy: it is a PoC |
 
 Bubblewrap limitations, beside the independent options:
 
@@ -305,58 +335,52 @@ Bubblewrap limitations, beside the independent options:
 | Network | measured | an empty netns is not a deny policy; the boundary is the `setns` refusal | measured |
 | IPC | measured | backend support only | measured |
 | UTS | measured | backend support only | measured |
-| Seccomp | measured | ABI (x86_64 numbers) and the syscall policy | measured |
+| Seccomp | measured | libseccomp architecture resolution and the requested syscall policy | measured |
 
 ## The invariants
 
-These are mandatory conditions of any future decision, and each one is tied to
-a test (the name is the proof) or to the experiment it comes from:
+Each invariant is a separate contract.  A test that measures one is not used
+as evidence for another.
 
-- **I1. Ownership.** The cgroup is the source of truth about workload
-  ownership. A namespace does not replace it and is not a process-accounting
-  mechanism.  *Proof:* the ownership itself is #14 (`experiments/host_root`);
-  here `test_the_workload_dies_with_its_supervisor` shows a namespace does NOT
-  keep a reparented descendant owned without a PID namespace.
-- **I2. Explicit isolation.** The backend does not turn on unrequested
-  isolation layers without the caller knowing. Where a backend inevitably adds
-  one, the effective capabilities carry it.  *Proof:*
+- **I1. Mandatory baseline.** Credential drop, supplementary groups,
+  capabilities, FD hygiene and `no_new_privs` belong to every profile and
+  cannot be disabled by a namespace choice.  *Proof:* the full baseline is
+  `experiments/host_root`; `test_every_profile_sets_no_new_privs` checks the
+  mandatory `no_new_privs` half of every namespace profile, and the privileged
+  integration checks the dropped identity and FD boundary under the real
+  Supervisor.
+- **I2. Requested vs effective isolation.** The record carries what was asked
+  for, what the backend made, and what it made implicitly.  *Proof:*
   `test_a_named_profile_enables_exactly_its_layers`,
-  `test_the_baseline_profile_enables_nothing`, and
-  `test_bubblewrap_can_be_asked_for_a_subset` (the `no_namespace_asked` record
-  measures the mount and user namespaces bwrap adds on its own).
-- **I3. Host PID.** Every host-side operation uses the host PID. A
-  namespace-local PID is never passed to a host-side kill or systemd API.
-  *Proof:* `test_the_host_pid_is_the_one_the_host_side_uses` (the NSpid chain
-  names the host pid first, the local one last; the local pid names a
-  different process; the identity is `(pid, start time)`).
-- **I4. Complete cleanup.** The exit of the leader, of the supervisor or of the
-  PID-namespace init is not proof that the whole workload is gone. The source
-  of truth is the cgroup membership and `cgroup.events`.  *Proof:* the cgroup
-  side is #14; `test_the_workload_dies_with_its_supervisor` measures that a
-  supervisor's death and a namespace init's death are different events.
-- **I5. Mount containment.** Mount propagation cannot unexpectedly reach the
-  host, and Bubblewrap's existing filesystem guarantees are not weakened.
-  *Proof:* `test_the_mount_namespace_makes_the_root_private_and_mounts` and
+  `test_bubblewrap_can_be_asked_for_a_subset`, and the integration
+  `capabilities` record.
+- **I3. Host PID identity.** Host operations use a host PID and
+  `(pid,starttime)`; namespace-local PIDs stay diagnostic.  *Proof:*
+  `test_the_host_pid_is_the_one_the_host_side_uses`.
+- **I4. Mount containment.** Propagation does not reach the host, and
+  read-only means a write actually fails with `EROFS`.  *Proof:*
+  `test_the_mount_namespace_makes_the_root_private_and_mounts` and the parity
+  filesystem probe.
+- **I5. Network containment.** An empty namespace is not enough if the process
+  can rejoin the host namespace.  *Proof:*
+  `test_the_network_namespace_is_empty_and_egress_is_refused`.
+- **I6. Seccomp fail-closed.** An installation or policy error never becomes a
+  successful launch with weaker protection.  *Proof:*
+  `test_seccomp_allow_deny_and_an_uninstallable_profile` (including the
+  unresolved mandatory name).
+- **I7. Lifecycle ownership.** Supervisor death does not leave the workload
+  outside its lifecycle boundary; a PID namespace is not the cgroup.  *Proof:*
+  `test_the_workload_dies_with_its_supervisor`, plus the #14 cgroup cleanup.
+- **I8. Honest measurement.** `unsupported`, `not-tested`, `failed` and
+  `supported` remain distinct; required mode fails when a measurement is
+  missing.  *Proof:* `test_the_host_is_reported_with_what_it_gives`,
+  `test_consumer_parity_is_never_a_pass_without_the_consumer`,
+  `test_privileged_integration_is_not_tested_without_root`, and the
+  `results.py` exit-code mapping.
+- **I9. Consumer compatibility.** Parity is measured against the pinned
+  `agent-isolation` checkout and its real `namespace_argv()` contract, not an
+  artificial argv.  *Proof:*
   `test_the_sandbox_matches_what_agent_isolation_really_builds`.
-- **I6. Credentials.** The mandatory baseline of #14 holds whatever optional
-  layer is chosen: a separate unprivileged workload UID/GID, supplementary
-  groups removed, capabilities cleared, FD hygiene and `no_new_privs`.
-  *Proof:* `test_every_profile_sets_no_new_privs` and
-  `test_no_new_privs_does_not_by_itself_forbid_a_namespace`; the rest is
-  measured by #14.
-- **I7. Network.** An absent interface or route is not a full network policy:
-  namespace switching and inherited sockets are part of the boundary.
-  *Proof:* `test_the_network_namespace_is_empty_and_egress_is_refused` (a new
-  connection fails while an INHERITED host connection still works, and the
-  host namespace cannot be rejoined).
-- **I8. LSM.** SELinux/AppArmor are neither disabled nor replaced by namespace
-  isolation; the host's real behaviour is recorded, and an LSM denial is not
-  reported as a capability one.  *Proof:*
-  `test_the_lsm_label_is_reported_and_carried_into_a_profile`.
-- **I9. No production coupling.** The experiment changes nothing in
-  `process-kit`, its consumer contracts or its production defaults.  *Proof:*
-  the package's own suite, and the fact that nothing in `src/process_kit`
-  imports this directory.
 
 ## The architectural conclusion
 
@@ -384,8 +408,8 @@ independently, and what a backend imposes.  The measured answer:
 ### Readiness, per capability
 
 - **PID namespace - conditionally ready.** Host-side identity is sound
-  (`NSpid` host-first, `(pid, start time)` as the reuse-safe identity, host
-  kill by the host pid).  It is NOT ready as a default until every consumer
+  (`NSpid` host-first, `(pid, start time)` as the reuse-safe identity, pidfd
+  signalling by the host pid).  It is NOT ready as a default until every consumer
   that stores a pid is inventoried: `agent-isolation` deliberately runs
   WITHOUT `--unshare-pid` today because the `heavy` slot holder record names a
   host pid, and that contract is real.
@@ -445,16 +469,14 @@ measurement and not the decision:
 - **It is not a security boundary between two workloads.**  A namespace is
   an isolation of a VIEW, and the kernel is the boundary: a workload that
   finds a kernel bug is not stopped by a namespace.
-- **It does not measure the privilege model of a ROOT Supervisor.**  This
-  host is unprivileged, and the claim "the other namespaces need a user
-  namespace" is a claim about THIS host.  The root-Supervisor model of #14
-  (root service, `Delegate=yes`, separate workload UID) is NOT measured here:
-  this environment has no root and no systemd service boundary, so the
-  namespace creation as root, the capabilities needed at each step, and the
-  setns/descriptor reach of the workload under that model remain OPEN.  What
-  IS measured is the one part of the baseline that needs no root:
-  `no_new_privs` does not by itself forbid a namespace
-  (`test_no_new_privs_does_not_by_itself_forbid_a_namespace`).
+- **The ordinary local suite does not measure the privilege model of a ROOT
+  Supervisor.**  This host is unprivileged, and the claim "the other
+  namespaces need a user namespace" is a claim about THIS host.  The
+  root-Supervisor model of #14 (root service, `Delegate=yes`, separate
+  workload UID) is measured only by the dedicated privileged integration job;
+  if that job has no ephemeral runner, the result remains honestly
+  `not-tested` rather than green.  The local baseline-only measurement is
+  `no_new_privs` (`test_no_new_privs_does_not_by_itself_forbid_a_namespace`).
 - **The baseline of #14 is not repeated.**  The credential drop, the
   capability removal, the descriptor hygiene and `no_new_privs` are
   measured by `experiments/host_root`, and this experiment assumes them.
@@ -464,10 +486,10 @@ measurement and not the decision:
   refused in a user namespace.
 - **The list of layers is the list of the issue**, and a layer it does not
   name (time, cgroup) is not measured here.
-- **The seccomp filter is x86_64 only.**  Its deny filter names x86_64
-  syscall numbers, and the scenario is refused on another architecture
-  rather than measured wrongly.  The workflow probe is ordinary, not the
-  real agent's, and the production syscall set is not determined.
+- **The seccomp policy is not a production profile.**  libseccomp resolves
+  syscall names for the host architecture and every requested rule is
+  mandatory, but the required syscall set of the real agent workflow is not
+  determined.  The workflow probe is ordinary, not the real agent's.
 - **AppArmor is not measured here**: it is absent on this host, and that is
   a limitation of the measurement, not a proof of compatibility.  Under
   SELinux the domain is unconfined, so no LSM denial was observed to
@@ -479,8 +501,13 @@ measurement and not the decision:
 
 | file | what it is |
 | --- | --- |
-| `layers.py` | the layers, the host detection, the profile, the spawn handshake, seccomp |
+| `host.py` | host capability detection and the single `Answer` classification |
+| `linux.py` | direct kernel operations: mounts, procfs, loopback, IPC, bounded temp cleanup |
+| `layers.py` | the namespace profile, requested/effective comparison, spawn handshake and reap |
+| `results.py` | the one `supported`/`unsupported`/`failed`/`not-tested` classifier |
 | `runner.py` | the program inside a profile: it measures what it sees and writes one report |
 | `scenarios.py` | the scenarios, one line of JSON each |
+| `integration.py` | the root Supervisor + Bubblewrap lifecycle probe |
 | `parity.py` | parity with the real `agent-isolation` Bubblewrap argv, read from the consumer |
+| `pid_inventory.py` | diagnostic PID callsite inventory; not a lifecycle correctness gate |
 | `test_experiment.py` | the tests that read the records and say what they mean |

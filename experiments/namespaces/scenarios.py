@@ -32,14 +32,17 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import layers
-from layers import LayerBroken, LayerUnavailable, Profile
+import linux
+import results as results_module
+from layers import LayerBroken, LayerNotTested, LayerUnavailable, Profile
 
-UNSUPPORTED_EXIT = 3
-"""The exit code of a scenario that says: this host cannot do it.
+UNSUPPORTED_EXIT = results_module.EXIT_NOT_MEASURED
+"""The exit code of a scenario whose measurement did not happen.
 
-The code is part of the protocol: a scenario that says "this host cannot do
-it" and then fails is a failure, and a failure read as an unsupported host
-hides the failures of the experiment behind the failures of the host.
+The mapping lives in results.py (`exit_code_for`): supported=0, failed=1,
+unsupported/not-tested=3. A scenario that says "this host cannot do it" and
+then fails is a failure, and a failure read as an unsupported host hides the
+failures of the experiment behind the failures of the host.
 """
 
 
@@ -59,26 +62,26 @@ class _Scratch:
         self.directory = Path(tempfile.mkdtemp(prefix="poc-ns-", dir=base))
         try:
             self.directory.chmod(0o755)
-        except OSError:
-            shutil.rmtree(self.directory, ignore_errors=True)
+        except OSError as exc:
+            cleanup_error = linux.remove_tree(self.directory)
+            if cleanup_error:
+                raise OSError(f"{exc}; additionally, {cleanup_error}") from exc
             raise
 
     def report(self, name: str) -> Path:
         return self.directory / f"report-{name}.json"
 
     def close(self) -> str:
-        if not self.directory.exists():
-            return ""
-        try:
-            shutil.rmtree(self.directory)
-        except OSError as exc:
-            if not self.directory.exists():
-                return ""
-            return f"the scratch {self.directory} was not removed: {exc}"
-        return ""
+        return linux.remove_tree(self.directory)
 
 
-def _run(profile: Profile, setup: dict | None = None, scratch: _Scratch | None = None) -> dict:
+def _run(
+    profile: Profile,
+    setup: dict | None = None,
+    scratch: _Scratch | None = None,
+    *,
+    measure_seccomp_refusal: bool = False,
+) -> dict:
     """Run one profile, wait for it, and read its report.
 
     The child is ALWAYS reaped: a child that was not reaped is a corpse of
@@ -89,13 +92,21 @@ def _run(profile: Profile, setup: dict | None = None, scratch: _Scratch | None =
 
     own = scratch is None
     scratch = scratch or _Scratch()
+    record: dict | None = None
     try:
         report_path = scratch.report(f"{os.getpid()}-{time.monotonic_ns()}")
-        spec = {"report": str(report_path), "setup": setup or {}, "profile": profile.record()}
+        spec = {
+            "report": str(report_path),
+            "setup": setup or {},
+            "profile": profile.record(),
+            "measure_seccomp_refusal": measure_seccomp_refusal,
+        }
         if profile.seccomp:
             spec["seccomp"] = profile.seccomp
+        record_host_ns = layers.ns_inodes()
         pid = layers.spawn(profile, spec, scratch.directory)
-        answer = layers.reap(pid)
+        reaped = layers.reap_status(pid)
+        answer = reaped["state"]
         if answer == "TIMED OUT":
             # The runner did not end even after the kill: a report it may have
             # written is not a measurement from a runner that is gone, and the
@@ -114,20 +125,22 @@ def _run(profile: Profile, setup: dict | None = None, scratch: _Scratch | None =
             # A record with a refusal is not a measurement, and the scenario
             # fails with the reason instead of reading the half-empty report.
             raise LayerBroken(f"the runner refused to measure: {record['refused']}")
+        if reaped.get("exit_code") not in (0, None) or reaped.get("signal") is not None:
+            raise LayerBroken(f"the runner exited abnormally: {reaped}")
         record["reaped"] = answer
+        record["host_ns"] = record_host_ns
         return record
     finally:
         if own:
+            # A cleanup failure is reported, never swallowed: it goes to
+            # stderr AND is attached to the record by the caller path that
+            # built one. It must not replace the primary error.
             record_scratch = scratch.close()
             if record_scratch:
-                print(record_scratch, file=sys.stderr)
-
-
-def _changed(before: dict[str, str], after: dict[str, str]) -> dict[str, bool]:
-    """Which namespaces changed inode between two readings, by name."""
-
-    names = set(before) | set(after)
-    return {name: before.get(name) != after.get(name) for name in sorted(names)}
+                if record is not None:
+                    record["scratch_cleanup_error"] = record_scratch
+                else:
+                    print(record_scratch, file=sys.stderr)
 
 
 def _layers_of(record: dict, profile: Profile) -> dict:
@@ -138,21 +151,16 @@ def _layers_of(record: dict, profile: Profile) -> dict:
     own reading is the "after", and the host's is the "before".
     """
 
-    host = layers.detect().namespaces
-    changed = _changed(host, record["ns"])
     wanted = set(profile.layers)
+    compared = layers.compare_namespaces(
+        record["host_ns"],
+        record["ns"],
+        requested=wanted,
+        pid_from_children="pid" in wanted,
+    )
     result: dict[str, dict] = {}
     for name in layers.ENTER_ORDER:
-        key = layers.NS_FILE[name]
-        # A PID namespace is entered for the CHILDREN of the process that
-        # unshared it: the process itself keeps its own `pid` namespace, and
-        # only `pid_for_children` changes.  The measurement of the PID layer
-        # is therefore the inode its children get, and a check of `pid`
-        # alone would call a real PID namespace "not entered".
-        if name == "pid":
-            did_change = changed.get("pid_for_children", False)
-        else:
-            did_change = changed.get(key, False)
+        did_change = compared["changed"].get(name)
         result[name] = {
             "asked": name in wanted,
             "changed": did_change,
@@ -162,17 +170,26 @@ def _layers_of(record: dict, profile: Profile) -> dict:
             # not happen.
             "independent": did_change == (name in wanted),
         }
+    result["_capabilities"] = compared
     return result
 
 
 def _profile_record(profile: Profile, record: dict) -> dict:
-    return {
+    baseline = record.get("baseline") or {}
+    capability_rows = _layers_of(record, profile)
+    capabilities = capability_rows.pop("_capabilities")
+    result = {
         "profile": profile.record(),
         "pid": record.get("pid"),
         "reaped": record.get("reaped"),
-        "layers": _layers_of(record, profile),
+        "layers": capability_rows,
+        "capabilities": capabilities,
+        "baseline": baseline,
         "no_new_privs": record.get("no_new_privs"),
     }
+    if record.get("scratch_cleanup_error"):
+        result["scratch_cleanup_error"] = record["scratch_cleanup_error"]
+    return result
 
 
 def scenario_integration() -> dict:
@@ -191,7 +208,25 @@ def scenario_integration() -> dict:
 def scenario_host() -> dict:
     """What the host is, and what each layer needs from it."""
 
-    return layers.detect().record()
+    host = layers.detect()
+    record = host.record()
+    broken = {
+        name: answer.record()
+        for name, answer in host.layers.items()
+        if answer.state == results_module.FAILED
+    }
+    broken.update(
+        {
+            f"no-new-privs:{name}": answer
+            for name, answer in host.after_no_new_privs.items()
+            if answer.get("state") == results_module.FAILED
+        }
+    )
+    if host.seccomp_state == results_module.FAILED:
+        broken["seccomp"] = {"state": host.seccomp_state, "reason": host.seccomp_reason}
+    if broken:
+        raise LayerBroken(f"host capability measurement failed: {broken}")
+    return record
 
 
 def scenario_parity() -> dict:
@@ -227,7 +262,11 @@ def _profile(*names: str) -> Profile:
     for name in names:
         answer = host.layers[name]
         if not answer.available:
-            raise LayerUnavailable(f"this host gives no {name} namespace: {answer.reason}")
+            if answer.state == results_module.UNSUPPORTED:
+                raise LayerUnavailable(f"this host gives no {name} namespace: {answer.reason}")
+            if answer.state == results_module.NOT_TESTED:
+                raise LayerNotTested(f"the {name} layer was not tested: {answer.reason}")
+            raise LayerBroken(f"the capability probe for {name} failed: {answer.reason}")
     needs_user = any(not host.direct[name].available for name in names)
     wanted = ["user"] if needs_user and host.layers["user"].available else []
     wanted += [name for name in names if name not in wanted]
@@ -239,6 +278,10 @@ def scenario_user() -> dict:
 
     host = layers.detect()
     if not host.layers["user"].available:
+        if host.layers["user"].state == results_module.FAILED:
+            raise LayerBroken(host.layers["user"].reason)
+        if host.layers["user"].state == results_module.NOT_TESTED:
+            raise LayerNotTested(host.layers["user"].reason)
         raise LayerUnavailable(host.layers["user"].reason or "this host gives no user namespace")
     single = Profile(layers=("user",))
     record = _run(single)
@@ -285,12 +328,14 @@ def _file_ownership() -> dict:
     """
 
     directory = Path(tempfile.mkdtemp(prefix="poc-ns-owner-"))
+    result: dict = {}
     try:
         # The directory stays PRIVATE: the workload writes as namespace uid 0,
         # which is the caller's own uid on the host, so it needs no permission
         # from anybody else - and a world-writable directory holding a script
         # that is then executed is a script another local user could replace.
         target = directory / "owned"
+        acl_attempt_path = directory / "acl-attempt.json"
         profile = Profile(layers=("user",))
         script_path = directory / "make.py"
         acl_uid = 1  # a uid that exists only inside the namespace
@@ -298,26 +343,40 @@ def _file_ownership() -> dict:
             "import os, pathlib, shutil, subprocess\n"
             f"path = pathlib.Path({str(target)!r})\n"
             "path.write_text('x')\n"
-            "print('inside', os.getuid(), os.stat(path).st_uid)\n"
             "if shutil.which('setfacl'):\n"
             f"    done = subprocess.run(['setfacl', '-m', 'u:{acl_uid}:rw', str(path)],"
-            " capture_output=True, text=True)\n"
-            "    print('setfacl', done.returncode, done.stderr.strip())\n"
+            " capture_output=True, text=True, timeout=10)\n"
+            f"    pathlib.Path({str(acl_attempt_path)!r}).write_text(__import__('json').dumps("
+            "{'present': True, 'returncode': done.returncode, 'stderr': done.stderr}))\n"
             "else:\n"
-            "    print('setfacl missing')\n"
+            f"    pathlib.Path({str(acl_attempt_path)!r}).write_text(__import__('json').dumps("
+            "{'present': False}))\n"
         )
         spec = {"report": str(directory / "report.json"), "setup": {}, "profile": profile.record()}
         pid = layers.spawn(profile, spec, directory, argv=[sys.executable, "-I", str(script_path)])
-        answer = layers.reap(pid)
+        answer = layers.reap_status(pid)
         owner = target.stat().st_uid if target.exists() else None
-        return {
+        acl_attempt = None
+        if acl_attempt_path.exists():
+            try:
+                acl_attempt = json.loads(acl_attempt_path.read_text())
+            except ValueError as exc:
+                acl_attempt = {"unreadable": str(exc)}
+        result = {
             "reaped": answer,
             "host_uid": os.getuid(),
             "host_sees_uid": owner,
             "acl": _host_acl(target, acl_uid),
+            "setfacl_attempt": acl_attempt,
         }
+        return result
     finally:
-        shutil.rmtree(directory, ignore_errors=True)
+        cleanup_error = linux.remove_tree(directory)
+        if cleanup_error:
+            if result:
+                result["scratch_cleanup_error"] = cleanup_error
+            else:
+                print(cleanup_error, file=sys.stderr)
 
 
 def _host_acl(target: Path, acl_uid: int) -> dict:
@@ -333,10 +392,19 @@ def _host_acl(target: Path, acl_uid: int) -> dict:
     getfacl = shutil.which("getfacl")
     if not target.exists() or not getfacl:
         return {"measured": False, "reason": "no target or no getfacl"}
-    done = subprocess.run([getfacl, "-c", "-n", str(target)], capture_output=True, text=True)
+    try:
+        done = subprocess.run(
+            [getfacl, "-c", "-n", str(target)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"measured": False, "reason": f"getfacl failed: {exc}"}
     entries = [line.strip() for line in done.stdout.splitlines() if line.startswith("user:")]
     return {
         "measured": done.returncode == 0,
+        "error": done.stderr.strip() if done.returncode != 0 else "",
         "inside_uid": acl_uid,
         "host_entries": entries,
         # The granted uid is a namespace uid; the host sees the mapped one.  For
@@ -383,13 +451,22 @@ def _setgroups_order() -> dict:
             os._exit(0)
     os.close(write_fd)
     chunks = []
-    while True:
+    # Bounded read: the child writes once and exits; a child that neither
+    # writes nor exits must not hang the scenario (and its caller) forever.
+    import select as _select
+
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        ready, _, _ = _select.select([read_fd], [], [], max(0.0, deadline - time.monotonic()))
+        if not ready:
+            break
         chunk = os.read(read_fd, 4096)
         if not chunk:
             break
         chunks.append(chunk)
     os.close(read_fd)
-    os.waitpid(pid, 0)
+    if layers.reap(pid) == "TIMED OUT":
+        return {"error": "the setgroups-order child did not finish within 10s"}
     try:
         return json.loads(b"".join(chunks))
     except ValueError:
@@ -410,6 +487,7 @@ def scenario_mount() -> dict:
         "bind": [str(bind_source), str(bind_target), True],
         "pid-child": str(proc_target),
     }
+    result: dict = {}
     try:
         profile = _profile("mount", "pid")
         record = _run(profile, setup, scratch)
@@ -425,14 +503,17 @@ def scenario_mount() -> dict:
     finally:
         result_scratch = scratch.close()
         if result_scratch:
-            print(result_scratch, file=sys.stderr)
+            if result:
+                result["scratch_cleanup_error"] = result_scratch
+            else:
+                print(result_scratch, file=sys.stderr)
 
 
 def _is_a_mount_point(path: str) -> bool:
     """Whether `path` is a mount point of THIS (host) process, by mountinfo."""
 
     resolved = os.path.realpath(path)
-    return any(row["mount_point"] == resolved for row in layers.mountinfo())
+    return any(row["mount_point"] == resolved for row in linux.mountinfo())
 
 
 def scenario_pid() -> dict:
@@ -440,6 +521,7 @@ def scenario_pid() -> dict:
 
     scratch = _Scratch()
     proc_target = scratch.directory / "proc"
+    result: dict = {}
     try:
         profile = _profile("pid", "mount")
         record = _run(profile, {"pid-child": str(proc_target)}, scratch)
@@ -447,7 +529,8 @@ def scenario_pid() -> dict:
         child = record["setup"].get("pid-child", {})
         # The HOST pid of the workload is the fork's answer in this process -
         # the runner is inside the namespace and its own pid is the local one.
-        result["host_pid"] = child.get("child_pid")
+        result["host_pid"] = child.get("host_pid")
+        result["host_identity"] = child.get("host_identity")
         result["nspid"] = child.get("nspid")
         result["pid_in_namespace"] = child.get("pid_in_namespace")
         result["ppid_in_namespace"] = child.get("ppid_in_namespace")
@@ -468,7 +551,10 @@ def scenario_pid() -> dict:
     finally:
         result_scratch = scratch.close()
         if result_scratch:
-            print(result_scratch, file=sys.stderr)
+            if result:
+                result["scratch_cleanup_error"] = result_scratch
+            else:
+                print(result_scratch, file=sys.stderr)
 
 
 def scenario_net() -> dict:
@@ -594,32 +680,31 @@ def scenario_ipc() -> dict:
     """The IPC namespace: a System V segment is local to it."""
 
     profile = _profile("ipc")
-    record = _run(profile, {"shm": True})
-    result = _profile_record(profile, record)
-    shm = record["setup"].get("shm") or {}
-    result["shm"] = shm
-    # Verify by the unique segment id, not by global IPC snapshots: another
-    # process may create/delete unrelated segments concurrently.
-    host_after = layers.sysvipc("shm")
-    host_ids = []
-    for line in host_after:
-        parts = line.split()
-        if len(parts) >= 2:
+    key = ((os.getpid() << 8) ^ (time.monotonic_ns() & 0x7FFFFFFF)) & 0x7FFFFFFF
+    key = key or 1
+    result: dict = {}
+    host_id: int | None = None
+    try:
+        host_id = linux.shmget(key)
+        result["host_control_segment"] = host_id
+        record = _run(profile, {"shm": key})
+        result.update(_profile_record(profile, record))
+        shm = record["setup"].get("shm") or {}
+        result["shm"] = shm
+        return result
+    finally:
+        if host_id is not None:
             try:
-                host_ids.append(int(parts[1]))
-            except ValueError:
-                continue
-    result["host_sysvipc_after_ids"] = host_ids
-    result["segment_id"] = shm.get("id")
-    result["segment_visible_on_host"] = shm.get("id") in host_ids if isinstance(shm.get("id"), int) else None
-    return result
+                linux.shm_remove(host_id)
+            except OSError as exc:
+                result["host_control_cleanup_error"] = str(exc)
 
 
 def scenario_uts() -> dict:
     """The UTS namespace: the hostname is local to it."""
 
     profile = _profile("uts")
-    name = f"poc-uts-{os.getpid()}-{time.monotonic_ns() & 0xfffffff:x}"[:63]
+    name = f"poc-uts-{os.getpid()}-{time.monotonic_ns() & 0xFFFFFFF:x}"[:63]
     host_before = __import__("socket").gethostname()
     record = _run(profile, {"hostname": name})
     result = _profile_record(profile, record)
@@ -636,21 +721,22 @@ def scenario_uts() -> dict:
 def scenario_seccomp() -> dict:
     """The seccomp filter: allow, deny, and a profile that cannot be installed."""
 
-    host = layers.detect()
-    if not host.seccomp:
-        raise LayerUnavailable(host.seccomp_reason or "this host gives no seccomp")
-    arch_ok, arch_why = layers.seccomp_supported()
-    if not arch_ok:
-        raise LayerUnavailable(arch_why)
+    answer = layers.seccomp_supported()
+    if not answer.available:
+        if answer.state == results_module.UNSUPPORTED:
+            raise LayerUnavailable(answer.reason)
+        if answer.state == results_module.NOT_TESTED:
+            raise LayerNotTested(answer.reason)
+        raise LayerBroken(answer.reason)
     if not layers.libseccomp_available():
-        raise LayerUnavailable("libseccomp is not available (required for the seccomp experiment)")
+        raise LayerNotTested("libseccomp is not available (required for the seccomp experiment)")
     result: dict = {"profiles": {}}
-    for name in ("allow", "deny", "deny-fork", "invalid"):
+    for name in ("allow", "deny", "deny-fork", "invalid", "unresolvable"):
         # No layer is asked for: seccomp is a filter and not a namespace, and
         # the install sets `no_new_privs` itself.  A host that gives seccomp
         # but no user namespace still measures it.
         profile = Profile(layers=(), seccomp=name)
-        record = _run(profile)
+        record = _run(profile, measure_seccomp_refusal=name in {"invalid", "unresolvable"})
         result["profiles"][name] = record.get("seccomp")
     return result
 
@@ -672,12 +758,14 @@ def scenario_lsm() -> dict:
         "lsm": host.lsm,
         "selinux": host.selinux,
         "apparmor": host.apparmor,
-        "host_label": layers.lsm_label(),
+        "host_label": linux.lsm_label(),
         "per_layer": {},
     }
     for name in layers.ENTER_ORDER:
         answer = host.layers[name]
         if not answer.available:
+            if answer.state == results_module.FAILED:
+                raise LayerBroken(f"the {name} capability probe failed: {answer.reason}")
             result["per_layer"][name] = {"measured": False, "reason": answer.reason}
             continue
         profile = _profile(name)
@@ -713,21 +801,18 @@ def _denial_sources(host: layers.Host) -> dict:
     result: dict = {
         "selinux": host.selinux,
         "apparmor": host.apparmor,
-        "label": layers.lsm_label(),
+        "label": linux.lsm_label(),
     }
-    # A capability denial: unshare(CLONE_NEWNS) with no user namespace and no
-    # privilege.
-    try:
-        os.unshare(os.CLONE_NEWNS)
-    except OSError as exc:
-        result["capability_denial"] = {
-            "operation": "unshare(CLONE_NEWNS)",
-            "errno": exc.errno,
-            "error": exc.strerror,
-        }
-    else:
-        # It succeeded: this process had the privilege after all.
-        result["capability_denial"] = {"operation": "unshare(CLONE_NEWNS)", "allowed": True}
+    # A capability answer already measured in a child: never unshare the
+    # scenario process itself just to observe a refusal.
+    direct = host.direct["mount"]
+    result["capability_denial"] = {
+        "operation": "unshare(CLONE_NEWNS)",
+        "state": direct.state,
+        "available": direct.available,
+        "errno": direct.errno,
+        "error": direct.reason,
+    }
     # An LSM-relevant access: reading a file whose type is protected
     # (`/etc/shadow`, `shadow_t`).  Under an enforcing policy a confined domain
     # is refused; under an UNCONFINED one it may succeed - and the record says
@@ -790,7 +875,7 @@ def scenario_bwrap() -> dict:
 
     host = layers.detect()
     if not host.bwrap:
-        raise LayerUnavailable("bwrap is not on this host")
+        raise LayerNotTested("bwrap is not on this host")
     result: dict = {"bwrap": host.bwrap}
     # The default of bwrap: everything unshared.
     command = [
@@ -818,15 +903,26 @@ def scenario_bwrap() -> dict:
         "--",
         "/usr/bin/sh",
         "-c",
-        "readlink /proc/self/ns/*; grep -E '^(CapEff|NoNewPrivs|Seccomp):' /proc/self/status; "
+        'echo "uid=$(id -u)"; readlink /proc/self/ns/*; '
+        "grep -E '^(CapEff|NoNewPrivs|Seccomp):' /proc/self/status; "
         'awk \'$5=="/"{print "root " $7}\' /proc/self/mountinfo; '
         "ls /sys/class/net; cat /proc/sys/kernel/hostname",
     ]
     done = subprocess.run(command, capture_output=True, text=True, timeout=30)
+    all_namespaces, all_uid = _parse_bwrap_namespaces(done.stdout)
     result["unshare_all"] = {
         "returncode": done.returncode,
         "stdout": done.stdout,
         "stderr": done.stderr.strip(),
+        "uid": all_uid,
+        "host_uid": os.getuid(),
+        "namespaces": all_namespaces,
+        "host_namespaces": host.namespaces,
+        "capabilities": layers.compare_namespaces(
+            host.namespaces,
+            all_namespaces,
+            requested=set(layers.ENTER_ORDER),
+        ),
         # The same classification as the subset: a refusal the host made is a
         # skip, an unrelated failure is a failure.
         "refusal_reason": _bwrap_refusal(done),
@@ -866,17 +962,15 @@ def scenario_bwrap() -> dict:
         "--",
         "/usr/bin/sh",
         "-c",
-        "readlink /proc/self/ns/*",
+        'echo "uid=$(id -u)"; readlink /proc/self/ns/*',
     ]
     done = subprocess.run(command, capture_output=True, text=True, timeout=30)
-    namespaces = {}
-    for line in done.stdout.splitlines():
-        name, _, rest = line.partition(":")
-        if rest:
-            namespaces[name] = rest
+    namespaces, subset_uid = _parse_bwrap_namespaces(done.stdout)
     result["user_mount_ipc"] = {
         "returncode": done.returncode,
         "stdout": done.stdout,
+        "uid": subset_uid,
+        "host_uid": os.getuid(),
         "stderr": done.stderr.strip(),
         # The namespaces the run really made, read from its own output: the
         # exit code alone cannot tell a subset from a refusal.
@@ -885,6 +979,12 @@ def scenario_bwrap() -> dict:
         # "still the host's" and not as "absent from the listing" - bwrap lists
         # every namespace of the process, inherited ones included.
         "host_namespaces": host.namespaces,
+        "capabilities": layers.compare_namespaces(
+            host.namespaces,
+            namespaces,
+            requested={"user", "ipc"},
+            implicit={"mount"},
+        ),
         "refused": done.returncode != 0,
         # A refusal is only read as one when bwrap SAID it refused: an
         # unrelated failure - a missing file, a bad flag - also exits nonzero,
@@ -914,14 +1014,10 @@ def scenario_bwrap() -> dict:
         "--",
         "/usr/bin/sh",
         "-c",
-        "readlink /proc/self/ns/*",
+        'echo "uid=$(id -u)"; readlink /proc/self/ns/*',
     ]
     done = subprocess.run(minimal, capture_output=True, text=True, timeout=30)
-    minimal_namespaces = {}
-    for line in done.stdout.splitlines():
-        name, _, rest = line.partition(":")
-        if rest:
-            minimal_namespaces[name] = rest
+    minimal_namespaces, minimal_uid = _parse_bwrap_namespaces(done.stdout)
 
     # A refused run lists nothing, and "everything changed" would be a
     # fiction of an empty listing: the comparison is only made when the run
@@ -939,14 +1035,40 @@ def scenario_bwrap() -> dict:
     )
     result["no_namespace_asked"] = {
         "returncode": done.returncode,
+        "uid": minimal_uid,
+        "host_uid": os.getuid(),
         "stderr": done.stderr.strip(),
         "namespaces": minimal_namespaces,
         "host_namespaces": host.namespaces,
         # Which namespaces bwrap made although NONE was asked for.
         "changed": changed,
+        "capabilities": layers.compare_namespaces(
+            host.namespaces,
+            minimal_namespaces,
+            requested=set(),
+            implicit={"mount", "user"},
+        ),
         "refusal_reason": _bwrap_refusal(done),
     }
     return result
+
+
+def _parse_bwrap_namespaces(stdout: str) -> tuple[dict[str, str], int | None]:
+    """Parse the uid and `readlink /proc/self/ns/*` output of a bwrap probe."""
+
+    namespaces: dict[str, str] = {}
+    uid: int | None = None
+    for line in stdout.splitlines():
+        if line.startswith("uid="):
+            try:
+                uid = int(line.removeprefix("uid="))
+            except ValueError:
+                uid = None
+            continue
+        name, _, rest = line.partition(":")
+        if rest:
+            namespaces[name] = rest
+    return namespaces, uid
 
 
 _SUPERVISOR = r"""
@@ -968,7 +1090,8 @@ def proc_identity(pid):
         with open(f'/proc/{pid}/cmdline', 'rb') as f:
             cmdline = f.read().replace(b'\x00', b' ').decode(errors='replace')
         starttime = stat[19]
-        return {'pid': pid, 'starttime': starttime, 'comm': comm, 'cmdline': cmdline}
+        return {'pid': pid, 'starttime': starttime, 'ppid': int(stat[1]),
+                'state': stat[0], 'comm': comm, 'cmdline': cmdline}
     except OSError as exc:
         return {'pid': pid, 'missing': str(exc)}
 
@@ -1001,14 +1124,19 @@ def ident(pid=None):
     pid = os.getpid() if pid is None else pid
     with open(f'/proc/{pid}/stat') as f:
         stat = f.read().rsplit(')', 1)[1].split()
-    return {'pid': pid, 'starttime': stat[19], 'ppid': int(stat[1]), 'sid': int(stat[3])}
+    with open('/proc/self/status') as f:
+        nspid = next((line.split(':', 1)[1].split() for line in f
+                      if line.startswith('NSpid:')), [str(os.getpid())])
+    return {'pid': int(nspid[0]), 'local_pid': int(nspid[-1]),
+            'starttime': stat[19], 'ppid': int(stat[1]), 'sid': int(stat[3])}
 
 child = os.fork()
 if child == 0:
     write_json(os.path.join(ready_dir, 'descendant.ready'), ident())
     signal.pause()
 else:
-    write_json(os.path.join(ready_dir, 'leader.ready'), {'leader': ident(), 'descendant_pid': child})
+    write_json(os.path.join(ready_dir, 'leader.ready'),
+               {'leader': ident(), 'descendant_pid': child})
     signal.pause()
 '''
 
@@ -1044,18 +1172,44 @@ result = {
 }
 try:
     with open(leader_path) as f:
-        result['leader_ready'] = json.load(f)
+        leader_workload_view = json.load(f)
 except Exception as exc:
     result['leader_ready_error'] = str(exc)
+    leader_workload_view = {}
 try:
     with open(desc_path) as f:
-        result['descendant_ready'] = json.load(f)
+        descendant_workload_view = json.load(f)
 except Exception as exc:
     result['descendant_ready_error'] = str(exc)
-result['before'] = procs_with(token)
+    descendant_workload_view = {}
+before = procs_with(token)
+others = {int(pid): item for pid, item in before.items()
+          if int(pid) not in (os.getpid(), child.pid)}
+workload_processes = [item for item in others.values() if item.get('comm') != 'bwrap']
+workload_pids = {item['pid'] for item in workload_processes}
+leader_candidates = [item for item in workload_processes
+                     if item.get('ppid') not in workload_pids]
+leader_host = leader_candidates[0] if leader_candidates else None
+descendant_candidates = [item for item in workload_processes
+                         if leader_host is not None and item.get('ppid') == leader_host['pid']]
+descendant_host = descendant_candidates[0] if descendant_candidates else None
+if leader_host is None:
+    result['leader_identity_error'] = 'no host process has bwrap as its parent'
+else:
+    result['leader_ready'] = {
+        'leader': leader_host,
+        'workload_view': leader_workload_view,
+    }
+if descendant_host is None:
+    result['descendant_identity_error'] = 'no host process has the leader as its parent'
+else:
+    result['descendant_ready'] = descendant_host
+    result['descendant_workload_view'] = descendant_workload_view
+result['before'] = before
 write_json(record, result)
 os.kill(os.getpid(), 9)
 """
+
 
 def scenario_supervisor_death() -> dict:
     """The chain supervisor -> bwrap(--die-with-parent) -> workload -> descendant.
@@ -1069,7 +1223,7 @@ def scenario_supervisor_death() -> dict:
 
     host = layers.detect()
     if not host.bwrap:
-        raise LayerUnavailable("bwrap is not on this host")
+        raise LayerNotTested("bwrap is not on this host")
     results: dict = {}
     for mode in ("plain", "pid"):
         results[mode] = _supervisor_death_once(host, mode)
@@ -1088,7 +1242,7 @@ def _sandbox_python() -> str:
     for candidate in ("/usr/bin/python3", "/usr/bin/python"):
         if Path(candidate).exists():
             return candidate
-    raise LayerUnavailable("no Python interpreter is visible inside the sandbox (/usr/bin)")
+    raise LayerNotTested("no Python interpreter is visible inside the sandbox (/usr/bin)")
 
 
 def _proc_identity(pid: int) -> dict:
@@ -1120,7 +1274,38 @@ def _wait_gone(identity: dict | None, *, deadline_seconds: float) -> dict:
         if not _alive(identity):
             return {"gone": True, "samples": samples}
         time.sleep(0.05)
-    return {"gone": False, "samples": samples, "last": _proc_identity(int(identity["pid"])) if identity else None}
+    return {
+        "gone": False,
+        "samples": samples,
+        "last": _proc_identity(int(identity["pid"])) if identity else None,
+    }
+
+
+def _signal_host_identity(identity: dict, signum: int) -> dict:
+    """Signal a host process by pidfd after checking its (pid, starttime)."""
+
+    pid = identity.get("pid")
+    starttime = identity.get("starttime")
+    if not isinstance(pid, int) or starttime is None:
+        return {"sent": False, "reason": "no stable host identity"}
+    current = _proc_identity(pid)
+    if current.get("starttime") != starttime or "missing" in current:
+        return {"sent": False, "reason": "the pid no longer names the measured process"}
+    try:
+        fd = os.pidfd_open(pid)
+    except AttributeError:
+        return {"sent": False, "reason": "pidfd_open is unavailable"}
+    except OSError as exc:
+        return {"sent": False, "reason": f"pidfd_open failed: {exc}"}
+    try:
+        import signal
+
+        signal.pidfd_send_signal(fd, signum)
+        return {"sent": True, "pidfd": True}
+    except OSError as exc:
+        return {"sent": False, "reason": f"pidfd_send_signal failed: {exc}"}
+    finally:
+        os.close(fd)
 
 
 def _supervisor_death_once(host: layers.Host, mode: str) -> dict:
@@ -1178,6 +1363,8 @@ def _supervisor_death_once(host: layers.Host, mode: str) -> dict:
         record["survivor_identities"] = {str(pid): _proc_identity(pid) for pid in survivors}
         return record
     finally:
+        primary_error = sys.exc_info()[1] is not None
+        cleanup_errors: list[str] = []
         # Bounded cleanup: kill the supervisor session if it still exists, then
         # kill any remaining token-matched processes by their observed pids.
         if supervisor is not None and supervisor.poll() is None:
@@ -1186,23 +1373,24 @@ def _supervisor_death_once(host: layers.Host, mode: str) -> dict:
             with contextlib.suppress(Exception):
                 supervisor.communicate(timeout=5)
         leaked = _procs_with(token)
-        for pid in list(leaked):
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(pid, 9)
+        for _pid, identity in leaked.items():
+            _signal_host_identity(identity, 9)
         if leaked:
             deadline = time.monotonic() + 5
             while _procs_with(token) and time.monotonic() < deadline:
                 time.sleep(0.05)
             leaked_after = _procs_with(token)
-            scratch_cleanup = scratch.close()
             if leaked_after:
-                raise AssertionError(
-                    f"supervisor-death scenario leaked processes: {leaked_after}; "
-                    f"scratch_cleanup={scratch_cleanup!r}"
-                )
+                cleanup_errors.append(f"supervisor-death scenario leaked processes: {leaked_after}")
         scratch_cleanup = scratch.close()
-        if scratch_cleanup and scratch.directory.exists():
-            raise AssertionError(scratch_cleanup)
+        if scratch_cleanup:
+            cleanup_errors.append(scratch_cleanup)
+        if cleanup_errors:
+            message = "; ".join(cleanup_errors)
+            if primary_error:
+                print(message, file=sys.stderr)
+            else:
+                raise AssertionError(message)
 
 
 def _procs_with(token: str) -> dict:
@@ -1221,6 +1409,7 @@ def _procs_with(token: str) -> dict:
             found[pid] = _proc_identity(pid)
     return found
 
+
 def _bwrap_refusal(done: subprocess.CompletedProcess) -> str:
     """The reason bwrap gave for a nonzero exit, and whether it is a REFUSAL.
 
@@ -1235,8 +1424,10 @@ def _bwrap_refusal(done: subprocess.CompletedProcess) -> str:
     markers = (
         "not permitted",
         "Operation not permitted",
-        "Can't create",
-        "setting up",
+        "Can't create new user namespace",
+        "Can't create new pid namespace",
+        "Can't create new network namespace",
+        "setting up uid/gid map",
         "No permissions to create",
     )
     return message if any(marker in message for marker in markers) else f"unexpected: {message}"
@@ -1344,9 +1535,16 @@ def scenario_profiles() -> dict:
 
     host = layers.detect()
     if not host.layers["user"].available:
+        if host.layers["user"].state == results_module.FAILED:
+            raise LayerBroken(host.layers["user"].reason)
+        if host.layers["user"].state == results_module.NOT_TESTED:
+            raise LayerNotTested(host.layers["user"].reason)
         raise LayerUnavailable(host.layers["user"].reason or "this host gives no user namespace")
     result: dict = {}
     for name, names in PROFILES.items():
+        broken = [layer for layer in names if host.layers[layer].state == results_module.FAILED]
+        if broken:
+            raise LayerBroken(f"capability measurement failed for profiles: {broken}")
         missing = [layer for layer in names if not host.layers[layer].available]
         if missing:
             # A profile this host cannot measure is REPORTED as such, and not
@@ -1400,9 +1598,10 @@ def scenario_pid_paths() -> dict:
             time.sleep(0.01)
         record = json.loads(report_path.read_text()) if report_path.exists() else {}
         child = record.get("setup", {}).get("pid-child", {})
-        child_pid = child.get("child_pid")  # the HOST pid of the grandchild
+        child_pid = child.get("host_pid")  # the HOST pid of the grandchild
         result = {
             "host_pid_of_the_workload": child_pid,
+            "host_identity": child.get("host_identity"),
             "local_pid_of_the_workload": child.get("pid_in_namespace"),
             "nspid": child.get("nspid"),
             "proc_entries": child.get("proc", {}).get("entries"),
@@ -1411,22 +1610,19 @@ def scenario_pid_paths() -> dict:
         if child_pid:
             result["host_sees_it"] = Path(f"/proc/{child_pid}").exists()
             result["host_proc_nspid"] = _nspid_of(child_pid)
-            try:
-                os.kill(child_pid, 0)
-                result["host_can_signal"] = True
-            except OSError as exc:
-                result["host_can_signal"] = f"refused {exc.errno}: {exc.strerror}"
+            probe = _signal_host_identity(child.get("host_identity") or {}, 0)
+            result["host_can_signal"] = probe.get("sent", False)
+            result["host_signal_probe"] = probe
         # The namespace-local pid is NOT a host pid: if it differs from the
         # host pid, then a host kill by the local pid would reach a DIFFERENT
         # process (or nothing), and the experiment records both.  Nothing is
         # signalled here: the identities are read from /proc.
         if child_pid and child.get("pid_in_namespace") is not None:
             local = child.get("pid_in_namespace")
-            result["local_equals_host"] = local == child_pid
             result["a_host_kill_by_the_local_pid_would_reach"] = _what_pid_is(local)
             # The identity of the workload itself, so that the test compares
             # the local pid with the workload and not with a name of this host.
-            workload_identity = _what_pid_is(child_pid)
+            workload_identity = child.get("host_identity") or _what_pid_is(child_pid)
             result["workload_identity"] = workload_identity
             # The IDENTITY that survives reuse is (pid, start time) and not the
             # pid: the kernel reuses pids, so a consumer that keeps only the
@@ -1459,12 +1655,12 @@ def scenario_pid_paths() -> dict:
         # The stop path: the host kills the workload by its HOST pid, and the
         # runner (its parent) reaps it.
         if child_pid:
-            try:
-                os.kill(child_pid, 9)
-                result["stop"] = "killed by the host pid"
-            except OSError as exc:
-                result["stop"] = f"refused {exc.errno}: {exc.strerror}"
-        result["runner_reaped"] = layers.reap(pid)
+            workload_identity = result.get("workload_identity") or _proc_identity(child_pid)
+            result["stop"] = _signal_host_identity(workload_identity, 9)
+            result["stop_observed"] = _wait_gone(workload_identity, deadline_seconds=5)
+        reaped = layers.reap_status(pid)
+        result["runner_reaped"] = reaped["state"]
+        result["runner_exit"] = reaped
         # Only a reaped (or already gone) runner is one this process no longer
         # owns: a reap that TIMED OUT leaves a live child, and the finally gets
         # one more bounded attempt instead of being skipped.
@@ -1485,7 +1681,10 @@ def scenario_pid_paths() -> dict:
                 )
         result_scratch = scratch.close()
         if result_scratch:
-            print(result_scratch, file=sys.stderr)
+            if result:
+                result["scratch_cleanup_error"] = result_scratch
+            else:
+                print(result_scratch, file=sys.stderr)
 
 
 def _nspid_of(pid: int) -> str:
@@ -1546,16 +1745,18 @@ def scenario_target_model() -> dict:
     import os
 
     if os.geteuid() != 0:
-        raise LayerUnavailable("the target model needs a root Supervisor (euid 0); this process is unprivileged")
+        raise LayerNotTested(
+            "the target model needs a root Supervisor (euid 0); this process is unprivileged"
+        )
     cg = __import__("pathlib").Path("/sys/fs/cgroup")
     if not (cg / "cgroup.controllers").exists():
-        raise LayerUnavailable("cgroup v2 is not mounted")
+        raise LayerNotTested("cgroup v2 is not mounted")
     probe = cg / "poc-target-probe"
     try:
         probe.mkdir()
         probe.rmdir()
     except OSError as exc:
-        raise LayerUnavailable(f"not inside a delegated cgroup subtree: {exc}")
+        raise LayerNotTested(f"not inside a delegated cgroup subtree: {exc}") from exc
     host_rec = scenario_host()
     direct = {name: bool(ans.get("available")) for name, ans in host_rec["layers"].items()}
     after = host_rec.get("layers_after_no_new_privs", {})
@@ -1565,10 +1766,12 @@ def scenario_target_model() -> dict:
         "uid": os.getuid(),
         "direct": direct,
         "after_credential_baseline": after_available,
-        "note": ("Layers that are available directly but not after the baseline "
-                 "require a different ordering or extra privileges; layers "
-                 "available only inside a user namespace are recorded separately "
-                 "by scenario_host / scenario_user and are NOT the target model."),
+        "note": (
+            "Layers that are available directly but not after the baseline "
+            "require a different ordering or extra privileges; layers "
+            "available only inside a user namespace are recorded separately "
+            "by scenario_host / scenario_user and are NOT the target model."
+        ),
     }
 
 
@@ -1579,7 +1782,6 @@ def scenario_network_fds() -> dict:
     descriptors opened before unshare.  This scenario reports whether an
     inherited TCP socket remains usable.
     """
-    import os
     import socket
 
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -1631,13 +1833,39 @@ def main(argv: list[str]) -> int:
     try:
         record = SCENARIOS[argv[0]]()
     except LayerUnavailable as exc:
-        print(json.dumps({"unsupported": str(exc)}), flush=True)
-        return UNSUPPORTED_EXIT
+        # A confirmed refusal is `unsupported` -- but only with the kernel's
+        # errno as evidence. LayerUnavailable carries its reason; an
+        # inconclusive probe (errno None, see host.Answer) must never reach
+        # here as a refusal: scenarios raise it only from measured answers.
+        record = results_module.unsupported(str(exc)).record()
+        record["unsupported"] = str(exc)
+        print(json.dumps(record), flush=True)
+        return results_module.exit_code_for(record)
+    except LayerNotTested as exc:
+        record = results_module.not_tested(str(exc)).record()
+        print(json.dumps(record), flush=True)
+        return results_module.exit_code_for(record)
     except LayerBroken as exc:
-        print(json.dumps({"broken": str(exc)}), flush=True)
-        return 1
+        record = results_module.failed(str(exc)).record()
+        record["broken"] = str(exc)
+        print(json.dumps(record), flush=True)
+        return results_module.exit_code_for(record)
+    except Exception as exc:
+        import traceback
+
+        record = results_module.failed(
+            f"the measurement crashed: {type(exc).__name__}: {exc}",
+            traceback="\n".join(traceback.format_exc().splitlines()[-20:]),
+        ).record()
+        record["broken"] = repr(exc)
+        print(json.dumps(record), flush=True)
+        return results_module.exit_code_for(record)
     print(json.dumps(record), flush=True)
-    return 0
+    # Records that carry a state (parity, integration) map through the one
+    # classifier; plain measurement records are `supported` measurements.
+    if isinstance(record, dict) and "state" in record:
+        return results_module.exit_code_for(record)
+    return results_module.EXIT_OK
 
 
 if __name__ == "__main__":

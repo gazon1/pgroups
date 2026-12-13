@@ -70,13 +70,18 @@ PROFILES: dict[str, Profile] = {
     "deny": Profile("deny", SCMP_ACT_ALLOW, ("mount", "umount2", "unshare", "setns")),
     # Deny fork/clone family so workflow probe can prove breakage.
     "deny-fork": Profile("deny-fork", SCMP_ACT_ALLOW, ("clone", "clone3", "fork", "vfork")),
+    # A requested rule that libseccomp cannot resolve must fail the compile;
+    # it is a policy error, not a rule that may be silently skipped.
+    "unresolvable": Profile(
+        "unresolvable", SCMP_ACT_ALLOW, ("this_syscall_does_not_exist_for_the_experiment",)
+    ),
     # Invalid profile is represented by an explicit construction error.
 }
 
 
 def available() -> tuple[bool, str]:
     try:
-        lib = _load()
+        _load()
     except SeccompUnavailable as exc:
         return False, str(exc)
     # Also verify no_new_privs+load is possible? The host probe does that.
@@ -106,20 +111,19 @@ def compile_filter(profile: str):
     if not ctx:
         raise SeccompError("seccomp_init failed")
     try:
+        resolved = 0
         for name in spec.deny:
-            try:
-                nr = _resolve(lib, name)
-            except SeccompError:
-                # Some names are arch-specific aliases; ignore unresolved ones
-                # except when none of the critical names resolve.
-                continue
+            # Every name in a profile is mandatory policy. An unresolved name
+            # is an error, never a silently skipped rule: a filter that
+            # quietly dropped the deny it was asked for would report success
+            # with weaker protection than requested (I6, fail-closed).
+            nr = _resolve(lib, name)
+            resolved += 1
             rc = lib.seccomp_rule_add(ctx, SCMP_ACT_ERRNO_EPERM, nr, 0)
             if rc != 0:
                 raise SeccompError(f"seccomp_rule_add failed for {name} (nr={nr}): rc={rc}")
-        # For deny-fork we must ensure at least one syscall was actually denied.
-        if spec.deny and profile == "deny-fork":
-            # clone exists on all Linux arches we care about; verify it resolved.
-            _resolve(lib, "clone")
+        if spec.deny and resolved == 0:
+            raise SeccompError(f"no deny rules could be built for profile {profile!r}")
         return lib, ctx
     except Exception:
         lib.seccomp_release(ctx)
@@ -133,8 +137,10 @@ def release(lib: ctypes.CDLL, ctx) -> None:
 def install(profile: str) -> dict:
     """Compile and install a seccomp profile. Fails closed."""
 
-    if os.uname().machine not in {"x86_64", "aarch64"}:
-        raise SeccompError(f"unsupported architecture: {os.uname().machine}")
+    # No architecture whitelist of our own: libseccomp resolves names for
+    # the native architecture, and a name it cannot resolve fails closed
+    # above. A hand-kept arch list would only add a second, wronger source
+    # of truth next to the library's.
 
     # no_new_privs is mandatory before unprivileged seccomp install.
     libc = ctypes.CDLL(None, use_errno=True)

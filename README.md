@@ -182,7 +182,7 @@ These things, and nothing else:
 | `ProcessPolicy` | how to supervise it: deadline, streams, byte caps, termination strategy |
 | `run_command` | the convenience entry point: argv + keyword options, then `run()` |
 | `run` | the core entry point that starts the child and owns its lifecycle |
-| `RawResult` | what the run produced: bytes, a return code, one typed outcome |
+| `RawResult` | the base class of the concrete outcome-bearing results |
 | `stop_left_running` | how a caller ends a child that refused the signal and was handed back |
 | `left_running_of` | how a caller gets the child a failed run could not stop |
 | `capabilities` | what the platform backend does on this host, and what it cannot do |
@@ -628,13 +628,29 @@ The set is closed, and each end is its own type:
 | `IncompleteCapture` | the child finished, but the capture did not: the pipe never reached EOF, usually because a descendant held it open | the child's own |
 | `SpawnFailed` | it never started | none |
 
+`RawResult` is a closed union of outcome-bearing classes, so `match`/`case`
+branches on the run directly:
+
+```python
+match result:
+    case Exited(returncode=0):
+        print(result.returncode, result.stdout)
+    case TimedOut(left_running=None):
+        print("timed out")
+    case SpawnFailed(kind=SpawnFailureKind.MISSING_EXECUTABLE):
+        print("the command does not exist")
+```
+
+`result.outcome` remains available for existing code; for a concrete result
+it is the result itself.
+
 ### The result refuses the combinations it does not allow
 
-`RawResult` validates itself: an exited run always carries the child's own
-exit status, a run we stopped never carries one, a spawn failure carries
-neither an exit status nor any output, and the captured output is bytes. A
-value that could not come out of a run is refused where it is built, and not
-in every consumer that reads it.
+The concrete results validate themselves: an exited run always carries the
+child's own exit status, a run we stopped never carries one, a spawn failure
+carries neither an exit status nor any output, and the captured output is
+bytes. A value that could not come out of a run is refused where it is built,
+and not in every consumer that reads it.
 
 A spawn failure is NOT a non-zero exit, and it says why: `SpawnFailureKind`
 separates a missing executable (a name that does not exist) from a permission

@@ -29,18 +29,16 @@ required for the root Supervisor of #14 - it is not measured here.
 from __future__ import annotations
 
 import contextlib
-import ctypes
 import json
 import os
-import pwd
 import shutil
-import socket
-import struct
 import subprocess
 import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+import seccomp as seccomp_module
 
 ENTER_ORDER = ("user", "mount", "pid", "net", "ipc", "uts")
 """The order the layers are entered in.
@@ -69,23 +67,13 @@ NS_FILE = {
     "uts": "uts",
 }
 
-MS_BIND = 4096
-MS_REMOUNT = 32
-MS_RDONLY = 1
-MS_REC = 16384
-MS_PRIVATE = 1 << 18
-"""mount(2): the flags of a private mount, recursively.
-
-A mount namespace whose root is SHARED propagates its mounts BACK to the
-host: the setup order is `mount --make-rprivate /` BEFORE anything is
-mounted, and the experiment measures the propagation it inherits instead of
-assuming it.
-"""
-
-
 
 class LayerUnavailable(Exception):
     """The host will not give this layer, and the reason is the message."""
+
+
+class LayerNotTested(Exception):
+    """A prerequisite is absent, so the measurement did not happen."""
 
 
 class LayerBroken(Exception):
@@ -96,19 +84,14 @@ class ProbeCrashed(Exception):
     """The probe child died without saying what it measured."""
 
 
-# Host detection, namespace inode reading, seccomp compilation/installation and
-# capability probes live in host.py.
+# Host detection, namespace inode reading and capability probes live in
+# host.py; they are re-exported here because every consumer of this
+# experiment (scenarios, runner, tests) reaches them through `layers`.
 from host import (  # noqa: E402
+    PR_SET_NO_NEW_PRIVS,
     Answer,
     Host,
-    PR_SET_NO_NEW_PRIVS,
-    SeccompCompileError,
-    SeccompRefused,
-    _can_unshare,
-    _can_unshare_in_userns,
-    _probe,
     _subid,
-    compile_seccomp,
     detect,
     inode,
     libc,
@@ -117,6 +100,18 @@ from host import (  # noqa: E402
     seccomp_supported,
 )
 
+__all__ = [
+    "PR_SET_NO_NEW_PRIVS",
+    "Answer",
+    "Host",
+    "_subid",
+    "detect",
+    "inode",
+    "libc",
+    "libseccomp_available",
+    "ns_inodes",
+    "seccomp_supported",
+]
 
 
 @dataclass
@@ -131,7 +126,7 @@ class Profile:
 
     layers: tuple[str, ...] = ()
     uid_map: str = "single"  # "single" or "range"
-    seccomp: str | None = None  # None, "allow", "deny", "invalid"
+    seccomp: str | None = None  # None or a name in seccomp.PROFILES
 
     def __post_init__(self) -> None:
         unknown = [layer for layer in self.layers if layer not in CLONE]
@@ -139,13 +134,63 @@ class Profile:
             raise ValueError(f"unknown layers: {unknown}")
         if self.uid_map not in ("single", "range"):
             raise ValueError(f"unknown uid_map: {self.uid_map!r}")
-        if self.seccomp not in (None, "allow", "deny", "deny-fork", "invalid"):
+        if self.seccomp not in (None, "invalid") and self.seccomp not in seccomp_module.PROFILES:
             raise ValueError(f"unknown seccomp profile: {self.seccomp!r}")
         if self.uid_map == "range" and "user" not in self.layers:
             raise ValueError("a uid range needs a user namespace")
 
     def record(self) -> dict:
         return {"layers": list(self.layers), "uid_map": self.uid_map, "seccomp": self.seccomp}
+
+
+def compare_namespaces(
+    host_ns: dict,
+    observed_ns: dict,
+    *,
+    requested: set[str],
+    implicit: set[str] | None = None,
+    pid_from_children: bool = False,
+) -> dict:
+    """Compare requested namespaces with the ones actually present.
+
+    The comparison is by namespace inode. An unreadable side is `unknown`,
+    never `changed` or `unchanged`; backend-created namespaces are reported
+    separately instead of being mistaken for namespaces the caller requested.
+    """
+
+    implicit = implicit or set()
+    changed: dict[str, bool | None] = {}
+    errors: dict[str, object] = {}
+    for name, key in NS_FILE.items():
+        observed_key = "pid_for_children" if name == "pid" and pid_from_children else key
+        host_value = host_ns.get(key)
+        observed_value = observed_ns.get(observed_key)
+        if not isinstance(host_value, str):
+            changed[name] = None
+            errors[f"host.{key}"] = host_value
+            continue
+        if not isinstance(observed_value, str):
+            changed[name] = None
+            errors[f"observed.{observed_key}"] = observed_value
+            continue
+        changed[name] = inode(host_value) != inode(observed_value)
+
+    effective = [name for name, value in changed.items() if value is True]
+    unknown = [name for name, value in changed.items() if value is None]
+    missing_requested = [name for name in sorted(requested) if changed.get(name) is False]
+    undeclared_effective = [
+        name for name in effective if name not in requested and name not in implicit
+    ]
+    return {
+        "requested": sorted(requested),
+        "implicit": sorted(implicit),
+        "effective": effective,
+        "changed": changed,
+        "unknown": unknown,
+        "errors": errors,
+        "missing_requested": missing_requested,
+        "undeclared_effective": undeclared_effective,
+    }
 
 
 def _write(path: str, text: str) -> None:
@@ -208,6 +253,8 @@ def write_report(path: str, report: dict) -> None:
     """
 
     target = Path(path)
+    import json
+
     temporary = target.with_name(f".{target.name}.{os.getpid()}.tmp")
     temporary.write_text(json.dumps(report))
     os.replace(temporary, target)
@@ -258,8 +305,25 @@ def spawn(profile: Profile, spec: dict, scratch: Path, argv: list[str] | None = 
     os.close(up_write)
     os.close(go_read)
     if "user" in profile.layers:
-        os.read(up_read, 1)
+        # Bounded handshake: a child that never signals would block this
+        # read forever, leaking the child (and its pipes) past every
+        # caller's timeout budget.
+        import select as _select
+
+        ready, _, _ = _select.select([up_read], [], [], 10.0)
+        if not ready:
+            os.close(up_read)
+            os.close(go_write)
+            reap(pid)
+            raise LayerBroken("the child never signalled its user namespace within 10s")
+        signal = os.read(up_read, 1)
         os.close(up_read)
+        if signal != b"U":
+            os.close(go_write)
+            reap(pid)
+            raise LayerBroken(
+                f"the child signalled {signal!r} instead of entering its user namespace"
+            )
         try:
             _map_user_namespace(pid, profile.uid_map)
         except (LayerUnavailable, LayerBroken, OSError, subprocess.TimeoutExpired) as exc:
@@ -289,8 +353,8 @@ def spawn(profile: Profile, spec: dict, scratch: Path, argv: list[str] | None = 
     return pid
 
 
-def reap(pid: int, timeout: float = 10.0) -> str:
-    """Wait for a child, bounded, and say what happened: REAPED/GONE/TIMED OUT.
+def reap_status(pid: int, timeout: float = 10.0) -> dict:
+    """Wait for a child, bounded, and report its exit as well as the reap.
 
     The wait is bounded on both sides: a child that does not end within the
     timeout is killed, and the kill is followed by another BOUNDED wait - a
@@ -301,239 +365,41 @@ def reap(pid: int, timeout: float = 10.0) -> str:
     """
 
     deadline = time.monotonic() + timeout
+    killed = False
     while True:
         try:
-            waited, _status = os.waitpid(pid, os.WNOHANG)
+            waited, status = os.waitpid(pid, os.WNOHANG)
         except ChildProcessError:
-            return "GONE"
+            return {"state": "GONE"}
         if waited == pid:
-            return "REAPED"
+            return _reaped(status)
         if time.monotonic() >= deadline:
             break
         time.sleep(0.01)
     with contextlib.suppress(OSError):
         os.kill(pid, 9)
+        killed = True
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
         try:
-            waited, _status = os.waitpid(pid, os.WNOHANG)
+            waited, status = os.waitpid(pid, os.WNOHANG)
         except ChildProcessError:
-            return "GONE"
+            return {"state": "GONE", "killed": killed}
         if waited == pid:
-            return "REAPED"
+            return {**_reaped(status), "killed": killed}
         time.sleep(0.01)
-    return "TIMED OUT"
+    return {"state": "TIMED OUT", "killed": killed}
 
 
-def set_lo_up() -> dict:
-    """Bring the loopback interface up, and say what the kernel did.
-
-    The flags of `lo` are read, `IFF_UP` is set on top of them, and the flags
-    are read back: a write of the flags that are already there changes
-    nothing, and the up interface is the one with `IFF_UP` in its flags after
-    the write - not the one whose ioctl returned zero.
-    """
-
-    import fcntl
-
-    flags_before = _lo_flags()
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        request = struct.pack("16sH", b"lo", flags_before | IFF_UP) + b"\x00" * 22
-        try:
-            fcntl.ioctl(sock, 0x8914, request)  # SIOCSIFFLAGS
-        except OSError as exc:
-            return {"before": flags_before, "up": False, "errno": exc.errno, "error": exc.strerror}
-        after = _lo_flags()
-        return {"before": flags_before, "after": after, "up": bool(after & IFF_UP)}
-    finally:
-        sock.close()
+def _reaped(status: int) -> dict:
+    if os.WIFEXITED(status):
+        return {"state": "REAPED", "exit_code": os.WEXITSTATUS(status), "signal": None}
+    if os.WIFSIGNALED(status):
+        return {"state": "REAPED", "exit_code": None, "signal": os.WTERMSIG(status)}
+    return {"state": "REAPED", "exit_code": None, "signal": None, "raw_status": status}
 
 
-IFF_UP = 0x1
-IFF_LOOPBACK = 0x8
+def reap(pid: int, timeout: float = 10.0) -> str:
+    """Wait for a child, bounded, and say what happened."""
 
-
-def _lo_flags() -> int:
-    import fcntl
-
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        request = struct.pack("16sH", b"lo", 0) + b"\x00" * 22
-        answer = fcntl.ioctl(sock, 0x8913, request)  # SIOCGIFFLAGS
-        return struct.unpack("16sH", answer[:18])[1]
-    finally:
-        sock.close()
-
-
-def egress_probe(address: tuple[str, int] = ("8.8.8.8", 53)) -> dict:
-    """Whether a datagram socket could be connected, and why not.
-
-    A UDP connect sends nothing: it asks the routing table.  That is the
-    difference between "an empty namespace" and "an enforced deny policy":
-    an empty namespace has no route, and a namespace that can still join
-    the host's would route.
-    """
-
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        sock.connect(address)
-        return {"connected": True, "address": list(address)}
-    except OSError as exc:
-        return {
-            "connected": False,
-            "address": list(address),
-            "errno": exc.errno,
-            "error": exc.strerror,
-        }
-    finally:
-        sock.close()
-
-
-def loopback_probe() -> dict:
-    """Whether the loopback interface actually carries traffic.
-
-    The interface being listed and being UP are two facts, and neither of
-    them is "the loopback works".  A listener on 127.0.0.1 is made and a
-    client connects to it: with `lo` DOWN the connect fails, with it UP it
-    succeeds - and that is the behaviour, not the flag.
-    """
-
-    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        server.bind(("127.0.0.1", 0))
-        server.listen(1)
-        address = server.getsockname()
-        client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            client.settimeout(2)
-            client.connect(address)
-            return {"connected": True, "address": list(address)}
-        except OSError as exc:
-            return {
-                "connected": False,
-                "address": list(address),
-                "errno": exc.errno,
-                "error": exc.strerror,
-            }
-        finally:
-            client.close()
-    finally:
-        server.close()
-
-
-def interfaces() -> list[str]:
-    """The network interfaces of THIS process, as the socket layer names them.
-
-    `/sys/class/net` is NOT used on purpose: sysfs is a mount of the host
-    and it keeps showing the host's interfaces inside a new network
-    namespace unless it is remounted, so a listing of it would say that an
-    empty namespace still has every interface of the host.  The kernel's
-    own answer about this process is `if_nameindex(3)`.
-    """
-
-    try:
-        return sorted(name for _index, name in socket.if_nameindex())
-    except OSError:
-        return []
-
-
-def mountinfo() -> list[dict]:
-    """The mount table of this process, parsed enough to read propagation.
-
-    Each row says the mount point and the PROPAGATION fields of the entry:
-    `shared:N`, `master:N` and `propagate_from:N` are the optional fields
-    between the mount options and the separator, and an entry with none of
-    them is private.
-    """
-
-    rows: list[dict] = []
-    try:
-        lines = Path("/proc/self/mountinfo").read_text().splitlines()
-    except OSError:
-        return rows
-    for line in lines:
-        left, _, right = line.partition(" - ")
-        fields = left.split()
-        if len(fields) < 6:
-            continue
-        optional = fields[6:]
-        propagation = [
-            field
-            for field in optional
-            if field.split(":")[0] in ("shared", "master", "propagate_from", "unbindable")
-        ]
-        rows.append(
-            {
-                "mount_point": fields[4],
-                "propagation": propagation,
-                "fstype": right.split()[0] if right else "",
-                "options": fields[5],
-            }
-        )
-    return rows
-
-
-def mount(
-    source: str | None, target: str, fstype: str | None, flags: int, data: str | None = None
-) -> None:
-    """mount(2), with the errno raised as an OSError."""
-
-    handle = libc()
-    result = handle.mount(
-        source.encode() if source else None,
-        target.encode(),
-        fstype.encode() if fstype else None,
-        flags,
-        data.encode() if data else None,
-    )
-    if result != 0:
-        err = ctypes.get_errno()
-        raise OSError(err, os.strerror(err))
-
-
-def make_root_private() -> None:
-    """Make the mount namespace's root private, recursively.
-
-    This is the FIRST thing a mount namespace does, or a mount made in it
-    can propagate back to the host's shared mount.
-    """
-
-    mount(None, "/", None, MS_REC | MS_PRIVATE)
-
-
-def sethostname(name: str) -> None:
-    handle = libc()
-    if handle.sethostname(name.encode(), len(name)) != 0:
-        err = ctypes.get_errno()
-        raise OSError(err, os.strerror(err))
-
-
-def shmget(size: int = 4096) -> int:
-    """Create a System V shared memory segment in this IPC namespace."""
-
-    handle = libc()
-    handle.shmget.restype = ctypes.c_int
-    identifier = handle.shmget(0, ctypes.c_size_t(size), 0o1000 | 0o600)
-    if identifier < 0:
-        err = ctypes.get_errno()
-        raise OSError(err, os.strerror(err))
-    return identifier
-
-
-def sysvipc(kind: str = "shm") -> list[str]:
-    try:
-        lines = Path(f"/proc/sysvipc/{kind}").read_text().splitlines()
-    except OSError:
-        return []
-    return lines[1:] if lines else []
-
-
-def lsm_label() -> str:
-    try:
-        return Path("/proc/self/attr/current").read_text().strip()
-    except OSError as exc:
-        return f"<unreadable: {exc}>"
-
-
-
+    return str(reap_status(pid, timeout)["state"])

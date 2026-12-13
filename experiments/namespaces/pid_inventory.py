@@ -20,9 +20,9 @@ from __future__ import annotations
 
 import ast
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
 
 HOST_OPS = {
     "kill": "signal",
@@ -139,17 +139,24 @@ def audit_paths(paths: Iterable[Path], repo_root: Path | None = None) -> list[Ca
                 (r"/proc/\{[^}]*pid", "procfs", "procfs path keyed by PID variable"),
                 (r"/proc/\$\{?PID", "procfs", "procfs path keyed by PID variable"),
                 (r"cgroup\.procs", "cgroup", "cgroup.procs contains host PIDs"),
-                (r"systemctl\s+(kill|stop|show|status)", "systemd", "systemd control path uses host PID/unit identity"),
+                (
+                    r"systemctl\s+(kill|stop|show|status)",
+                    "systemd",
+                    "systemd control path uses host PID/unit identity",
+                ),
             ):
                 if re.search(pattern, stripped):
                     # Avoid duplicating obvious AST call lines where possible.
                     key = (rel, i, op + ":" + pattern[:10])
                     if key in seen:
                         continue
-                    # Skip pure string literals in tests that mention patterns? keep them; audit is evidence.
+                    # Pure string literals in tests are kept: the audit is evidence,
+                    # not a verdict.
                     seen.add(key)
                     identity, base = _classify(stripped, rel)
-                    findings.append(Callsite(rel, i, op, stripped, identity, base + f"; matched {note}"))
+                    findings.append(
+                        Callsite(rel, i, op, stripped, identity, base + f"; matched {note}")
+                    )
 
     return sorted(findings, key=lambda c: (c.path, c.line, c.operation, c.snippet))
 

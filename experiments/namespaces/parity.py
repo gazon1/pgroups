@@ -17,21 +17,21 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-import sys
 from pathlib import Path
 from typing import Any
 
-from results import Result, failed, not_tested, supported, unsupported
+from results import Result, failed, missing_prerequisite, unsupported
+
+# The consumer ref this experiment pins. It is the same ref the repository's
+# compatibility matrix measures against (docs/compatibility-matrix.md), so
+# parity is never measured against whatever checkout happens to be nearby
+# when a different ref was asked for. Set AGENT_ISOLATION_REF to override
+# deliberately -- and say so in the record.
+PINNED_REF = "61773d3fa53cb4159c1016f9064cc9757e1dd7f4"
 
 
 def _consumer_repo() -> tuple[Path | None, Result | None]:
     raw = os.environ.get("AGENT_ISOLATION_REPO")
-    required = os.environ.get("NAMESPACE_EXPERIMENT_REQUIRED", "").lower() in {
-        "1",
-        "true",
-        "yes",
-        "required",
-    }
     if raw:
         repo = Path(raw)
         if not (repo / "src" / "agent_isolation").is_dir():
@@ -40,21 +40,61 @@ def _consumer_repo() -> tuple[Path | None, Result | None]:
                 repo=str(repo),
             )
             return None, result
+        expected = os.environ.get("AGENT_ISOLATION_REF", PINNED_REF)
+        head = _git_head(repo)
+        if head is None:
+            return None, failed(
+                f"AGENT_ISOLATION_REPO is not a git checkout whose ref can be verified: {repo}",
+                repo=str(repo),
+                pinned_ref=expected,
+            )
+        if expected and not head.startswith(expected) and not expected.startswith(head):
+            return None, failed(
+                f"AGENT_ISOLATION_REPO is at {head}, not the pinned ref {expected}",
+                repo=str(repo),
+                head=head,
+                pinned_ref=expected,
+            )
         return repo, None
-    if required:
-        return None, failed(
-            "AGENT_ISOLATION_REPO is required in required CI mode but is not set"
-        )
-    return None, not_tested(
+    return None, missing_prerequisite(
         "agent-isolation consumer was not provided; set AGENT_ISOLATION_REPO to measure parity"
     )
 
 
-def _real_argv(repo: Path) -> tuple[list[str] | None, Result | None]:
+def _git_head(repo: Path) -> str | None:
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return None
+    if done.returncode != 0:
+        return None
+    return done.stdout.strip() or None
+
+
+def _real_argv(
+    repo: Path, dev_home: Path, tree: Path, agent_home: Path
+) -> tuple[dict[str, Any] | None, Result | None]:
     script = (
         "import json\n"
-        "from agent_isolation import namespace\n"
-        "print(json.dumps(namespace.runtime_baseline()))\n"
+        "from pathlib import Path\n"
+        "from agent_isolation.config import Config\n"
+        "from agent_isolation.policy import ExecutionPlan\n"
+        "from agent_isolation.namespace import (\n"
+        "    BWRAP, MECHANISM, namespace_argv, unavailable_reason,\n"
+        ")\n"
+        f"dev_home = Path({str(dev_home)!r})\n"
+        f"tree = Path({str(tree)!r})\n"
+        f"agent_home = Path({str(agent_home)!r})\n"
+        "cfg = Config(dev_name='poc-dev', dev_home=dev_home)\n"
+        "plan = ExecutionPlan(read_write_paths=(tree,))\n"
+        "argv = namespace_argv(cfg, plan, agent_home, {}, cwd=tree)\n"
+        "print(json.dumps({'mechanism': MECHANISM, 'bwrap': BWRAP, "
+        "'reason': unavailable_reason(), 'argv': argv}))\n"
     )
     try:
         done = subprocess.run(
@@ -68,7 +108,7 @@ def _real_argv(repo: Path) -> tuple[list[str] | None, Result | None]:
         return None, failed(f"uv is not available for consumer parity: {exc}", repo=str(repo))
     except subprocess.TimeoutExpired as exc:
         return None, failed(
-            f"reading agent-isolation runtime_baseline timed out after {exc.timeout}s",
+            f"reading agent-isolation namespace contract timed out after {exc.timeout}s",
             repo=str(repo),
             stdout=(exc.stdout or "")[-4000:],
             stderr=(exc.stderr or "")[-4000:],
@@ -78,28 +118,46 @@ def _real_argv(repo: Path) -> tuple[list[str] | None, Result | None]:
 
     if done.returncode != 0:
         return None, failed(
-            "agent-isolation runtime_baseline could not be read",
+            "agent-isolation namespace contract could not be read",
             repo=str(repo),
             returncode=done.returncode,
             stdout=done.stdout[-4000:],
             stderr=done.stderr[-4000:],
         )
     try:
-        argv = json.loads(done.stdout.strip().splitlines()[-1])
+        contract = json.loads(done.stdout.strip().splitlines()[-1])
     except (ValueError, IndexError) as exc:
         return None, failed(
-            f"agent-isolation runtime_baseline output is not JSON: {exc}",
+            f"agent-isolation namespace contract output is not JSON: {exc}",
             repo=str(repo),
             stdout=done.stdout[-4000:],
             stderr=done.stderr[-4000:],
         )
-    if not isinstance(argv, list) or not all(isinstance(x, str) for x in argv):
+    if not isinstance(contract, dict):
         return None, failed(
-            "agent-isolation runtime_baseline did not return a list[str]",
+            "agent-isolation namespace contract is not a JSON object",
+            repo=str(repo),
+            value=contract,
+        )
+    bwrap = contract.get("bwrap")
+    if not isinstance(bwrap, str) or not os.access(bwrap, os.X_OK):
+        return None, missing_prerequisite(
+            f"agent-isolation Bubblewrap binary is not executable: {bwrap!r}",
+            repo=str(repo),
+            bwrap=bwrap,
+        )
+    reason = contract.get("reason")
+    if reason:
+        return None, unsupported(str(reason), repo=str(repo))
+    argv = contract.get("argv")
+    if not isinstance(argv, list) or not all(isinstance(item, str) for item in argv):
+        return None, failed(
+            "agent-isolation namespace_argv did not return a list[str]",
             repo=str(repo),
             value=argv,
         )
-    return argv, None
+    contract["argv"] = argv
+    return contract, None
 
 
 _PROBE = r"""
@@ -118,14 +176,13 @@ except OSError as exc:
 else:
     result["usr_write_errno"] = None
     os.unlink("/usr/.poc-parity-write")
-# 3. The tmpfs-then-bind ordering: `home` was hidden behind a tmpfs, and a
-#    file under it was bound LATER from its original path - so the bind's
-#    SOURCE was resolved in the original root.
+# 3. The developer's home is a tmpfs, while the declared project tree is
+#    bound later from its original path by the real consumer argv.
 result["home_is_tmpfs"] = os.path.ismount(HOME)
 try:
-    result["bound_file"] = open(SECRET).read()
+    result["project_file"] = open(SECRET).read()
 except OSError as exc:
-    result["bound_file"] = f"refused {exc.errno}: {exc.strerror}"
+    result["project_file"] = f"refused {exc.errno}: {exc.strerror}"
 # 4. Symlink resolution inside the sandbox.
 os.symlink("usr", "/poc-link") if not os.path.lexists("/poc-link") else None
 result["link_reads_as"] = os.readlink("/poc-link")
@@ -138,7 +195,7 @@ result["root_propagation"] = [f for f in optional
                               if f.split(":")[0] in ("shared", "master", "propagate_from")]
 # 6. Namespaces agent-isolation does not unshare keep the host's inode.
 result["ns"] = {}
-for name in ("pid", "net", "ipc", "uts"):
+for name in ("user", "mnt", "pid", "net", "ipc", "uts", "cgroup"):
     try:
         result["ns"][name] = os.readlink(f"/proc/self/ns/{name}")
     except OSError as exc:
@@ -155,48 +212,86 @@ def _record(state: str, reason: str = "", **evidence: Any) -> dict[str, Any]:
     return record
 
 
+def _record_from_result(result: Result, **evidence: Any) -> dict[str, Any]:
+    record = result.record()
+    record["measured"] = result.state == "supported"
+    record.update(evidence)
+    return record
+
+
 def measure() -> dict[str, Any]:
     """Run agent-isolation's sandbox shape and report what it guarantees."""
 
     repo, repo_result = _consumer_repo()
     if repo_result is not None:
-        return _record(repo_result.state, repo_result.reason, **repo_result.evidence)
+        return _record_from_result(repo_result)
 
     assert repo is not None
-    baseline, baseline_result = _real_argv(repo)
-    if baseline_result is not None:
-        return _record(baseline_result.state, baseline_result.reason, **baseline_result.evidence)
-    assert baseline is not None
+    import tempfile
 
-    bwrap = shutil_which("bwrap")
-    if not bwrap:
-        return _record("unsupported", "bwrap is not on this host", repo=str(repo))
+    import linux
 
-    scratch = Path(os.environ.get("TMPDIR", "/tmp")) / f"poc-parity-{os.getpid()}"
-    scratch.mkdir(parents=True, exist_ok=True)
-    home = scratch / "home"
-    home.mkdir(exist_ok=True)
-    secret = home / "secret"
+    # An isolated, uniquely-named scratch that is removed whatever happens:
+    # a fixed name under /tmp would collide with a parallel run and leak
+    # on every failure path.
+    scratch = Path(tempfile.mkdtemp(prefix="poc-parity-"))
+    try:
+        result = _measure_scratch(repo, scratch)
+    except Exception as exc:
+        result = _record("failed", f"parity measurement crashed: {exc!r}", repo=str(repo))
+    finally:
+        cleanup_error = linux.remove_tree(scratch)
+    if cleanup_error:
+        if result.get("state") == "supported":
+            result["state"] = "failed"
+            result["measured"] = False
+            result["reason"] = cleanup_error
+        else:
+            result["cleanup_error"] = cleanup_error
+    return result
+
+
+def _measure_scratch(repo: Path, scratch: Path) -> dict[str, Any]:
+    dev_home = scratch / "dev-home"
+    tree = scratch / "project"
+    agent_home = scratch / "agent-home"
+    tree.mkdir()
+    agent_home.mkdir()
+    dev_home.mkdir()
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(tree), "init", "-q"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return _record("failed", f"could not create parity worktree: {exc}", repo=str(repo))
+    if done.returncode != 0:
+        return _record(
+            "failed",
+            "could not create parity worktree",
+            repo=str(repo),
+            stderr=done.stderr.strip(),
+        )
+    secret = tree / "secret"
     secret.write_text("the real file")
+
+    contract, contract_result = _real_argv(repo, dev_home, tree, agent_home)
+    if contract_result is not None:
+        return _record_from_result(contract_result, repo=str(repo))
+    assert contract is not None
+    bwrap = contract["bwrap"]
+    assert isinstance(bwrap, str)
+    baseline = contract["argv"]
     argv = [
         bwrap,
-        "--unshare-user",
-        "--die-with-parent",
         *baseline,
-        "--proc",
-        "/proc",
-        "--tmpfs",
-        "/tmp",
-        "--tmpfs",
-        str(home),
-        "--bind",
-        str(secret),
-        str(secret),
         "--",
         "/usr/bin/python3",
         "-I",
         "-c",
-        _PROBE.replace("HOME", repr(str(home))).replace("SECRET", repr(str(secret))),
+        _PROBE.replace("HOME", repr(str(dev_home))).replace("SECRET", repr(str(secret))),
     ]
     try:
         done = subprocess.run(argv, capture_output=True, text=True, timeout=60)
@@ -223,7 +318,7 @@ def measure() -> dict[str, Any]:
             stdout=done.stdout[-4000:],
             stderr=done.stderr[-4000:],
             argv=argv,
-            baseline_argv=baseline,
+            consumer_argv=baseline,
         )
     try:
         observed = json.loads(done.stdout.strip().splitlines()[-1])
@@ -235,7 +330,7 @@ def measure() -> dict[str, Any]:
             stdout=done.stdout[-4000:],
             stderr=done.stderr[-4000:],
             argv=argv,
-            baseline_argv=baseline,
+            consumer_argv=baseline,
         )
     if not isinstance(observed, dict):
         return _record(
@@ -243,11 +338,9 @@ def measure() -> dict[str, Any]:
             "parity probe output is not a JSON object",
             repo=str(repo),
             value=observed,
-            baseline_argv=baseline,
+            consumer_argv=baseline,
         )
 
-    # Host namespace inodes are the comparison baseline for "no unexpected
-    # extra namespaces" claims.
     host_namespaces = {}
     for name in ("pid", "net", "ipc", "uts", "mnt", "user", "cgroup"):
         try:
@@ -260,15 +353,13 @@ def measure() -> dict[str, Any]:
             "state": "supported",
             "measured": True,
             "repo": str(repo),
-            "baseline_argv": baseline,
+            "repo_head": _git_head(repo),
+            "pinned_ref": os.environ.get("AGENT_ISOLATION_REF", PINNED_REF),
+            "consumer_mechanism": contract.get("mechanism"),
+            "consumer_bwrap": bwrap,
+            "consumer_argv": baseline,
             "argv": argv,
             "host_namespaces": host_namespaces,
         }
     )
     return observed
-
-
-def shutil_which(name: str) -> str | None:
-    import shutil
-
-    return shutil.which(name)

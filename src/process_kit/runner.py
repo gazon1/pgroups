@@ -103,7 +103,6 @@ from .result import (
     HandleState,
     IncompleteCapture,
     LeftRunning,
-    Outcome,
     RawResult,
     SpawnFailed,
     SpawnFailureKind,
@@ -311,7 +310,7 @@ def run(
     try:
         proc = subprocess.Popen(list(command.argv), **kwargs)  # noqa: S603 - an explicit argv
     except OSError as error:
-        return RawResult(outcome=_spawn_failure(error, command))
+        return _spawn_failure(error, command)
 
     # From here the child is OURS: it was started, and whoever started it is
     # responsible for it until it is gone. An exception on the way - a
@@ -719,8 +718,11 @@ def _finalize(
     # that was handed back keeps it that way: the number the group is
     # identified by is not released while the caller may have to stop it.
     code = lifecycle.exit_status(proc, finished, left)
-    return RawResult(
-        outcome=_outcome(reason, complete, any(pipe.capped for pipe in pipes), failed),
+    return _result(
+        reason,
+        complete,
+        any(pipe.capped for pipe in pipes),
+        failed,
         stdout=b"" if out is None else out.data(),
         stderr=b"" if err is None else err.data(),
         # A child we stopped did not choose an exit status: the `-9` the
@@ -886,7 +888,17 @@ def _timeout(deadline: float | None) -> float:
     return max(0.0, min(BUDGETS.poll, deadline - lifecycle.now()))
 
 
-def _outcome(reason: _Reason, complete: bool, capped: bool, failed: bool) -> Outcome:
+def _result(
+    reason: _Reason,
+    complete: bool,
+    capped: bool,
+    failed: bool,
+    *,
+    stdout: bytes,
+    stderr: bytes,
+    returncode: int | None,
+    left_running: LeftRunning | None,
+) -> RawResult:
     """The one closed vocabulary, decided by what actually happened.
 
     A run we stopped says WHICH of the four stopped it. A child that
@@ -899,14 +911,23 @@ def _outcome(reason: _Reason, complete: bool, capped: bool, failed: bool) -> Out
     knowing how much of the output there was, so calling it a cap would be
     a guess about a limit that may never have been reached.
     """
+    common = {
+        "stdout": stdout,
+        "stderr": stderr,
+        "left_running": left_running,
+    }
     if reason is _Reason.CANCELLED:
-        return Cancelled()
+        return Cancelled(**common)
     if reason is _Reason.TIMED_OUT:
-        return TimedOut()
+        return TimedOut(**common)
     if reason is _Reason.CAPTURE_FAILED or failed:
-        return CaptureFailed()
+        return CaptureFailed(returncode=returncode, **common)
     if reason is _Reason.CAPPED or capped:
-        return Capped()
+        return Capped(returncode=returncode, **common)
     if not complete:
-        return IncompleteCapture()
-    return Exited()
+        if returncode is None:
+            raise ValueError("an incomplete capture requires the child's exit status")
+        return IncompleteCapture(returncode=returncode, **common)
+    if returncode is None:
+        raise ValueError("an exited run requires the child's exit status")
+    return Exited(returncode=returncode, **common)

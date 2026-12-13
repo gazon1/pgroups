@@ -7,18 +7,19 @@ platform claims.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
+import errno
 import json
 import os
 import pwd
 import select
 import shutil
-import struct
-import subprocess
-import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+from results import FAILED, NOT_TESTED, SUPPORTED, UNSUPPORTED
 
 ENTER_ORDER = ("user", "mount", "pid", "net", "ipc", "uts")
 
@@ -41,12 +42,16 @@ NS_FILE = {
 }
 
 PR_SET_NO_NEW_PRIVS = 38
-PR_SET_SECCOMP = 22
-SECCOMP_MODE_FILTER = 2
-SECCOMP_RET_ALLOW = 0x7FFF0000
-SECCOMP_RET_ERRNO = 0x00050000
-SECCOMP_RET_KILL_PROCESS = 0x80000000
-AUDIT_ARCH_X86_64 = 0xC000003E
+
+# A kernel refusal is only `unsupported` when it has one of these answers.
+# A crashed probe, a failed read, or an unexpected errno is a broken
+# measurement and must not turn into "this host cannot do it".
+CONFIRMED_REFUSAL_ERRNOS = {
+    errno.EACCES,
+    errno.EPERM,
+    errno.EINVAL,
+    errno.ENOSYS,
+}
 
 
 class LayerUnavailable(Exception):
@@ -159,11 +164,19 @@ def _probe(action) -> tuple[int | None, int | None]:
         chunks.append(chunk)
     os.close(read_fd)
     if timed_out:
-        try:
+        with contextlib.suppress(ProcessLookupError):
             os.kill(pid, 9)
-        except ProcessLookupError:
-            pass
-        _waited, status = os.waitpid(pid, 0)
+        # Bounded reap: a child in uninterruptible sleep must not turn the
+        # probe's timeout into an unbounded wait.
+        reap_deadline = time.monotonic() + 5.0
+        while time.monotonic() < reap_deadline:
+            try:
+                waited, _status = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                break
+            if waited == pid:
+                break
+            time.sleep(0.01)
         raise ProbeCrashed("the probe child did not finish within 10s")
     _waited, status = os.waitpid(pid, 0)
     answer = b"".join(chunks).decode(errors="replace")
@@ -181,7 +194,12 @@ def _probe(action) -> tuple[int | None, int | None]:
 
 
 def _can_unshare(flag: int) -> tuple[bool, str, int | None]:
-    _ok, err = _probe(lambda: os.unshare(flag))
+    try:
+        _ok, err = _probe(lambda: os.unshare(flag))
+    except ProbeCrashed as exc:
+        # A crashed probe is not a refusal: errno stays None so callers must
+        # report the measurement as inconclusive/failed, never unsupported.
+        return False, f"the probe itself failed: {exc}", None
     if err is None:
         return True, "", None
     return False, f"unshare was refused ({os.strerror(err)})", err
@@ -192,182 +210,82 @@ def _can_unshare_in_userns(flag: int) -> tuple[bool, str, int | None]:
         os.unshare(os.CLONE_NEWUSER)
         os.unshare(flag)
 
-    _ok, err = _probe(enter)
+    try:
+        _ok, err = _probe(enter)
+    except ProbeCrashed as exc:
+        return False, f"the probe itself failed: {exc}", None
     if err is None:
         return True, "", None
     return False, f"unshare inside a user namespace was refused ({os.strerror(err)})", err
 
 
-def _after_no_new_privs(flag: int) -> dict:
+def _after_no_new_privs(flag: int, *, inside_userns: bool) -> dict:
     def enter() -> None:
         handle = libc()
         if handle.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
             raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
-        os.unshare(os.CLONE_NEWUSER)
+        if inside_userns:
+            os.unshare(os.CLONE_NEWUSER)
         os.unshare(flag)
 
-    _ok, err = _probe(enter)
+    try:
+        _ok, err = _probe(enter)
+    except ProbeCrashed as exc:
+        return {
+            "state": FAILED,
+            "available": False,
+            "errno": None,
+            "reason": f"the probe itself failed: {exc}",
+            "inside_userns": inside_userns,
+        }
+    state = SUPPORTED if err is None else UNSUPPORTED if err in CONFIRMED_REFUSAL_ERRNOS else FAILED
     return {
+        "state": state,
         "available": err is None,
         "errno": err,
         "reason": "" if err is None else f"after no_new_privs: {os.strerror(err)}",
+        "inside_userns": inside_userns,
     }
 
 
-def _bpf(instructions: list[tuple[int, int, int, int]]) -> bytes:
-    return b"".join(struct.pack("HBBI", *instruction) for instruction in instructions)
+def seccomp_supported() -> Answer:
+    """Whether this host can install a seccomp filter, measured for real.
 
-
-class _SockFprog(ctypes.Structure):
-    _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
-
-
-def _install_bpf(program: bytes) -> int:
-    """Legacy BPF installer used only by the old research probe.
-
-    Production direction is libseccomp via experiments.namespaces.seccomp.
+    The probe installs an allow-all filter built by libseccomp (the one
+    supported mechanism, see seccomp.py) in a child. There is no second,
+    hand-rolled BPF path: a filter this experiment cannot build through
+    libseccomp is not reported as available.
     """
-    handle = libc()
-    buffer = ctypes.create_string_buffer(program)
-    sock_fprog = _SockFprog(len(program) // 8, ctypes.cast(buffer, ctypes.c_void_p))
-    return handle.prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ctypes.byref(sock_fprog), 0, 0)
 
+    if not libseccomp_available():
+        return Answer(False, None, "libseccomp is not available", missing=True)
 
-class SeccompRefused(Exception):
-    """A seccomp filter that was asked for could not be installed."""
+    def install() -> None:
+        import seccomp as seccomp_module
 
-    def __init__(self, errno_value: int, message: str) -> None:
-        super().__init__(message)
-        self.errno = errno_value
+        result = seccomp_module.install_or_error("allow")
+        if not result.get("installed"):
+            raise OSError(errno.EINVAL, f"libseccomp install refused: {result.get('error')}")
 
-
-class SeccompCompileError(Exception):
-    """The filter could not be built - a program bug, not a kernel refusal."""
-
-
-SECCOMP_ARCH = "x86_64"
-AUDIT_ARCH = {
-    "x86_64": 0xC000003E,
-    "aarch64": 0xC00000B7,
-}
-
-
-def seccomp_supported() -> tuple[bool, str]:
-    machine = os.uname().machine
-    if machine not in AUDIT_ARCH:
-        return False, f"the seccomp filter is not written for {machine}"
-    return True, ""
+    try:
+        _ok, err = _probe(install)
+    except ProbeCrashed as exc:
+        return Answer(False, None, f"the seccomp probe itself failed: {exc}")
+    if err is None:
+        return Answer(True, None, "")
+    return Answer(False, err, f"a seccomp filter was refused ({os.strerror(err)})")
 
 
 def libseccomp_available() -> bool:
-    return shutil.which("scmp_sys_resolver") is not None or Path("/usr/lib64/libseccomp.so.2").exists() or Path("/lib64/libseccomp.so.2").exists() or Path("/usr/lib/x86_64-linux-gnu/libseccomp.so.2").exists()
+    """Whether libseccomp can be loaded at all (ctypes resolution)."""
 
+    import seccomp as seccomp_module
 
-def _resolve_syscall(name: str) -> int:
-    """Resolve a syscall name using libseccomp's resolver tool."""
-
-    resolver = shutil.which("scmp_sys_resolver")
-    if not resolver:
-        raise SeccompCompileError("scmp_sys_resolver (libseccomp tool) is not available")
-    done = subprocess.run([resolver, name], capture_output=True, text=True, timeout=10)
-    if done.returncode != 0:
-        raise SeccompCompileError(f"cannot resolve syscall {name!r}: {done.stderr.strip() or done.stdout.strip()}")
     try:
-        return int(done.stdout.strip())
-    except ValueError as exc:
-        raise SeccompCompileError(f"invalid syscall number for {name!r}: {done.stdout!r}") from exc
-
-
-def compile_seccomp(profile: str) -> bytes:
-    """Build a classic BPF seccomp program.
-
-    The syscall numbers are resolved through libseccomp's tooling, not
-    hardcoded. This keeps the research probe honest about the target
-    architecture while avoiding a hand-maintained syscall table.
-
-    Profiles:
-    - allow: allow all syscalls
-    - deny: return EPERM for mount/unshare
-    - deny-fork: return EPERM for clone/clone3/fork/vfork (breaks workflow)
-    - invalid: malformed BPF opcode (kernel must reject)
-    """
-
-    if profile == "allow":
-        return _bpf([(0x06, 0, 0, SECCOMP_RET_ALLOW)])
-    if profile == "invalid":
-        return _bpf([(0xFF, 0, 0, 0)])
-
-    ok, why = seccomp_supported()
-    if not ok:
-        raise SeccompCompileError(why)
-
-    arch = AUDIT_ARCH[os.uname().machine]
-    denied_names: list[str]
-    if profile == "deny":
-        denied_names = ["mount", "unshare"]
-    elif profile == "deny-fork":
-        denied_names = ["clone", "clone3", "fork", "vfork"]
-    else:
-        raise SeccompCompileError(f"unknown seccomp profile: {profile!r}")
-
-    denied_numbers: list[int] = []
-    for name in denied_names:
-        try:
-            denied_numbers.append(_resolve_syscall(name))
-        except SeccompCompileError:
-            # Some names may not exist on all arches (e.g. clone3/fork/vfork);
-            # only deny those that resolve.
-            if name in ("mount", "unshare", "clone"):
-                raise
-            continue
-    if not denied_numbers:
-        raise SeccompCompileError(f"no syscall numbers resolved for profile {profile!r}")
-
-    instructions: list[tuple[int, int, int, int]] = [
-        (0x20, 0, 0, 4),  # ld arch
-        (0x15, 1, 0, arch),  # jeq arch, skip kill
-        (0x06, 0, 0, SECCOMP_RET_KILL_PROCESS),
-        (0x20, 0, 0, 0),  # ld syscall nr
-    ]
-    for number in denied_numbers:
-        instructions.append((0x15, 0, 1, number))  # jeq nr, skip ret
-        instructions.append((0x06, 0, 0, SECCOMP_RET_ERRNO | 1))  # EPERM
-    instructions.append((0x06, 0, 0, SECCOMP_RET_ALLOW))
-    return _bpf(instructions)
-
-
-def install_seccomp(profile: str) -> int:
-    """Install a seccomp filter for the named profile.
-
-    Fails closed: if no_new_privs or the filter cannot be installed, raises
-    SeccompRefused/SeccompCompileError.
-    """
-
-    handle = libc()
-    if handle.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
-        err = ctypes.get_errno()
-        raise SeccompRefused(err, f"no_new_privs was refused: {os.strerror(err)}")
-    program = compile_seccomp(profile)
-    answer = _install_bpf(program)
-    if answer != 0:
-        err = ctypes.get_errno()
-        raise SeccompRefused(err, f"the filter was refused: {os.strerror(err)}")
-    return answer
-
-
-def _can_seccomp() -> tuple[bool, str, int | None]:
-    def install() -> None:
-        handle = libc()
-        if handle.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
-            raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
-        program = _bpf([(0x06, 0, 0, SECCOMP_RET_ALLOW)])
-        if _install_bpf(program) != 0:
-            raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
-
-    _ok, err = _probe(install)
-    if err is None:
-        return True, "", None
-    return False, f"a seccomp filter was refused ({os.strerror(err)})", err
+        seccomp_module._load()
+    except seccomp_module.SeccompUnavailable:
+        return False
+    return True
 
 
 @dataclass
@@ -375,9 +293,26 @@ class Answer:
     available: bool
     errno: int | None
     reason: str
+    missing: bool = False
 
     def record(self) -> dict:
-        return {"available": self.available, "errno": self.errno, "reason": self.reason}
+        return {
+            "state": self.state,
+            "available": self.available,
+            "errno": self.errno,
+            "reason": self.reason,
+            "missing": self.missing,
+        }
+
+    @property
+    def state(self) -> str:
+        if self.available:
+            return SUPPORTED
+        if self.missing:
+            return NOT_TESTED
+        if self.errno in CONFIRMED_REFUSAL_ERRNOS:
+            return UNSUPPORTED
+        return FAILED
 
 
 @dataclass
@@ -396,6 +331,7 @@ class Host:
     mappers: bool
     bwrap: str | None
     seccomp: bool
+    seccomp_state: str
     seccomp_reason: str
     lsm: list[str]
     selinux: str
@@ -417,6 +353,7 @@ class Host:
             "newuidmap": self.mappers,
             "bwrap": self.bwrap,
             "seccomp": self.seccomp,
+            "seccomp_state": self.seccomp_state,
             "seccomp_reason": self.seccomp_reason,
             "lsm": self.lsm,
             "selinux": self.selinux,
@@ -433,7 +370,7 @@ def _selinux() -> str:
         return "enforcing"
     if enforce == "0":
         return "permissive"
-    return f"unknown({enforce!r})"
+    return "unknown"
 
 
 def _apparmor() -> str:
@@ -470,9 +407,13 @@ def detect() -> Host:
             layers[name] = Answer(ok, err, why)
         else:
             layers[name] = direct[name]
-    seccomp_ok, seccomp_reason, _seccomp_errno = _can_seccomp()
+    seccomp_answer = seccomp_supported()
     after_no_new_privs = {
-        name: _after_no_new_privs(CLONE[name]) for name in ENTER_ORDER if name != "user"
+        name: _after_no_new_privs(
+            CLONE[name], inside_userns=not direct[name].available and userns_ok
+        )
+        for name in ENTER_ORDER
+        if name != "user"
     }
     return Host(
         kernel=os.uname().release,
@@ -488,8 +429,9 @@ def detect() -> Host:
         subgid=_subid("/etc/subgid"),
         mappers=bool(shutil.which("newuidmap") and shutil.which("newgidmap")),
         bwrap=shutil.which("bwrap"),
-        seccomp=seccomp_ok,
-        seccomp_reason=seccomp_reason,
+        seccomp=seccomp_answer.available,
+        seccomp_state=seccomp_answer.state,
+        seccomp_reason=seccomp_answer.reason,
         lsm=_lsm(),
         selinux=_selinux(),
         apparmor=_apparmor(),

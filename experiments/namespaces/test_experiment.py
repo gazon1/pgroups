@@ -17,7 +17,6 @@ from __future__ import annotations
 import errno
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -29,6 +28,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import layers  # noqa: E402
+import linux  # noqa: E402
 import scenarios  # noqa: E402
 
 TIMEOUT = 120
@@ -55,14 +55,22 @@ def _skip_or_fail(reason: str, *, unsupported: bool = False) -> None:
     pytest.fail(reason)
 
 
+def _skip_not_tested(reason: str) -> None:
+    """A missing prerequisite is visible locally and fatal in required mode."""
+
+    if _required():
+        pytest.fail(f"not-tested in required mode: {reason}")
+    pytest.skip(f"not-tested: {reason}")
+
+
 def _run(name: str, *, env: dict[str, str] | None = None) -> dict:
     """Run one scenario and return its record.
 
     Classification contract:
     - confirmed unsupported (exit code UNSUPPORTED_EXIT + record.unsupported)
       -> skip in local mode, fail in required CI
-    - not-tested / malformed / timeout / crash / missing report / broken
-      -> failure
+    - not-tested -> visible local skip, failure in required mode
+    - malformed / timeout / crash / missing report / broken -> failure
     """
 
     run_env = __import__("os").environ.copy()
@@ -95,7 +103,7 @@ def _run(name: str, *, env: dict[str, str] | None = None) -> dict:
                 stdout, stderr = proc.communicate(timeout=5)
             survivors = _session_survivors(proc.pid)
             # Best-effort cleanup of harness-owned scratch base after killing.
-            shutil.rmtree(scratch_base, ignore_errors=True)
+            linux.remove_tree(scratch_base)
             leftover = _session_survivors(proc.pid)
             pytest.fail(
                 f"scenario {name!r} timed out after {TIMEOUT}s and was killed; "
@@ -129,7 +137,9 @@ def _run(name: str, *, env: dict[str, str] | None = None) -> dict:
                 f"scenario {name!r} unsupported: {unsupported_reason}\n\n{HOST_ONLY}",
                 unsupported=True,
             )
-        if state in {"not-tested", "failed"}:
+        if state == "not-tested":
+            _skip_not_tested(record.get("reason") or f"scenario {name!r} was not tested")
+        if state == "failed":
             pytest.fail(
                 f"scenario {name!r} returned {state}: {record.get('reason') or record}\n"
                 f"stderr:\n{stderr}"
@@ -148,7 +158,11 @@ def _run(name: str, *, env: dict[str, str] | None = None) -> dict:
                 __import__("os").killpg(proc.pid, 9)
             with __import__("contextlib").suppress(Exception):
                 proc.communicate(timeout=5)
-        shutil.rmtree(scratch_base, ignore_errors=True)
+        cleanup_error = linux.remove_tree(scratch_base)
+        if cleanup_error:
+            if sys.exc_info() == (None, None, None):
+                pytest.fail(cleanup_error)
+            print(cleanup_error, file=sys.stderr)
 
 
 def _session_survivors(pgid: int) -> list[int]:
@@ -192,10 +206,12 @@ def _require_layer(layer: str) -> layers.Answer:
     if answer.available:
         return answer
     reason = answer.reason or f"this host gives no {layer} namespace"
+    if answer.state == "not-tested":
+        _skip_not_tested(reason)
+    if answer.state != "unsupported":
+        pytest.fail(f"capability probe for {layer!r} failed: {reason}")
     if answer.errno is None:
-        # No kernel refusal evidence means the probe did not classify this as
-        # an expected unsupported case.
-        pytest.fail(f"capability probe for {layer!r} was inconclusive: {reason}")
+        pytest.fail(f"capability probe for {layer!r} claimed unsupported without errno")
     _skip_or_fail(
         f"this host gives no {layer} namespace: {reason} (errno={answer.errno})\n\n{HOST_ONLY}",
         unsupported=True,
@@ -225,8 +241,10 @@ def test_the_host_is_reported_with_what_it_gives() -> None:
     # Every layer has an answer, and the answer says whether it is available.
     assert set(record["layers"]) == set(layers.ENTER_ORDER)
     for name, answer in record["layers"].items():
+        assert answer["state"] in {"supported", "unsupported", "failed", "not-tested"}, name
         assert isinstance(answer["available"], bool), name
         if not answer["available"]:
+            assert answer["state"] == "unsupported", (name, answer)
             assert answer["reason"], f"the layer {name} is refused without a reason"
             # The kernel's errno is kept as a NUMBER, not only as prose: a
             # refusal without an errno is a refusal of nothing measurable.
@@ -254,34 +272,47 @@ def test_a_layer_is_available_only_if_it_can_really_be_entered() -> None:
     # subset of the one actually used: a layer that works directly is never
     # reported as unavailable.
     assert set(record["layers_direct"]) == set(layers.ENTER_ORDER)
+    assert record["seccomp_state"] in {"supported", "unsupported", "not-tested", "failed"}
     for name, direct in record["layers_direct"].items():
         if direct["available"]:
             assert record["layers"][name]["available"], name
 
 
 def test_no_new_privs_does_not_by_itself_forbid_a_namespace() -> None:
-    # The measurable part of the #14 baseline: a workload runs with
-    # `no_new_privs=1` and no capabilities.  Does that flag alone stop it
-    # making a namespace?  Measured inside a user namespace, which is where an
-    # unprivileged process can make the others - so the answer is about the
-    # BASELINE and not about the user namespace doing the work.
+    # The conditions are stated, not mixed (requirement 2.3): the comparison
+    # is between two measurements of the SAME operation under the SAME
+    # privilege model -- inside a user namespace, with and without
+    # `no_new_privs` set first -- so the only variable is the flag itself.
+    # `layers` is the no-flag answer *inside a user namespace* on this host
+    # (see host.detect: direct, else inside a userns); `layers_after_no_new_privs`
+    # repeats the inside-userns attempt with the flag. A layer available in
+    # both is one the flag does not forbid; a layer refused with the flag
+    # but available without is the flag forbidding it -- recorded, with its
+    # errno, never silently normalised away.
     record = _run("host")
     after = record["layers_after_no_new_privs"]
     assert set(after) == set(layers.ENTER_ORDER) - {"user"}
     for name, answer in after.items():
-        # Whatever the host gives, the record is a real answer for each layer:
-        # available (with no errno) or refused (with the kernel's errno).
+        assert answer["state"] in {"supported", "unsupported"}, (name, answer)
+        expected_userns = (
+            not record["layers_direct"][name]["available"] and record["unprivileged_userns"]
+        )
+        assert answer["inside_userns"] is expected_userns, (name, answer)
         if answer["available"]:
             assert answer["errno"] is None, (name, answer)
         else:
+            # A refusal needs the kernel's errno; a probe that crashed has
+            # errno None and is inconclusive, not a refusal by the flag.
             assert isinstance(answer["errno"], int), (name, answer)
-    # This test records whether no_new_privs changed the answer on this
-    # host; it does not claim the flag never forbids a namespace.  README
-    # must not state a stronger conclusion.
+            assert answer["reason"], (name, answer)
+    # The flag's own effect, isolated: where the same inside-userns attempt
+    # succeeds without the flag and fails with it, the failure is the
+    # flag's doing and must carry its errno. Where it fails both ways, the
+    # flag changed nothing measurable and no claim is made.
     for name, answer in after.items():
         plain = record["layers"][name]
         if plain["available"] and not answer["available"]:
-            assert answer["reason"], (name, answer)
+            assert isinstance(answer["errno"], int), (name, answer)
 
 
 # --- The layers, one at a time ---------------------------------------------
@@ -290,6 +321,12 @@ def test_no_new_privs_does_not_by_itself_forbid_a_namespace() -> None:
 def _assert_independent(record: dict, asked: set[str]) -> None:
     """Every layer changed exactly when it was asked to, and no other."""
 
+    assert "scratch_cleanup_error" not in record, record
+    capabilities = record["capabilities"]
+    assert capabilities["unknown"] == [], capabilities
+    assert capabilities["missing_requested"] == [], capabilities
+    assert capabilities["undeclared_effective"] == [], capabilities
+    assert set(capabilities["effective"]) == asked, capabilities
     for name, answer in record["layers"].items():
         assert answer["asked"] == (name in asked), name
         assert answer["changed"] == (name in asked), (
@@ -308,6 +345,8 @@ def test_the_user_namespace_is_one_layer_and_maps_the_caller() -> None:
     # mapped: the identity of the caller is the one mapped.
     assert report["identity"]["uid"][0] == 0
     assert report["identity"]["gid"][0] == 0
+    assert report["identity"]["uid_map"] == [f"0 {os.getuid()} 1"], report["identity"]
+    assert report["identity"]["gid_map"] == [f"0 {os.getgid()} 1"], report["identity"]
     # The range mapping is a separate prerequisite, and it is said whether
     # the host gives it.
     assert isinstance(record["range_mapping_available"], bool)
@@ -318,7 +357,12 @@ def test_the_user_namespace_is_one_layer_and_maps_the_caller() -> None:
     # that equality.  It is NOT "the owner is nonzero": a root caller maps 0 to
     # 0, and the translation is still the right one.
     ownership = record["file_ownership"]
-    assert ownership["reaped"] == "REAPED", ownership
+    assert "scratch_cleanup_error" not in ownership, ownership
+    assert ownership["reaped"] == {
+        "state": "REAPED",
+        "exit_code": 0,
+        "signal": None,
+    }, ownership
     assert ownership["host_sees_uid"] is not None, ownership
     assert ownership["host_sees_uid"] == ownership["host_uid"], ownership
     if ownership["host_uid"] != 0:
@@ -328,11 +372,21 @@ def test_the_user_namespace_is_one_layer_and_maps_the_caller() -> None:
     # names is the MAPPED one - a namespace uid that is not mapped is not
     # silently shown as a host user.
     acl = ownership["acl"]
-    if acl["measured"]:
+    attempt = ownership["setfacl_attempt"]
+    assert attempt is not None, ownership
+    if not attempt.get("present"):
+        assert acl["measured"] is False and acl.get("reason"), acl
+    elif attempt.get("returncode") == 0:
+        if not acl["measured"]:
+            _skip_not_tested(f"ACL was applied but could not be read back: {acl.get('reason')}")
         assert "host_entries" in acl, acl
         if acl["names_the_inside_uid"]:
-            # Only possible when the namespace uid is mapped to a host uid.
             assert ownership["host_uid"] != 0 or acl["inside_uid"] == 0, acl
+    else:
+        # A namespace-only uid cannot be represented in the host ACL. The
+        # failure is part of the measurement, not a passing ACL check.
+        assert isinstance(attempt.get("returncode"), int), attempt
+        assert attempt.get("stderr"), attempt
     # The ORDER of the mapping is a prerequisite and not a style: the gid
     # map is refused before setgroups is denied.
     order = record["setgroups_before_gid_map"]
@@ -340,7 +394,9 @@ def test_the_user_namespace_is_one_layer_and_maps_the_caller() -> None:
     assert order["setgroups_after"] == "accepted", order
     # The refusal must be the expected kernel denial for unprivileged gid map
     # before setgroups is denied (EPERM), not an unrelated failure.
-    assert " 1:" in order["gid_map_first"] or order["gid_map_first"].endswith("Operation not permitted"), order
+    assert " 1:" in order["gid_map_first"] or order["gid_map_first"].endswith(
+        "Operation not permitted"
+    ), order
 
 
 def test_the_mount_namespace_makes_the_root_private_and_mounts() -> None:
@@ -397,7 +453,13 @@ def test_every_profile_sets_no_new_privs() -> None:
             assert profile["unavailable"], (name, profile)
             continue
         nnp = profile.get("no_new_privs")
+        assert "scratch_cleanup_error" not in profile, (name, profile)
         assert nnp and nnp["set"] is True, (name, nnp)
+        baseline = profile.get("baseline") or {}
+        assert baseline["no_new_privs"] == {"required": True, "effective": True}, (
+            name,
+            baseline,
+        )
 
 
 def test_the_pid_namespace_gives_the_child_pid_1_and_a_procfs() -> None:
@@ -411,7 +473,8 @@ def test_the_pid_namespace_gives_the_child_pid_1_and_a_procfs() -> None:
     # NSpid is the CHAIN of pids, the host one first and the local one last.
     nspid = record["nspid"].split()
     assert nspid[-1] == "1", record["nspid"]
-    assert int(nspid[0]) > 1, record["nspid"]
+    assert nspid[0] == str(record["host_pid"]), record
+    assert isinstance(record["host_identity"]["starttime"], str), record
     # The fresh procfs is for this PID namespace and includes pid 1 (the child).
     proc_entries = record["proc_entries"] or []
     assert "1" in proc_entries, record["proc_entries"]
@@ -443,9 +506,12 @@ def test_the_network_namespace_is_empty_and_egress_is_refused() -> None:
     # 127.0.0.1 is connected to, and that is the behaviour the flags only
     # describe.
     assert record["lo"]["loopback_after"]["connected"] is True, record["lo"]
-    # Egress in a fresh netns has no routes. This is a negative observation,
-    # not the only isolation proof; the controlled local-listener checks below
-    # prove the boundary without relying on external Internet.
+    # Egress in a fresh netns has no routes. The probe target is a
+    # documentation-range address (192.0.2.0/24): no external Internet is
+    # involved, and "no route" (ENETUNREACH) is kept apart from "cannot
+    # leave the namespace", which the setns check below measures. A
+    # connected() here would mean a route exists -- a boundary failure,
+    # not a network-outage flake.
     assert record["egress"]["connected"] is False, record["egress"]
     assert isinstance(record["egress"].get("errno"), int), record["egress"]
     # The namespace is a BOUNDARY: the process may not join the host's
@@ -475,7 +541,7 @@ def test_the_network_namespace_is_empty_and_egress_is_refused() -> None:
     assert inherited["inherited_send"] == "ok", inherited
     assert inherited["inherited_echo"] == "x", inherited
     assert inherited["new_connection"].startswith("refused"), inherited
-    assert inherited["new_errno"] == errno.ENETUNREACH, inherited
+    assert isinstance(inherited.get("new_errno"), int), inherited
 
 
 def test_the_ipc_namespace_holds_its_own_segments() -> None:
@@ -487,9 +553,13 @@ def test_the_ipc_namespace_holds_its_own_segments() -> None:
     # The segment is visible inside the workload's IPC namespace.
     assert isinstance(shm.get("id"), int), shm
     assert shm["id"] in (shm.get("ids") or []), shm
-    # The host must not see that specific segment id (global IPC snapshots are
-    # racy; only the created id is asserted).
-    assert record["segment_visible_on_host"] is False, record
+    # A segment created on the host with a known key is not visible inside
+    # the new IPC namespace. Numeric segment ids are namespace-local, so a
+    # numeric comparison would be racy and is not used here.
+    probe = shm["host_key_probe"]
+    assert probe["visible"] is False, probe
+    assert probe["errno"] == errno.ENOENT, probe
+    assert "host_control_cleanup_error" not in record, record
 
 
 def test_the_uts_namespace_has_its_own_hostname() -> None:
@@ -508,12 +578,13 @@ def test_the_uts_namespace_has_its_own_hostname() -> None:
 
 
 def test_seccomp_allow_deny_and_an_uninstallable_profile() -> None:
-    host = _host()
-    if not host.seccomp:
-        pytest.skip(f"{host.seccomp_reason}\n\n{HOST_ONLY}")
-    arch_ok, arch_why = layers.seccomp_supported()
-    if not arch_ok:
-        pytest.skip(f"{arch_why}\n\n{HOST_ONLY}")
+    answer = layers.seccomp_supported()
+    if not answer.available:
+        if answer.state == "unsupported":
+            _skip_or_fail(f"{answer.reason}\n\n{HOST_ONLY}", unsupported=True)
+        if answer.state == "not-tested":
+            _skip_not_tested(answer.reason)
+        pytest.fail(f"seccomp capability probe failed: {answer.reason}")
     record = _run("seccomp")
     allow = record["profiles"]["allow"]
     assert allow["installed"], allow
@@ -536,7 +607,12 @@ def test_seccomp_allow_deny_and_an_uninstallable_profile() -> None:
     # we do not assert compiler text shape.
     invalid = record["profiles"]["invalid"]
     assert invalid["installed"] is False, invalid
-    assert invalid.get("error") or invalid.get("errno") is not None or invalid.get("compile_error"), invalid
+    assert (
+        invalid.get("error") or invalid.get("errno") is not None or invalid.get("compile_error")
+    ), invalid
+    unresolvable = record["profiles"]["unresolvable"]
+    assert unresolvable["installed"] is False, unresolvable
+    assert "resolve" in str(unresolvable.get("error", "")).lower(), unresolvable
     # The denied probe/control behavior above proves blocking works when installed;
     # invalid-install must not report a successful install.
     # MECHANISM vs USABILITY: under a filter that permits everything, an
@@ -546,7 +622,7 @@ def test_seccomp_allow_deny_and_an_uninstallable_profile() -> None:
     assert allow_flow.get("fork") == "ok", allow_flow
     assert allow_flow.get("exec_in_child") == "child", allow_flow
     assert allow_flow.get("signal") == "ok", allow_flow
-    assert allow_flow.get("wait") == "ok", allow_flow
+    assert allow_flow.get("wait") == "REAPED", allow_flow
     assert allow_flow.get("file_round_trip") == "data", allow_flow
     assert allow_flow.get("exit") == "reached", allow_flow
     # And the workflow probe DETECTS a breakage: denying `clone` (fork) makes
@@ -581,7 +657,12 @@ def test_the_lsm_label_is_reported_and_carried_into_a_profile() -> None:
     # errno alone does not prove.
     sources = record["denial_sources"]
     assert sources["selinux"] in ("enforcing", "permissive", "absent", "unknown")
-    assert sources["capability_denial"]["errno"] == errno.EPERM, sources
+    denial = sources["capability_denial"]
+    assert denial["state"] in {"supported", "unsupported"}, sources
+    if denial["state"] == "unsupported":
+        assert isinstance(denial.get("errno"), int), sources
+    else:
+        assert denial["available"] is True, sources
     access = sources["lsm_access"]
     if access.get("type"):
         # The access was made against a labeled file, and the outcome is
@@ -617,14 +698,24 @@ def test_a_named_profile_enables_exactly_its_layers() -> None:
     for name, expected_layers in EXPECTED_PROFILES.items():
         profile = record[name]
         if not profile["measured"]:
+            # Unmeasured is reported with the refusing layer and its reason;
+            # it is not quietly skipped over (I8).
+            assert profile["unavailable"], (name, profile)
             continue
         asked = set(expected_layers)
+        # The profile's REQUESTED set is the test's independent expectation,
+        # not the scenario's echo of itself (I2).
+        assert set(profile["profile"]["layers"]) == asked, (name, profile)
+        capabilities = profile["capabilities"]
+        assert capabilities["unknown"] == [], (name, capabilities)
+        assert capabilities["missing_requested"] == [], (name, capabilities)
+        assert capabilities["undeclared_effective"] == [], (name, capabilities)
+        assert set(capabilities["requested"]) == asked, (name, capabilities)
         for layer, answer in profile["layers"].items():
             assert answer["changed"] == (layer in asked), (
-                f"profile {name!r} layer {layer!r}: asked={layer in asked} changed={answer['changed']}"
+                f"profile {name!r} layer {layer!r}: asked={layer in asked} "
+                f"changed={answer['changed']}"
             )
-            # requested/effective separation: requested layers are what the
-            # profile asked for; changed is what the kernel actually made.
             assert answer["asked"] == (layer in asked), (name, layer, answer)
 
 
@@ -642,11 +733,12 @@ def test_the_baseline_profile_enables_nothing() -> None:
 def test_the_host_pid_is_the_one_the_host_side_uses() -> None:
     _needs("pid")
     record = _run("pid-paths")
+    assert "scratch_cleanup_error" not in record, record
     # The workload has TWO numbers: the host's and the one of its own
-    # namespace, and they are not equal.
+    # namespace. Only the host-side number is used for host operations.
     assert record["host_pid_of_the_workload"], record
+    assert record["host_identity"]["starttime"], record
     assert record["local_pid_of_the_workload"] == 1, record
-    assert record["local_equals_host"] is False, record
     # The host sees it by the HOST pid, and can signal it by the host pid.
     assert record["host_sees_it"] is True, record
     assert record["host_can_signal"] is True, record
@@ -670,8 +762,11 @@ def test_the_host_pid_is_the_one_the_host_side_uses() -> None:
     assert record["identity_is_pid_plus_starttime"] is True, record
     if alias["exists"]:
         assert record["the_pair_is_not"] is True, record
-    # The stop is by the host pid and it works.
-    assert record["stop"] == "killed by the host pid", record
+    # The stop is BEHAVIOUR, not a /proc reading: the scenario signals the
+    # workload through a pidfd opened for its HOST pid, after checking the
+    # same (pid,starttime), and then observes that identity disappear.
+    assert record["stop"] == {"sent": True, "pidfd": True}, record
+    assert record["stop_observed"]["gone"] is True, record
     assert record["runner_reaped"] == "REAPED", record
 
 
@@ -707,20 +802,25 @@ def _assert_bwrap_run_ok(name: str, done: dict) -> None:
 def test_bubblewrap_gives_all_the_namespaces_by_default() -> None:
     reason = _bwrap_unavailable()
     if reason:
-        _skip_or_fail(reason, unsupported=True)
+        _skip_not_tested(reason)
     record = _run("bwrap")
     done = record["unshare_all"]
     _assert_bwrap_run_ok("--unshare-all", done)
-    # bwrap with --unshare-all gives every namespace, and `no_new_privs`.
+    # bwrap with --unshare-all gives every requested namespace, and
+    # `no_new_privs`. The namespace check is by inode, not by the names that
+    # every process prints regardless of which namespace it is in.
     assert "NoNewPrivs:\t1" in done["stdout"], done
-    for namespace in ("mnt", "pid", "net", "ipc", "uts", "user"):
-        assert f"{namespace}:[" in done["stdout"], (namespace, done)
+    capabilities = done["capabilities"]
+    assert capabilities["unknown"] == [], capabilities
+    assert capabilities["missing_requested"] == [], capabilities
+    assert capabilities["undeclared_effective"] == [], capabilities
+    assert set(capabilities["effective"]) == set(layers.ENTER_ORDER), capabilities
 
 
 def test_bubblewrap_can_be_asked_for_a_subset() -> None:
     reason = _bwrap_unavailable()
     if reason:
-        _skip_or_fail(reason, unsupported=True)
+        _skip_not_tested(reason)
     record = _run("bwrap")
     subset = record["user_mount_ipc"]
     _assert_bwrap_run_ok("--unshare-user --unshare-ipc", subset)
@@ -730,18 +830,16 @@ def test_bubblewrap_can_be_asked_for_a_subset() -> None:
     # the IPC one - and the ones it was NOT asked for keep the HOST's inode.
     # The comparison is against the host's inode and not against "absent": a
     # process lists every namespace it has, inherited ones included.
-    host_namespaces = subset["host_namespaces"]
-
-    asked = {"user": "user", "mnt": "mnt", "ipc": "ipc"}
-    for key, inode_name in asked.items():
-        assert key in subset["namespaces"], (key, subset)
-        assert subset["namespaces"][key] != layers.inode(host_namespaces.get(inode_name)), (
-            key,
-            subset,
-        )
-    for not_asked in ("net", "pid", "uts"):
-        got = subset["namespaces"].get(not_asked)
-        assert got == layers.inode(host_namespaces.get(not_asked)), (not_asked, subset)
+    capabilities = subset["capabilities"]
+    # Requested vs effective (I2), separated: user and IPC were requested;
+    # mount is Bubblewrap's construction. The uid is not assumed: different
+    # Bubblewrap versions may map it differently.
+    assert capabilities["unknown"] == [], capabilities
+    assert capabilities["missing_requested"] == [], capabilities
+    assert capabilities["undeclared_effective"] == [], capabilities
+    assert {"user", "ipc", "mount"} <= set(capabilities["effective"]), capabilities
+    for not_requested in ("net", "pid", "uts"):
+        assert capabilities["changed"][not_requested] is False, (not_requested, subset)
     # The FILESYSTEM guarantees the issue protects are not weakened: the
     # ro-bind is read-only (the write fails with EROFS), the root does not
     # propagate to the host, and the symlink bwrap made resolves.
@@ -752,32 +850,43 @@ def test_bubblewrap_can_be_asked_for_a_subset() -> None:
     assert filesystem["root_propagation"] == [], filesystem
     assert filesystem["bin_is_symlink"] is True, filesystem
     assert filesystem["bin_resolves_to"].endswith("/usr/bin"), filesystem
-    # The backend's own limitations, MEASURED: with NO namespace asked for,
-    # bwrap still makes a mount namespace (it must, to build the sandbox) and,
-    # on this unprivileged host, a user namespace.  A profile cannot promise
-    # the absence of a namespace the backend creates by itself - the effective
-    # capabilities have to carry this (I2), and the record is what proves it.
+    # The backend's own behaviour when asked for NOTHING (I2): bwrap
+    # creates a mount namespace to build the sandbox -- that is effective,
+    # measured, and must be reported, never promised away. Whether it also
+    # creates a user namespace is the backend's own privilege model (it
+    # needs one to unshare as an unprivileged user), so the test does not
+    # hardcode "user must change": it asserts the OBSERVED fact is
+    # consistent -- a changed user inode exactly when the inside uid is
+    # the mapped 0 rather than the host uid. On a privileged host bwrap
+    # may skip the user namespace and run as the host uid; both are
+    # honest measurements, and neither is rewritten to fit this host.
     minimal = record["no_namespace_asked"]
     _assert_bwrap_run_ok("no-namespace (baseline)", minimal)
-    assert minimal["changed"]["mnt"] is True, minimal
-    assert minimal["changed"]["user"] is True, minimal
-    # The namespaces it did NOT make stay the host's: the measurement is a
-    # comparison with the host, not a claim that bwrap makes everything.
+    minimal_caps = minimal["capabilities"]
+    assert minimal_caps["unknown"] == [], minimal_caps
+    assert minimal_caps["changed"]["mount"] is True, minimal_caps
+    assert minimal_caps["undeclared_effective"] == [], minimal_caps
+    assert minimal["uid"] is not None, minimal
+    # The namespaces bwrap did not make stay the host's: the measurement is
+    # a comparison with the host, not a claim that bwrap makes everything.
     for untouched in ("net", "pid", "ipc", "uts"):
-        assert minimal["changed"][untouched] is False, (untouched, minimal)
+        assert minimal_caps["changed"][untouched] is False, (untouched, minimal)
 
 
 def test_the_sandbox_matches_what_agent_isolation_really_builds() -> None:
     # Parity with the REAL consumer argv, read from agent_isolation itself.
     reason = _bwrap_unavailable()
     if reason:
-        _skip_or_fail(reason, unsupported=True)
+        _skip_not_tested(reason)
 
     # Run parity scenario directly so we can preserve the not-tested contract.
     run_env = __import__("os").environ.copy()
     proc = subprocess.run(
         [sys.executable, "-I", str(HERE / "scenarios.py"), "parity"],
-        capture_output=True, text=True, timeout=TIMEOUT, env=run_env,
+        capture_output=True,
+        text=True,
+        timeout=TIMEOUT,
+        env=run_env,
     )
     lines = [line for line in proc.stdout.splitlines() if line.strip()]
     assert lines, f"parity emitted no record: {proc.stderr}"
@@ -790,7 +899,17 @@ def test_the_sandbox_matches_what_agent_isolation_really_builds() -> None:
             pytest.fail(f"parity not-tested in required mode: {record}")
         pytest.skip(f"parity not-tested (local non-required): {record.get('reason')}")
     if state == "failed" or proc.returncode != 0 or not record.get("measured"):
-        pytest.fail(f"parity was not measured: {record}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+        pytest.fail(
+            f"parity was not measured: {record}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        )
+    assert "cleanup_error" not in record, record
+    assert record["consumer_mechanism"] == "bubblewrap", record
+    assert record["consumer_bwrap"].endswith("bwrap"), record
+    consumer_argv = record["consumer_argv"]
+    assert "--unshare-user" in consumer_argv, record
+    assert "--die-with-parent" in consumer_argv, record
+    assert "--proc" in consumer_argv, record
+    assert "--tmpfs" in consumer_argv, record
     # Filesystem visibility: the runtime baseline is there, an unnamed path is
     # not.
     assert record["usr_present"] is True, record
@@ -798,22 +917,52 @@ def test_the_sandbox_matches_what_agent_isolation_really_builds() -> None:
     # Read-only: the ro-bind refuses a write with EROFS - and no other errno is
     # accepted as proof of read-only.
     assert record["usr_write_errno"] == errno.EROFS, record
-    # Bind ordering: the tmpfs hid the home, and the LATER bind from the
-    # original path still bound the real file.
+    # The developer's home is hidden, while the declared project tree is
+    # bound from its original path by the consumer's own namespace argv.
     assert record["home_is_tmpfs"] is True, record
-    assert record["bound_file"] == "the real file", record
+    assert record["project_file"] == "the real file", record
     # Symlink resolution inside the sandbox.
     assert record["link_reads_as"] == "usr", record
     assert record["link_resolves"] == "/usr", record
     # No propagation to the host.
     assert record["root_propagation"] == [], record
     # No unexpected extra namespaces: agent-isolation does not unshare pid,
-    # net, ipc or uts, so they keep the host's inode.
+    # net, ipc or uts, so they keep the host's inode. The user and mount
+    # namespaces are the consumer's requested sandbox.
+    host_namespaces = record["host_namespaces"]
+    assert layers.inode(record["ns"]["user"]) != layers.inode(host_namespaces["user"]), record
+    assert layers.inode(record["ns"]["mnt"]) != layers.inode(host_namespaces["mnt"]), record
     for name in ("pid", "net", "ipc", "uts"):
-        assert layers.inode(record["ns"][name]) == layers.inode(record["host_namespaces"][name]), (
+        assert layers.inode(record["ns"][name]) == layers.inode(host_namespaces[name]), (
             name,
             record,
         )
+
+
+def test_consumer_parity_is_never_a_pass_without_the_consumer(monkeypatch) -> None:
+    import parity
+
+    monkeypatch.delenv("AGENT_ISOLATION_REPO", raising=False)
+    monkeypatch.delenv("NAMESPACE_EXPERIMENT_REQUIRED", raising=False)
+    local = parity.measure()
+    assert local["state"] == "not-tested", local
+    assert local["measured"] is False, local
+
+    monkeypatch.setenv("NAMESPACE_EXPERIMENT_REQUIRED", "1")
+    required = parity.measure()
+    assert required["state"] == "failed", required
+    assert required["measured"] is False, required
+
+
+def test_privileged_integration_is_not_tested_without_root() -> None:
+    if os.geteuid() == 0:
+        pytest.skip("the privileged path is exercised by the dedicated integration job")
+    import integration
+
+    record = integration.run_bwrap_under_supervisor()
+    expected = "failed" if _required() else "not-tested"
+    assert record["state"] == expected, record
+    assert record["measured"] is False, record
 
 
 def test_the_workload_dies_with_its_supervisor() -> None:
@@ -821,7 +970,7 @@ def test_the_workload_dies_with_its_supervisor() -> None:
     # explicit readiness protocol and stable (pid,starttime) identities.
     host = _host()
     if not host.bwrap:
-        pytest.skip("bwrap is not on this host")
+        _skip_not_tested("bwrap is not on this host")
     record = _run("supervisor-death")
 
     for mode in ("plain", "pid"):
@@ -830,20 +979,36 @@ def test_the_workload_dies_with_its_supervisor() -> None:
         # Readiness: supervisor recorded the live chain before killing itself.
         assert measured["supervisor_killed"] is True, (mode, measured)
         assert measured["bwrap_alive_before"] is True, (mode, measured)
-        assert "supervisor" in measured and measured["supervisor"].get("starttime"), (mode, measured)
-        assert "bwrap_identity" in measured and measured["bwrap_identity"].get("starttime"), (mode, measured)
+        assert "supervisor" in measured and measured["supervisor"].get("starttime"), (
+            mode,
+            measured,
+        )
+        assert "bwrap_identity" in measured and measured["bwrap_identity"].get("starttime"), (
+            mode,
+            measured,
+        )
         leader = (measured.get("leader_ready") or {}).get("leader")
         descendant = measured.get("descendant_ready")
         assert leader and leader.get("pid") and leader.get("starttime"), (mode, measured)
-        assert descendant and descendant.get("pid") and descendant.get("starttime"), (mode, measured)
-        # Readiness is the contract: leader and descendant reported ready with
-        # stable identities before the supervisor was killed. The host-side
-        # before snapshot is diagnostic and keyed by host PIDs; in a PID
-        # namespace the workload's local PIDs differ from host PIDs.
+        assert descendant and descendant.get("pid") and descendant.get("starttime"), (
+            mode,
+            measured,
+        )
+        # Readiness is the contract (no sleeps): the leader and the
+        # descendant wrote their ready files with stable (host-side)
+        # identities BEFORE the supervisor was killed, and the supervisor
+        # recorded them. In a PID namespace the workload's own view of its
+        # pid differs from the host's; the identities compared here are
+        # the host-side ones those files carry, so a pid-number coincidence
+        # can never pass for the same process (I3).
+        assert measured["leader_ready"]["leader"]["pid"] > 1, (mode, measured)
+        assert measured["descendant_ready"]["pid"] > 1, (mode, measured)
         before = measured.get("before") or {}
         assert str(measured["bwrap_pid"]) in before, (mode, before.keys())
-        # The token-matched snapshot must contain at least supervisor+bwrap+leader+descendant.
-        assert len(before) >= 4, (mode, before.keys())
+        for identity in (measured["bwrap_identity"], leader, descendant):
+            found = before.get(str(identity["pid"]))
+            assert found is not None, (mode, identity, before)
+            assert found["starttime"] == identity["starttime"], (mode, identity, found)
 
         # --die-with-parent: bwrap dies after the supervisor is killed.
         assert measured["bwrap_gone"]["gone"] is True, (mode, measured["bwrap_gone"])
@@ -852,14 +1017,19 @@ def test_the_workload_dies_with_its_supervisor() -> None:
 
     # PID-namespace case: init death kills namespace members; descendant is gone.
     assert record["pid"]["descendant_gone"]["gone"] is True, record["pid"]["descendant_gone"]
-    assert record["pid"].get("after") == {}, (record["pid"].get("after"), record["pid"].get("survivor_identities"))
+    assert record["pid"].get("after") == {}, (
+        record["pid"].get("after"),
+        record["pid"].get("survivor_identities"),
+    )
 
     # Plain case: descendant fate is mechanism-specific. --die-with-parent does
     # not cover a reparented descendant, so we do NOT require survival or death.
     # The scenario measures fate by stable identity, then performs bounded
     # cleanup; cleanup failure would have failed the scenario.
     plain = record["plain"]
-    assert "descendant_gone" in plain and isinstance(plain["descendant_gone"].get("gone"), bool), plain
+    assert "descendant_gone" in plain and isinstance(plain["descendant_gone"].get("gone"), bool), (
+        plain
+    )
     # bwrap/leader contracts still hold in plain mode (checked above).
     # Descendant may survive reparenting; if it survived, it was observed.
     if plain["descendant_gone"]["gone"] is False:

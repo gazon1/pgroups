@@ -12,7 +12,7 @@ The public API is these things:
   termination strategy);
 - `run_command` - the convenience entry point that builds both and delegates;
 - `run` - the core entry point that starts the child and owns its lifecycle;
-- `RawResult` - what the run produced, in bytes, with one typed outcome;
+- `RawResult` - the base of the concrete outcome-bearing run results;
 - `stop_left_running` - how a caller ends a child that refused the signal
   and was handed back;
 - `left_running_of` - how a caller gets the child a failed run could not stop.
