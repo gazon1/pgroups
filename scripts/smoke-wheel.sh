@@ -60,6 +60,7 @@ echo "importing the installed package"
 import process_kit
 
 assert process_kit.__all__, process_kit.__all__
+assert "run_command" in process_kit.__all__, process_kit.__all__
 print(process_kit.CommandSpec("true").argv)
 '
 
@@ -131,7 +132,14 @@ echo "running a real child from the package built out of the sdist"
 "$work/venv-sdist/bin/python" -c '
 import sys
 
-from process_kit import CommandSpec, OwnedProcessGroup, ProcessPolicy, StreamMode, run
+from process_kit import (
+    CommandSpec,
+    OwnedProcessGroup,
+    ProcessPolicy,
+    StreamMode,
+    run,
+    run_command,
+)
 
 result = run(
     CommandSpec(sys.executable, ("-c", "import sys; sys.stdout.write(sys.argv[1])", "sdist")),
@@ -143,5 +151,13 @@ result = run(
 )
 assert result.stdout == b"sdist", result
 assert result.complete, result
+
+convenience = run_command(
+    [sys.executable, "-c", "import sys; sys.stdout.write(\"convenience\")"],
+    strategy=OwnedProcessGroup(drain_grace=0.5),
+    timeout=30.0,
+)
+assert convenience.stdout == b"convenience", convenience
+assert convenience.complete, convenience
 print("the sdist installs and runs")
 '
