@@ -228,10 +228,28 @@ def _symlink_probe(source: str, target: str) -> dict:
     except OSError as exc:
         return {"created": False, "error": str(exc)}
     seen = Path(target) / "link"
+    outside = Path(source).parent / "outside"
+    outside.mkdir(exist_ok=True)
+    sentinel = outside / "sentinel"
+    sentinel.write_text("outside")
+    escape = Path(source) / "escape"
+    try:
+        if escape.is_symlink() or escape.exists():
+            escape.unlink()
+        escape.symlink_to("../outside/sentinel")
+    except OSError as exc:
+        return {
+            "created": True,
+            "target": os.readlink(seen) if seen.is_symlink() else None,
+            "escape_error": str(exc),
+        }
+    escaped = Path(target) / "escape"
     return {
         "created": True,
         "target": os.readlink(seen) if seen.is_symlink() else None,
         "resolves_to": str(seen.resolve()) if seen.exists() else None,
+        "escape_resolves_to": str(escaped.resolve()) if escaped.exists() else None,
+        "escaped_bind": escaped.exists(),
     }
 
 

@@ -788,6 +788,32 @@ def scenario_lsm() -> dict:
     # allow but the policy may refuse, one that fails only for lack of a
     # capability.  The record keeps what each produced.
     result["denial_sources"] = _denial_sources(host)
+    result["enforcement"] = _lsm_enforcement(host, result["per_layer"], result["denial_sources"])
+    return result
+
+
+def _lsm_enforcement(host: layers.Host, per_layer: dict, denial_sources: dict) -> dict:
+    """State whether a concrete denial was attributed to an active LSM."""
+
+    evidence = {
+        "kernel_lsm": host.lsm,
+        "selinux": host.selinux,
+        "apparmor": host.apparmor,
+        "host_label": linux.lsm_label(),
+        "profile_labels": {
+            name: answer.get("label") for name, answer in per_layer.items() if answer["measured"]
+        },
+        "denial_sources": denial_sources,
+    }
+    if not host.lsm:
+        result = results_module.unsupported("the kernel reports no active LSM", **evidence).record()
+    else:
+        result = results_module.not_tested(
+            "no controlled action was proven to be denied by this LSM; a DAC, "
+            "capability or namespace refusal is not LSM enforcement evidence",
+            **evidence,
+        ).record()
+    result["capability"] = "lsm-enforcement"
     return result
 
 
@@ -1453,7 +1479,7 @@ def _bwrap_filesystem(host: layers.Host) -> dict:
         "--",
         # `/usr` is what is bound, so the interpreter has to be the one under
         # it: the venv's python resolves outside the sandbox.
-        "/usr/bin/python3",
+        _sandbox_python(),
         "-I",
         "-c",
         _BWrap_FS_PROBE,

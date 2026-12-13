@@ -205,7 +205,11 @@ print(json.dumps(result))
 
 
 def _record(state: str, reason: str = "", **evidence: Any) -> dict[str, Any]:
-    record = {"state": state, "measured": state == "supported"}
+    record = {
+        "capability": "consumer-parity",
+        "state": state,
+        "measured": state == "supported",
+    }
     if reason:
         record["reason"] = reason
     record.update(evidence)
@@ -214,6 +218,7 @@ def _record(state: str, reason: str = "", **evidence: Any) -> dict[str, Any]:
 
 def _record_from_result(result: Result, **evidence: Any) -> dict[str, Any]:
     record = result.record()
+    record["capability"] = "consumer-parity"
     record["measured"] = result.state == "supported"
     record.update(evidence)
     return record
@@ -283,12 +288,20 @@ def _measure_scratch(repo: Path, scratch: Path) -> dict[str, Any]:
     assert contract is not None
     bwrap = contract["bwrap"]
     assert isinstance(bwrap, str)
+    python = _sandbox_python()
+    if python is None:
+        return _record_from_result(
+            missing_prerequisite(
+                "no Python interpreter is visible in the consumer runtime baseline",
+                repo=str(repo),
+            )
+        )
     baseline = contract["argv"]
     argv = [
         bwrap,
         *baseline,
         "--",
-        "/usr/bin/python3",
+        python,
         "-I",
         "-c",
         _PROBE.replace("HOME", repr(str(dev_home))).replace("SECRET", repr(str(secret))),
@@ -350,6 +363,7 @@ def _measure_scratch(repo: Path, scratch: Path) -> dict[str, Any]:
 
     observed.update(
         {
+            "capability": "consumer-parity",
             "state": "supported",
             "measured": True,
             "repo": str(repo),
@@ -363,3 +377,24 @@ def _measure_scratch(repo: Path, scratch: Path) -> dict[str, Any]:
         }
     )
     return observed
+
+
+def _sandbox_python() -> str | None:
+    """A Python interpreter visible through the consumer's /usr bind."""
+
+    import shutil
+
+    candidates = ["/usr/bin/python3", "/usr/bin/python", "/bin/python3", "/bin/python"]
+    for name in ("python3", "python"):
+        found = shutil.which(name)
+        if found:
+            candidates.append(found)
+    for candidate in candidates:
+        path = Path(candidate)
+        if (
+            path.is_file()
+            and os.access(path, os.X_OK)
+            and (path.is_relative_to("/usr") or path.is_relative_to("/bin"))
+        ):
+            return str(path)
+    return None

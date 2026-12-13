@@ -362,9 +362,18 @@ class Host:
             "host_namespaces": dict(self.namespaces),
             "unprivileged_userns": self.userns,
             "userns_reason": self.userns_reason,
-            "layers": {name: answer.record() for name, answer in self.layers.items()},
-            "layers_direct": {name: answer.record() for name, answer in self.direct.items()},
-            "layers_after_no_new_privs": self.after_no_new_privs,
+            "layers": {
+                name: {**answer.record(), "capability": name}
+                for name, answer in self.layers.items()
+            },
+            "layers_direct": {
+                name: {**answer.record(), "capability": name}
+                for name, answer in self.direct.items()
+            },
+            "layers_after_no_new_privs": {
+                name: {**answer, "capability": f"no-new-privs:{name}"}
+                for name, answer in self.after_no_new_privs.items()
+            },
             "subuid": list(self.subuid) if self.subuid else None,
             "subgid": list(self.subgid) if self.subgid else None,
             "newuidmap": self.mappers,

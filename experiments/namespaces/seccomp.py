@@ -163,11 +163,30 @@ def install(profile: str) -> dict:
             raise SeccompError(f"seccomp_load failed: rc={rc}")
     finally:
         release(lib, ctx)
-    return {"installed": True, "profile": profile, "engine": "libseccomp"}
+    return {
+        "installed": True,
+        "state": "supported",
+        "profile": profile,
+        "engine": "libseccomp",
+    }
 
 
 def install_or_error(profile: str) -> dict:
     try:
         return install(profile)
-    except (SeccompUnavailable, SeccompError, OSError) as exc:
-        return {"installed": False, "profile": profile, "engine": "libseccomp", "error": str(exc)}
+    except SeccompUnavailable as exc:
+        return {
+            "installed": False,
+            "state": "unsupported",
+            "profile": profile,
+            "engine": "libseccomp",
+            "error": str(exc),
+        }
+    except (SeccompError, OSError) as exc:
+        return {
+            "installed": False,
+            "state": "failed",
+            "profile": profile,
+            "engine": "libseccomp",
+            "error": str(exc),
+        }

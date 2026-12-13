@@ -241,6 +241,7 @@ def test_the_host_is_reported_with_what_it_gives() -> None:
     # Every layer has an answer, and the answer says whether it is available.
     assert set(record["layers"]) == set(layers.ENTER_ORDER)
     for name, answer in record["layers"].items():
+        assert answer["capability"] == name, (name, answer)
         assert answer["state"] in {"supported", "unsupported", "failed", "not-tested"}, name
         assert isinstance(answer["available"], bool), name
         if not answer["available"]:
@@ -251,6 +252,13 @@ def test_the_host_is_reported_with_what_it_gives() -> None:
             assert isinstance(answer["errno"], int), (name, answer)
         else:
             assert answer["errno"] is None, (name, answer)
+
+
+def test_capability_answers_keep_the_four_states_distinct() -> None:
+    assert layers.Answer(True, None, "").state == "supported"
+    assert layers.Answer(False, errno.EPERM, "denied").state == "unsupported"
+    assert layers.Answer(False, errno.EIO, "unexpected").state == "failed"
+    assert layers.Answer(False, None, "missing", missing=True).state == "not-tested"
 
 
 def test_a_layer_is_available_only_if_it_can_really_be_entered() -> None:
@@ -420,20 +428,21 @@ def test_the_mount_namespace_makes_the_root_private_and_mounts() -> None:
     bind = setup["bind"]
     assert bind["bind"] == "ok", bind
     assert "one" in bind["visible"], bind
-    # Read-only remount and write probe must be consistent.
-    assert bind["readonly"] in ("ok", "refused"), bind
-    if bind["readonly"] == "ok":
-        assert bind["writable"] is False, bind
-        assert bind["write_errno"] == errno.EROFS, bind
-    else:
-        assert bind["writable"] is True, bind
-        assert isinstance(bind.get("readonly_errno"), int), bind
-        assert bind["readonly_errno"] != errno.ENOENT, bind
+    # A refused remount does not prove read-only. The direct-userns probe
+    # cannot claim this contract on such a host; Bubblewrap's ro-bind is
+    # measured separately and must produce EROFS.
+    if bind["readonly"] != "ok":
+        _skip_not_tested(f"the read-only remount was refused: {bind}")
+    assert bind["writable"] is False, bind
+    assert bind["write_errno"] == errno.EROFS, bind
     # Symlink is seen through the bind and resolves inside it.
     link = bind["symlink_source"]
     assert link["created"], link
     assert link["target"] == "one", link
     assert link["resolves_to"] is not None and link["resolves_to"].endswith("/one"), link
+    # A bind mount is not a chroot. The escape attempt is recorded as
+    # evidence; only the Bubblewrap parity test claims a restricted root.
+    assert isinstance(link["escaped_bind"], bool), link
     # Public effect: the mount did not propagate back to the host.
     assert record["host_mount_at_target"] is False, record
     assert record["host_sees_bind_target"] is False, record
@@ -520,7 +529,7 @@ def test_the_network_namespace_is_empty_and_egress_is_refused() -> None:
     # connected() here would mean a route exists -- a boundary failure,
     # not a network-outage flake.
     assert record["egress"]["connected"] is False, record["egress"]
-    assert isinstance(record["egress"].get("errno"), int), record["egress"]
+    assert record["egress"].get("errno") == errno.ENETUNREACH, record["egress"]
     # The namespace is a BOUNDARY: the process may not join the host's
     # network namespace.  An empty namespace that could be left is not an
     # enforced deny policy.  The descriptor is opened by the scenario, on the
@@ -548,7 +557,7 @@ def test_the_network_namespace_is_empty_and_egress_is_refused() -> None:
     assert inherited["inherited_send"] == "ok", inherited
     assert inherited["inherited_echo"] == "x", inherited
     assert inherited["new_connection"].startswith("refused"), inherited
-    assert isinstance(inherited.get("new_errno"), int), inherited
+    assert inherited.get("new_errno") == errno.ENETUNREACH, inherited
 
 
 def test_the_ipc_namespace_holds_its_own_segments() -> None:
@@ -677,6 +686,15 @@ def test_the_lsm_label_is_reported_and_carried_into_a_profile() -> None:
     # is nothing to measure, and the README records that as a limitation - the
     # experiment makes no claim of AppArmor compatibility it did not measure.
     assert sources["apparmor"] in ("enabled", "disabled", "absent")
+    enforcement = record["enforcement"]
+    assert enforcement["capability"] == "lsm-enforcement", enforcement
+    assert enforcement["state"] in {"supported", "unsupported", "failed", "not-tested"}, enforcement
+    if enforcement["state"] == "supported":
+        evidence = enforcement["evidence"]
+        assert evidence.get("operation") and evidence.get("lsm"), enforcement
+        assert evidence.get("denied") is True, enforcement
+    else:
+        assert enforcement.get("reason"), enforcement
 
 
 # --- The independent-option matrix ------------------------------------------
@@ -928,6 +946,7 @@ def test_the_sandbox_matches_what_agent_isolation_really_builds() -> None:
             f"parity was not measured: {record}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
         )
     assert "cleanup_error" not in record, record
+    assert record["capability"] == "consumer-parity", record
     assert record["consumer_mechanism"] == "bubblewrap", record
     # Filesystem visibility: the runtime baseline is there, an unnamed path is
     # not.
@@ -981,6 +1000,7 @@ def test_privileged_integration_is_not_tested_without_root() -> None:
     record = integration.run_bwrap_under_supervisor()
     expected = "failed" if _required() else "not-tested"
     assert record["state"] == expected, record
+    assert record["capability"] == "bwrap-supervisor-integration", record
     assert record["measured"] is False, record
 
 

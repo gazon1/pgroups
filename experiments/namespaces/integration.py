@@ -57,6 +57,7 @@ def _missing_prereq(reason: str, **evidence: Any) -> dict[str, Any]:
     # turns a missing prerequisite into `failed`, local mode into
     # `not-tested`. Never `unsupported` -- that is for kernel refusals.
     record = missing_prerequisite(reason, **evidence).record()
+    record["capability"] = "bwrap-supervisor-integration"
     record["measured"] = False
     return record
 
@@ -103,10 +104,20 @@ def _baseline_bwrap_argv(scratch: Path) -> list[str]:
 
 
 def _python_in_sandbox() -> str:
-    for candidate in ("/usr/bin/python3", "/usr/bin/python"):
-        if Path(candidate).exists():
-            return candidate
-    raise RuntimeError("no /usr/bin Python is available for the sandbox workload")
+    candidates = ["/usr/bin/python3", "/usr/bin/python", "/bin/python3", "/bin/python"]
+    for name in ("python3", "python"):
+        found = shutil.which(name)
+        if found:
+            candidates.append(found)
+    for candidate in candidates:
+        path = Path(candidate)
+        if (
+            path.is_file()
+            and os.access(path, os.X_OK)
+            and (path.is_relative_to("/usr") or path.is_relative_to("/bin"))
+        ):
+            return str(path)
+    raise RuntimeError("no Python interpreter is visible through the sandbox runtime binds")
 
 
 def _probe_script(report_path: str) -> str:
@@ -342,6 +353,7 @@ def run_bwrap_under_supervisor() -> dict[str, Any]:
 
     sup = hr_supervisor.Supervisor(identity, unit)
     result: dict[str, Any] = {
+        "capability": "bwrap-supervisor-integration",
         "state": "failed",
         "model": "host_root_supervisor_plus_bwrap",
         "required": _required(),
