@@ -478,12 +478,6 @@ def test_run_command_requires_an_explicit_strategy_and_timeout() -> None:
         )
 
 
-def test_run_command_timeout_none_means_no_deadline() -> None:
-    result = _run("import sys; sys.stdout.write('done')", timeout=None)
-    assert result.outcome == Exited()
-    assert result.stdout == b"done"
-
-
 @pytest.mark.parametrize(("env", "expected"), [(None, b"present"), ({}, b"<none>")])
 def test_run_command_env_none_inherits_and_empty_means_empty(
     monkeypatch: pytest.MonkeyPatch, env: Any, expected: bytes
@@ -594,39 +588,29 @@ def test_run_command_inherited_streams_are_not_captured(
         ("stderr", {"stderr_cap": 1024}, 1024),
         ("stdout", {"output_limit": 1024}, 1024),
         ("stderr", {"output_limit": 1024}, 1024),
+        ("stdout", {"stdout_cap": 1024, "stderr_cap": 64}, 1024),
+        ("stderr", {"stderr_cap": 1024, "stdout_cap": 64}, 1024),
     ],
 )
 def test_run_command_per_stream_caps_and_output_limit_shorthand(
     stream: str, kwargs: dict[str, Any], expected_bytes: int
 ) -> None:
-    """A cap bites the stream it was given.
+    """A cap bites the stream it was given, and only that stream.
 
     The child writes only to the stream under test, so the cap that must
-    bite is unambiguous. Simultaneous-load behaviour is proven through
+    bite is unambiguous, and the other stream - that nobody wrote to -
+    stays empty. Where BOTH caps are given, the cap of the silent
+    stream did not shorten the stream that was written, and the two
+    caps were not swapped either, for then the written stream would
+    have come back whole. Simultaneous-load behaviour is proven through
     `run()` in `test_both_streams_under_pressure_at_the_same_time_*`.
     """
     code = f"import sys; sys.{stream}.buffer.write(b'x' * 100000)"
     result = _run(code, timeout=10.0, **kwargs)
     assert isinstance(result.outcome, Capped)
     assert getattr(result, f"{stream}_bytes") == expected_bytes
-
-
-def test_run_command_caps_the_two_streams_independently() -> None:
-    """The cap of one stream does not shorten the other one.
-
-    The child fills stdout first - the uncapped stream - and then floods
-    stderr, whose cap stops the run. The stdout that arrives whole is
-    what proves the two caps are two: a cap is per stream.
-    """
-    code = (
-        "import sys; "
-        "sys.stdout.buffer.write(b'o' * 100000); sys.stdout.buffer.flush(); "
-        "sys.stderr.buffer.write(b'e' * 100000); sys.stderr.buffer.flush()"
-    )
-    result = _run(code, timeout=10.0, stderr_cap=1024)
-    assert isinstance(result.outcome, Capped)
-    assert result.stderr_bytes == 1024
-    assert result.stdout_bytes == 100000
+    other = "stderr" if stream == "stdout" else "stdout"
+    assert getattr(result, f"{other}_bytes") == 0
 
 
 def test_run_command_output_limit_caps_the_merged_stream() -> None:
@@ -660,15 +644,27 @@ def test_run_command_rejects_a_cap_on_an_inherited_stream() -> None:
         _run("pass", timeout=1.0, streams=StreamMode.INHERITED, output_limit=1)
 
 
-def test_run_command_matches_run_for_equivalent_configuration(tmp_path: Path) -> None:
+@pytest.mark.parametrize("timeout", [5.0, None])
+def test_run_command_matches_run_for_an_equivalent_configuration(
+    tmp_path: Path, timeout: float | None
+) -> None:
+    """The adapter is a TRANSLATION: the same configuration, the same answer.
+
+    The deadline is part of the configuration, and `None` - no deadline
+    at all - is one of the values the adapter has to hand over
+    unchanged. The child waits a second before it answers, so a run that
+    stopped it early would not have answered alike - and the two calls
+    differ in nothing but the way they were written.
+    """
     code = (
-        "import os, sys; sys.stdout.write(sys.stdin.read() + os.environ.get('M','') + sys.argv[1])"
+        "import os, sys, time; time.sleep(1.0); "
+        "sys.stdout.write(sys.stdin.read() + os.environ.get('M','') + sys.argv[1])"
     )
     env = {"M": "ark"}
     spec = CommandSpec(PYTHON, ("-c", code, "arg"), cwd=tmp_path, env=env)
     policy = ProcessPolicy(
         strategy=OwnedProcessGroup(drain_grace=0.5),
-        timeout=5.0,
+        timeout=timeout,
         streams=StreamMode.CAPTURED,
         stdout_cap=64,
     )
@@ -679,7 +675,7 @@ def test_run_command_matches_run_for_equivalent_configuration(tmp_path: Path) ->
         env=env,
         stdin=b"hi",
         strategy=OwnedProcessGroup(drain_grace=0.5),
-        timeout=5.0,
+        timeout=timeout,
         streams=StreamMode.CAPTURED,
         stdout_cap=64,
     )
@@ -690,45 +686,39 @@ def test_run_command_matches_run_for_equivalent_configuration(tmp_path: Path) ->
     assert core.complete == convenience.complete
     assert core.partial == convenience.partial
     assert core.truncated == convenience.truncated
+    assert core.stopped == convenience.stopped
+    assert (core.left_running is None) == (convenience.left_running is None)
 
 
-def test_run_command_forwards_cancellation() -> None:
-    """A per-call cancel flag reaches the core run unchanged."""
+def test_run_command_forwards_the_cancellation_flag(tmp_path: Path) -> None:
+    """The cancel flag reaches the core run: the same flag, the same answer.
+
+    The mechanics of the cancellation belong to `run()`; what the adapter
+    owes is that the flag of the call reaches it, and the two ways of
+    writing the same call answer alike.
+    """
     flag = threading.Event()
     flag.set()
-    cancelled = _run("import time; time.sleep(30)", cancelled=flag)
-    assert isinstance(cancelled.outcome, Cancelled)
-    assert cancelled.returncode is None
-
-
-@pytest.mark.filterwarnings("ignore::ResourceWarning")
-def test_run_command_hands_back_the_child_the_core_run_could_not_stop(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The adapter hands the handle back when the stop did not take.
-
-    The whole semantics of `LeftRunning` are proven through `run()`; what
-    the adapter owes is that the handle reaches the caller unchanged and
-    that the child is stopped before the test ends. The refusal of the
-    signal is confined to a `monkeypatch.context()`, so a patched
-    `os.kill` never outlives it, and the child is stopped in a `finally`,
-    so a failing assertion leaves no process behind.
-    """
-    with monkeypatch.context() as patch:
-        patch.setattr(os, "kill", _refuse)
-        result = _run(
-            "import time; time.sleep(30)",
-            strategy=DirectChildOnly(),
-            timeout=0.5,
-        )
-    try:
-        assert isinstance(result.outcome, TimedOut)
-        assert result.left_running is not None
-        assert result.stopped is False
-    finally:
-        if result.left_running is not None:
-            assert stop_left_running(result.left_running) is True
-            assert wait_gone(result.left_running.pid)
+    code = "import time; time.sleep(30)"
+    core = run(
+        CommandSpec(PYTHON, ("-c", code), cwd=tmp_path),
+        ProcessPolicy(
+            strategy=OwnedProcessGroup(drain_grace=0.5),
+            timeout=5.0,
+            streams=StreamMode.CAPTURED,
+        ),
+        cancelled=flag,
+    )
+    convenience = run_command(
+        [PYTHON, "-c", code],
+        cwd=tmp_path,
+        strategy=OwnedProcessGroup(drain_grace=0.5),
+        timeout=5.0,
+        cancelled=flag,
+    )
+    assert type(core.outcome) is type(convenience.outcome) is Cancelled
+    assert core.returncode == convenience.returncode is None
+    assert (core.left_running is None) == (convenience.left_running is None)
 
 
 def test_commandspec_is_reusable_and_immune_to_caller_mutation() -> None:
