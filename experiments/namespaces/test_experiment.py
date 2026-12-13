@@ -696,3 +696,41 @@ def test_the_workload_dies_with_its_supervisor() -> None:
         "the record is the evidence, not this assumption",
         record["plain"],
     )
+
+
+# --- Target privilege model --------------------------------------------------
+
+
+def test_the_target_model_is_reported_as_unsupported_off_root() -> None:
+    # On this unprivileged host the scenario cannot run as root: it must
+    # say so explicitly rather than silently substituting a user namespace.
+    import os
+
+    if os.geteuid() == 0:
+        pytest.skip("running as root: target-model scenario is applicable")
+    record = _run("target-model")
+    # Either unsupported (expected off-root) - the scenario raises LayerUnavailable
+    # which _run turns into a skip.  If it somehow ran, it must not claim
+    # success without a measurement.
+    assert record.get("model") == "root-supervisor-systemd-delegated" or record.get("unsupported")
+
+
+# --- PID inventory -----------------------------------------------------------
+
+
+def test_pid_inventory_has_only_host_side_consumers() -> None:
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import pid_inventory as pi
+
+    assert pi.CONSUMERS, "the inventory is empty"
+    # Every consumer that drives a host-side API must take a host PID.
+    for c in pi.CONSUMERS:
+        assert c.pid_kind in ("host", "local")
+    host_side = [c for c in pi.CONSUMERS if c.pid_kind == "host"]
+    assert len(host_side) == len(pi.CONSUMERS), "a consumer takes a local pid for a host-side API"
+    # The invariants are stated, not just prose.
+    assert any("namespace-local PID is never" in i for i in pi.INVARIANTS)
+    assert any("cgroup" in i.lower() for i in pi.INVARIANTS)

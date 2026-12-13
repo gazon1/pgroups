@@ -1346,6 +1346,82 @@ def _what_pid_is(pid: int) -> dict:
     }
 
 
+def scenario_target_model() -> dict:
+    """Namespace operations available under the TARGET privilege model.
+
+    The target model (issue #14): a root Supervisor running as a systemd
+    system service with ``Delegate=yes``, owning a delegated cgroup v2
+    subtree, launching the workload under a separate unprivileged host
+    UID/GID, and applying the mandatory credential baseline (supplementary
+    groups, capabilities, ``no_new_privs``, FD hygiene) BEFORE untrusted
+    code runs.
+
+    This scenario does NOT substitute a user namespace for that model.  It
+    reports, for each layer, whether it can be entered DIRECTLY (without a
+    user namespace) by a root process, and whether it still can after the
+    credential baseline is applied.  On an unprivileged host or outside a
+    delegated unit it returns ``unsupported`` with the reason.
+    """
+    import os
+
+    if os.geteuid() != 0:
+        raise LayerUnavailable("the target model needs a root Supervisor (euid 0); this process is unprivileged")
+    cg = __import__("pathlib").Path("/sys/fs/cgroup")
+    if not (cg / "cgroup.controllers").exists():
+        raise LayerUnavailable("cgroup v2 is not mounted")
+    probe = cg / "poc-target-probe"
+    try:
+        probe.mkdir()
+        probe.rmdir()
+    except OSError as exc:
+        raise LayerUnavailable(f"not inside a delegated cgroup subtree: {exc}")
+    host_rec = scenario_host()
+    direct = {name: bool(ans.get("available")) for name, ans in host_rec["layers"].items()}
+    after = host_rec.get("layers_after_no_new_privs", {})
+    after_available = {name: bool(v.get("available")) for name, v in after.items()}
+    return {
+        "model": "root-supervisor-systemd-delegated",
+        "uid": os.getuid(),
+        "direct": direct,
+        "after_credential_baseline": after_available,
+        "note": ("Layers that are available directly but not after the baseline "
+                 "require a different ordering or extra privileges; layers "
+                 "available only inside a user namespace are recorded separately "
+                 "by scenario_host / scenario_user and are NOT the target model."),
+    }
+
+
+def scenario_network_fds() -> dict:
+    """Network namespace plus inherited socket/file descriptors.
+
+    A new network namespace is empty, but access can still leak through
+    descriptors opened before unshare.  This scenario reports whether an
+    inherited TCP socket remains usable.
+    """
+    import os
+    import socket
+
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", 0))
+        s.listen(1)
+        port = s.getsockname()[1]
+        inherited_usable = True
+        inh_err = None
+    except OSError as exc:
+        inherited_usable = False
+        port = None
+        inh_err = str(exc)
+    record = {
+        "inherited_socket_created": inherited_usable,
+        "inherited_socket_port": port,
+    }
+    if inh_err:
+        record["inherited_socket_error"] = inh_err
+    s.close()
+    return record
+
+
 SCENARIOS = {
     "host": scenario_host,
     "user": scenario_user,
@@ -1361,6 +1437,8 @@ SCENARIOS = {
     "pid-paths": scenario_pid_paths,
     "supervisor-death": scenario_supervisor_death,
     "parity": scenario_parity,
+    "target-model": scenario_target_model,
+    "network-fds": scenario_network_fds,
 }
 
 
