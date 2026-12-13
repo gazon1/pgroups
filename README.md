@@ -133,7 +133,7 @@ Signature (final):
 
 ```python
 def run_command(
-    argv: Sequence[str],
+    argv: Iterable[str],
     *,
     strategy: TerminationStrategy,      # required, explicit
     timeout: float | None,               # required, explicit
@@ -152,7 +152,7 @@ def run_command(
 
 Rationale/defaults:
 
-- `argv` is an ordered sequence of strings (no shell string, no `shell=True`).
+- `argv` is an ordered iterable of strings (no shell string, no `shell=True`).
 - `strategy` and `timeout` are required so callers do not silently get a
   process-group/direct-child choice or an unbounded/ambiguous deadline.
 - `streams` defaults to `CAPTURED` because separate stdout/stderr is the

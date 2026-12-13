@@ -86,7 +86,7 @@ import contextlib
 import enum
 import selectors
 import subprocess
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -136,9 +136,8 @@ class _Reason(enum.Enum):
     CAPTURE_FAILED = "capture_failed"
 
 
-
 def run_command(
-    argv: Sequence[str],
+    argv: Iterable[str],
     *,
     strategy: TerminationStrategy,
     timeout: float | None,
@@ -160,7 +159,7 @@ def run_command(
     supervision path - the only spawn, wait, capture and finalization
     implementation is `run()`.
 
-    `argv` is the command line as an ordered sequence of strings: the
+    `argv` is the command line as an ordered iterable of strings: the
     executable and its arguments. The boundaries between them are data, and
     never a shell's business. A bare string is refused - a string here
     would be read as one argument per character - and there is no
@@ -189,17 +188,16 @@ def run_command(
     typed outcomes, the same byte output, the same returncode rules, and
     the same `LeftRunning` ownership when a child refuses to stop.
     """
-    executable, args = _argv(argv)
     if output_limit is not None and (stdout_cap is not None or stderr_cap is not None):
         raise ValueError(
-            "output_limit sets both stream caps; do not combine it with "
-            "stdout_cap or stderr_cap"
+            "output_limit sets both stream caps; do not combine it with stdout_cap or stderr_cap"
         )
     if output_limit is not None:
         stdout_cap = output_limit
         # MERGED has one stream (stderr goes into stdout); a separate stderr
         # cap is refused by the policy, so the shorthand caps the one stream.
         stderr_cap = None if streams is StreamMode.MERGED else output_limit
+    executable, args = _split_argv(argv)
     command = CommandSpec(
         executable,
         args,
@@ -223,32 +221,23 @@ def run_command(
     )
 
 
-def _argv(argv: Sequence[str]) -> tuple[str, tuple[str, ...]]:
-    """Split a command line into executable and arguments.
-
-    The argv is an ORDERED sequence of strings. A bare string is refused
-    because iterating it would turn one argument into many characters. An
-    unordered collection is refused because a command line has an order.
-    """
+def _split_argv(argv: Iterable[str]) -> tuple[str, tuple[str, ...]]:
+    """Split argv into executable and arguments without duplicating CommandSpec validation."""
     if isinstance(argv, (str, bytes, bytearray)):
         raise ValueError(
-            "the command line must be an ordered sequence of strings, not a string; "
+            "the command line must be an ordered iterable of strings, not a string; "
             "pass argv like ['git', 'diff', '--stat']"
         )
     if isinstance(argv, (set, frozenset, dict)):
-        raise ValueError("the command line must be an ordered sequence of strings")
+        raise ValueError("the command line must be an ordered iterable of strings")
     try:
         items = tuple(argv)
     except TypeError:
-        raise ValueError("the command line must be an ordered sequence of strings") from None
+        raise ValueError("the command line must be an ordered iterable of strings") from None
     if not items:
         raise ValueError("the command line must not be empty")
-    executable = items[0]
-    args = items[1:]
-    for value in items:
-        if not isinstance(value, str):
-            raise ValueError(f"a command-line argument is not a string: {value!r}")
-    return executable, args
+    return items[0], items[1:]
+
 
 def run(
     command: CommandSpec,
