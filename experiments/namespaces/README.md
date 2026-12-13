@@ -302,41 +302,51 @@ Bubblewrap limitations, beside the independent options:
 
 ## The invariants
 
-These are the properties the experiment is built to respect, and each one is
-proved by a test (the name is the proof):
+These are mandatory conditions of any future decision, and each one is tied to
+a test (the name is the proof) or to the experiment it comes from:
 
-- **I1. Independence.** Each requested capability is measured separately; no
-  extra capability is turned on silently.  *Proof:*
-  `test_a_named_profile_enables_exactly_its_layers`,
-  `test_the_baseline_profile_enables_nothing`.
-- **I2. Backend limitations.** A namespace the backend makes on its own is
-  reported as a limitation, never promised absent.  *Proof:*
-  `test_bubblewrap_can_be_asked_for_a_subset` (the `no_namespace_asked`
-  record).
-- **I3. Host PID identity.** Host-side operations use the host PID only.  *Proof:*
-  `test_the_host_pid_is_the_one_the_host_side_uses`.
-- **I4. Ownership.** Namespace isolation does not replace cgroup ownership;
-  descendants stay owned through fork, setsid, reparenting.  *Proof:* the
-  ownership itself is #14 (`experiments/host_root`); here
-  `test_the_workload_dies_with_its_supervisor` shows a namespace does NOT
+- **I1. Ownership.** The cgroup is the source of truth about workload
+  ownership. A namespace does not replace it and is not a process-accounting
+  mechanism.  *Proof:* the ownership itself is #14 (`experiments/host_root`);
+  here `test_the_workload_dies_with_its_supervisor` shows a namespace does NOT
   keep a reparented descendant owned without a PID namespace.
-- **I5. Fail closed.** If a requested capability cannot be provided, the
-  workload does not start with a weakened configuration.  *Proof:*
-  `test_seccomp_allow_deny_and_an_uninstallable_profile` (the `invalid`
-  profile is refused, not skipped).
-- **I6. Mandatory baseline.** Credential drop, supplementary groups,
-  capabilities, FD hygiene and `no_new_privs` are the baseline of #14, not
-  switches.  *Proof:* `test_every_profile_sets_no_new_privs`; the rest is
+- **I2. Explicit isolation.** The backend does not turn on unrequested
+  isolation layers without the caller knowing. Where a backend inevitably adds
+  one, the effective capabilities carry it.  *Proof:*
+  `test_a_named_profile_enables_exactly_its_layers`,
+  `test_the_baseline_profile_enables_nothing`, and
+  `test_bubblewrap_can_be_asked_for_a_subset` (the `no_namespace_asked` record
+  measures the mount and user namespaces bwrap adds on its own).
+- **I3. Host PID.** Every host-side operation uses the host PID. A
+  namespace-local PID is never passed to a host-side kill or systemd API.
+  *Proof:* `test_the_host_pid_is_the_one_the_host_side_uses` (the NSpid chain
+  names the host pid first, the local one last; the local pid names a
+  different process; the identity is `(pid, start time)`).
+- **I4. Complete cleanup.** The exit of the leader, of the supervisor or of the
+  PID-namespace init is not proof that the whole workload is gone. The source
+  of truth is the cgroup membership and `cgroup.events`.  *Proof:* the cgroup
+  side is #14; `test_the_workload_dies_with_its_supervisor` measures that a
+  supervisor's death and a namespace init's death are different events.
+- **I5. Mount containment.** Mount propagation cannot unexpectedly reach the
+  host, and Bubblewrap's existing filesystem guarantees are not weakened.
+  *Proof:* `test_the_mount_namespace_makes_the_root_private_and_mounts` and
+  `test_the_sandbox_matches_what_agent_isolation_really_builds`.
+- **I6. Credentials.** The mandatory baseline of #14 holds whatever optional
+  layer is chosen: a separate unprivileged workload UID/GID, supplementary
+  groups removed, capabilities cleared, FD hygiene and `no_new_privs`.
+  *Proof:* `test_every_profile_sets_no_new_privs` and
+  `test_no_new_privs_does_not_by_itself_forbid_a_namespace`; the rest is
   measured by #14.
-- **I7. Network boundary.** No route and cannot rejoin the host are different
-  properties, and both are checked.  *Proof:*
-  `test_the_network_namespace_is_empty_and_egress_is_refused`.
-- **I8. Cleanup.** Supervisor death, bwrap stop and workload exit are
-  different events.  *Proof:* `test_the_workload_dies_with_its_supervisor`.
-- **I9. LSM.** SELinux/AppArmor are neither disabled nor replaced; the host's
-  real behaviour is recorded.  *Proof:*
+- **I7. Network.** An absent interface or route is not a full network policy:
+  namespace switching and inherited sockets are part of the boundary.
+  *Proof:* `test_the_network_namespace_is_empty_and_egress_is_refused` (a new
+  connection fails while an INHERITED host connection still works, and the
+  host namespace cannot be rejoined).
+- **I8. LSM.** SELinux/AppArmor are neither disabled nor replaced by namespace
+  isolation; the host's real behaviour is recorded, and an LSM denial is not
+  reported as a capability one.  *Proof:*
   `test_the_lsm_label_is_reported_and_carried_into_a_profile`.
-- **I10. No production coupling.** The experiment changes nothing in
+- **I9. No production coupling.** The experiment changes nothing in
   `process-kit`, its consumer contracts or its production defaults.  *Proof:*
   the package's own suite, and the fact that nothing in `src/process_kit`
   imports this directory.
@@ -350,28 +360,61 @@ independently, and what a backend imposes.  The measured answer:
   seccomp are each an independent option - a profile enters exactly what it
   names, and the inode comparison proves it.  On this unprivileged host the
   non-user namespaces need a user namespace first; that is a fact of THIS
-  privilege model, not of the root Supervisor (#6 decides that).
+  privilege model, not of the root Supervisor (#6 decides that, and this host
+  cannot measure it - see the limits below).
 - **Imposed by Bubblewrap:** a mount namespace ALWAYS, and a user namespace on
   an unprivileged host.  A profile can neither ask them off nor be promised
-  they are off - they are backend limitations (I2).
+  they are off - they are backend limitations (I2), measured in
+  `no_namespace_asked`.
 - **Needs a separate backend:** seccomp (libseccomp, a filter and not a
   namespace), and cgroup ownership (the whole-workload boundary of #14, which
-  no namespace replaces - I4, I8).
+  no namespace replaces - I1, I4).
 - **Already provided by #14:** the credential drop, the supplementary group
   and capability removal, the FD hygiene, `no_new_privs`, and the cgroup
   ownership and termination of the whole workload.  They are the baseline and
   not layers here.
-- **Decisions an ADR must make before production:** whether the root
-  Supervisor needs a user namespace at all; whether a PID namespace is part of
-  the default profile (its init-death cleanup is real, but it changes host PID
-  accounting and needs every consumer inventoried); how the mount namespace's
-  read-only remount limitation in a user namespace is handled on a non-root
-  backend; and how the empty-network-namespace "boundary is the rejoin
-  refusal" fact becomes an enforced policy.
 
-NO default profile is decided here: the issue says a default is only defined
-after the individual capabilities are measured, and this table is the
-measurement, not the decision.
+### Readiness, per capability
+
+- **PID namespace - conditionally ready.** Host-side identity is sound
+  (`NSpid` host-first, `(pid, start time)` as the reuse-safe identity, host
+  kill by the host pid).  It is NOT ready as a default until every consumer
+  that stores a pid is inventoried: `agent-isolation` deliberately runs
+  WITHOUT `--unshare-pid` today because the `heavy` slot holder record names a
+  host pid, and that contract is real.
+- **Network namespace - not a policy yet.** A new connection is refused and
+  the host namespace cannot be rejoined, but an INHERITED connection keeps
+  working: an empty netns is not a policy about descriptors the workload was
+  handed.  A real policy needs an fd-hygiene rule above it (I7).
+- **Mount namespace - ready, with a measured limitation.** Parity with the
+  real `agent-isolation` argv holds for visibility, read-only (`EROFS`), bind
+  ordering, symlinks and propagation; the read-only *remount* is refused in a
+  user namespace, which a non-root backend must account for (I5).
+- **Seccomp - mechanism ready, PRODUCTION PROFILE NOT READY.** A filter
+  installs, blocks a chosen syscall, fails closed when uninstallable, and an
+  ordinary workflow (fork/exec/signal/wait/file I/O/exit) runs under an allow
+  filter while a `clone` denial breaks it.  But the required syscall set of a
+  real agent workflow is not determined here, and the versioning/maintenance
+  owner of a policy is a decision this PR does not make.
+- **LSM - partially measured.**  SELinux is enforcing and the label is carried
+  unchanged into every profile; an errno alone does not attribute a denial to
+  the LSM (no AVC was available to confirm one).  AppArmor is ABSENT on this
+  host: that is a limitation, not evidence of compatibility.
+
+### Decisions an ADR must make before production
+
+- Whether the root Supervisor needs a user namespace at all - it is NOT
+  answered here, because this environment has no root.
+- Whether a PID namespace is in the default profile, and the inventory of
+  every host-PID consumer if it is.
+- How an fd-hygiene rule makes the network namespace an actual policy.
+- Who owns and versions the seccomp policy, and what its syscall set is.
+- How LSM interaction is verified on a host with a confined domain (and with
+  AppArmor, where it exists).
+
+NO default profile is decided here: a default is only defined after the
+individual capabilities are measured, and this table is the measurement, not
+the decision.
 
 ## The named profiles
 
@@ -397,8 +440,14 @@ measurement and not the decision:
   finds a kernel bug is not stopped by a namespace.
 - **It does not measure the privilege model of a ROOT Supervisor.**  This
   host is unprivileged, and the claim "the other namespaces need a user
-  namespace" is a claim about THIS host.  Whether the root Supervisor of
-  #14 needs one is not answered here.
+  namespace" is a claim about THIS host.  The root-Supervisor model of #14
+  (root service, `Delegate=yes`, separate workload UID) is NOT measured here:
+  this environment has no root and no systemd service boundary, so the
+  namespace creation as root, the capabilities needed at each step, and the
+  setns/descriptor reach of the workload under that model remain OPEN.  What
+  IS measured is the one part of the baseline that needs no root:
+  `no_new_privs` does not by itself forbid a namespace
+  (`test_no_new_privs_does_not_by_itself_forbid_a_namespace`).
 - **The baseline of #14 is not repeated.**  The credential drop, the
   capability removal, the descriptor hygiene and `no_new_privs` are
   measured by `experiments/host_root`, and this experiment assumes them.
@@ -410,7 +459,12 @@ measurement and not the decision:
   name (time, cgroup) is not measured here.
 - **The seccomp filter is x86_64 only.**  Its deny filter names x86_64
   syscall numbers, and the scenario is refused on another architecture
-  rather than measured wrongly.
+  rather than measured wrongly.  The workflow probe is ordinary, not the
+  real agent's, and the production syscall set is not determined.
+- **AppArmor is not measured here**: it is absent on this host, and that is
+  a limitation of the measurement, not a proof of compatibility.  Under
+  SELinux the domain is unconfined, so no LSM denial was observed to
+  attribute.
 - **One host, one kernel, one privilege model.**  The numbers are the
   numbers of that host.
 
@@ -421,4 +475,5 @@ measurement and not the decision:
 | `layers.py` | the layers, the host detection, the profile, the spawn handshake, seccomp |
 | `runner.py` | the program inside a profile: it measures what it sees and writes one report |
 | `scenarios.py` | the scenarios, one line of JSON each |
+| `parity.py` | parity with the real `agent-isolation` Bubblewrap argv, read from the consumer |
 | `test_experiment.py` | the tests that read the records and say what they mean |

@@ -176,6 +176,19 @@ def scenario_host() -> dict:
     return layers.detect().record()
 
 
+def scenario_parity() -> dict:
+    """Parity with the Bubblewrap sandbox agent-isolation really builds.
+
+    It is a module of its own (`parity.py`) because it reads the CONSUMER's
+    argv from the consumer, and a limitation of that reading is a limitation
+    of the measurement - reported, never a success.
+    """
+
+    import parity
+
+    return parity.measure()
+
+
 def _profile(*names: str) -> Profile:
     """A profile of the given layers, in the privilege model of this host.
 
@@ -459,8 +472,62 @@ def scenario_net() -> dict:
     net_fd, net_identity = _open_host_net()
     result["host_net_fd"] = net_identity
     result["join_the_host"] = _join(profile, net_fd)
+    result["inherited"] = _inherited_connection(profile)
     result["report"] = record
     return result
+
+
+def _inherited_connection(profile: Profile) -> dict:
+    """An already-open host connection, handed into the namespace.
+
+    The two halves of the network boundary are measured apart: an INHERITED
+    socket still carries data, and a NEW connection to the same listener does
+    not.  The listener lives in THIS process and answers while the runner
+    runs; the connected client socket is handed in by number.
+    """
+
+    import socket
+    import threading
+
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(4)
+    address = list(listener.getsockname())
+    stop = threading.Event()
+
+    def serve() -> None:
+        listener.settimeout(0.2)
+        while not stop.is_set():
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                continue
+            with conn:
+                try:
+                    data = conn.recv(16)
+                    if data:
+                        conn.sendall(data)
+                except OSError:
+                    pass
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    client.connect(tuple(address))
+    fd = client.fileno()
+    try:
+        os.set_inheritable(fd, True)
+        record = _run(profile, {"inherited_connection": [fd, address]})
+        result = record["setup"].get("inherited_connection", {})
+        result["fd_was_open"] = fd
+        return result
+    finally:
+        # The runner holds its own copy of the descriptor only if the child
+        # inherited it: close OURS, stop the server, and let the thread end.
+        client.close()
+        stop.set()
+        listener.close()
+        thread.join(timeout=2)
 
 
 def _open_host_net() -> tuple[int | None, dict]:
@@ -540,7 +607,7 @@ def scenario_seccomp() -> dict:
     if not arch_ok:
         raise LayerUnavailable(arch_why)
     result: dict = {"profiles": {}}
-    for name in ("allow", "deny", "invalid"):
+    for name in ("allow", "deny", "deny-fork", "invalid"):
         # No layer is asked for: seccomp is a filter and not a namespace, and
         # the install sets `no_new_privs` itself.  A host that gives seccomp
         # but no user namespace still measures it.
@@ -582,7 +649,98 @@ def scenario_lsm() -> dict:
             "label": record.get("lsm"),
             "layers": _profile_record(profile, record)["layers"],
         }
+    # The DIFFERENCE between an LSM denial and a capability/namespace denial:
+    # both surface as EPERM, and the errno alone does not say which one it
+    # was.  Two operations are measured side by side: one a capability would
+    # allow but the policy may refuse, one that fails only for lack of a
+    # capability.  The record keeps what each produced.
+    result["denial_sources"] = _denial_sources(host)
     return result
+
+
+def _denial_sources(host: layers.Host) -> dict:
+    """EPERM from an LSM, and EPERM from a capability, told apart.
+
+    A mount in a namespace this process may not create fails for the
+    CAPABILITY; an operation the SELinux policy forbids fails for the LSM.
+    The errno is the same, so the experiment records the label and the
+    kernel's audit answer (the AVC, when it is readable) beside each, instead
+    of claiming one cause from the errno.
+
+    The AppArmor half is only measured where AppArmor is present: on a host
+    without it, that is a LIMITATION of the measurement and not a proof that
+    AppArmor is compatible.
+    """
+
+    result: dict = {
+        "selinux": host.selinux,
+        "apparmor": host.apparmor,
+        "label": layers.lsm_label(),
+    }
+    # A capability denial: unshare(CLONE_NEWNS) with no user namespace and no
+    # privilege.
+    try:
+        os.unshare(os.CLONE_NEWNS)
+    except OSError as exc:
+        result["capability_denial"] = {
+            "operation": "unshare(CLONE_NEWNS)",
+            "errno": exc.errno,
+            "error": exc.strerror,
+        }
+    else:
+        # It succeeded: this process had the privilege after all.
+        result["capability_denial"] = {"operation": "unshare(CLONE_NEWNS)", "allowed": True}
+    # An LSM-relevant access: reading a file whose type is protected
+    # (`/etc/shadow`, `shadow_t`).  Under an enforcing policy a confined domain
+    # is refused; under an UNCONFINED one it may succeed - and the record says
+    # which happened instead of manufacturing a denial.  A success here is a
+    # fact about the label, not a proof that the policy never refuses anything.
+    shadow = Path("/etc/shadow")
+    try:
+        shadow.read_bytes()
+    except OSError as exc:
+        result["lsm_access"] = {
+            "operation": f"read {shadow}",
+            "type": _selinux_type(shadow),
+            "errno": exc.errno,
+            "error": exc.strerror,
+        }
+    else:
+        result["lsm_access"] = {
+            "operation": f"read {shadow}",
+            "type": _selinux_type(shadow),
+            "allowed": True,
+            "why": "the domain is unconfined: no LSM denial is expected",
+        }
+    result["recent_avc"] = _recent_avc()
+    return result
+
+
+def _selinux_type(path: Path) -> str | None:
+    """The SELinux type of a path, from `ls -Z`'s context, if SELinux is on."""
+
+    try:
+        done = subprocess.run(["stat", "-c", "%C", str(path)], capture_output=True, text=True)
+    except OSError:
+        return None
+    context = done.stdout.strip()
+    if not context or "?" in context:
+        return None
+    return context.split(":")[2] if context.count(":") >= 3 else context
+
+
+def _recent_avc() -> list[str]:
+    """The most recent SELinux AVC lines, if the audit log is readable."""
+
+    for path in ("/var/log/audit/audit.log", "/var/log/messages"):
+        try:
+            lines = Path(path).read_text(errors="replace").splitlines()
+        except OSError:
+            continue
+        avc = [line for line in lines if "avc:  denied" in line]
+        if avc:
+            return avc[-5:]
+    return []
 
 
 def scenario_bwrap() -> dict:
@@ -729,16 +887,13 @@ def scenario_bwrap() -> dict:
 
     # A refused run lists nothing, and "everything changed" would be a
     # fiction of an empty listing: the comparison is only made when the run
-    # really produced one.  The inodes are compared by their BRACKETED part:
-    # the host map holds `net:[4026531833]` and the listing holds
-    # `[4026531833]`, and comparing the two raw strings would call every
-    # unchanged namespace changed.
-    def inode(value: str | None) -> str | None:
-        return value.partition(":")[2] if value and ":" in value else value
-
+    # really produced one.  The inodes are compared by their BRACKETED part
+    # (`layers.inode`), because the host map holds `net:[4026531833]` and the
+    # listing holds `[4026531833]`.
     changed = (
         {
-            name: inode(minimal_namespaces.get(name)) != inode(host.namespaces.get(name))
+            name: layers.inode(minimal_namespaces.get(name))
+            != layers.inode(host.namespaces.get(name))
             for name in ("mnt", "user", "net", "pid", "ipc", "uts")
         }
         if minimal_namespaces
@@ -1090,7 +1245,36 @@ def scenario_pid_paths() -> dict:
             result["a_host_kill_by_the_local_pid_would_reach"] = _what_pid_is(local)
             # The identity of the workload itself, so that the test compares
             # the local pid with the workload and not with a name of this host.
-            result["workload_identity"] = _what_pid_is(child_pid)
+            workload_identity = _what_pid_is(child_pid)
+            result["workload_identity"] = workload_identity
+            # The IDENTITY that survives reuse is (pid, start time) and not the
+            # pid: the kernel reuses pids, so a consumer that keeps only the
+            # number can signal a stranger.  The record carries the pair the
+            # consumer needs, read from /proc - the same pair `heavy` uses.
+            result["identity_is_pid_plus_starttime"] = (
+                workload_identity.get("pid") is not None
+                and workload_identity.get("starttime") is not None
+            )
+            # The host-side NSpid chain names the host pid FIRST: a host
+            # consumer reads the first element, and the local pid is the last.
+            host_nspid = _nspid_of(child_pid).split()
+            result["host_nspid_first_is_host_pid"] = bool(host_nspid) and host_nspid[0] == str(
+                child_pid
+            )
+            result["host_nspid_last_is_local_pid"] = bool(host_nspid) and host_nspid[-1] == str(
+                local
+            )
+            # PID REUSE: the local pid names a different process than the
+            # workload, and the pair (pid, start time) tells them apart where
+            # the bare number would not.  A consumer that kept only the pid
+            # would signal the wrong process; one that keeps the pair does not.
+            alias = result["a_host_kill_by_the_local_pid_would_reach"]
+            if alias.get("exists"):
+                result["the_bare_local_pid_alone_is_ambiguous"] = alias.get("pid") == local
+                result["the_pair_is_not"] = (alias.get("pid"), alias.get("starttime")) != (
+                    workload_identity.get("pid"),
+                    workload_identity.get("starttime"),
+                )
         # The stop path: the host kills the workload by its HOST pid, and the
         # runner (its parent) reaps it.
         if child_pid:
@@ -1176,6 +1360,7 @@ SCENARIOS = {
     "profiles": scenario_profiles,
     "pid-paths": scenario_pid_paths,
     "supervisor-death": scenario_supervisor_death,
+    "parity": scenario_parity,
 }
 
 

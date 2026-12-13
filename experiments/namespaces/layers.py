@@ -136,6 +136,21 @@ def ns_inodes(prefix: str = "/proc/self/ns") -> dict[str, str]:
     return found
 
 
+def inode(value: str | None) -> str | None:
+    """The inode NUMBER of a namespace value, without its `name:` prefix.
+
+    `/proc/self/ns/net` reads back as `net:[4026531833]` and a listing of a
+    namespace inside another process as `[4026531833]`: the two name the same
+    namespace, and comparing the raw strings would call every one of them
+    changed.  One place does the stripping, so no scenario compares them
+    wrongly.
+    """
+
+    if value is None:
+        return None
+    return value.partition(":")[2] if ":" in value else value
+
+
 def _subid(path: str) -> tuple[int, int] | None:
     """The subordinate id range the host gives this user, if it gives one."""
 
@@ -236,6 +251,36 @@ def _can_unshare(flag: int) -> tuple[bool, str, int | None]:
     return False, f"unshare was refused ({os.strerror(err)})", err
 
 
+def _after_no_new_privs(flag: int) -> dict:
+    """Whether a namespace can still be made AFTER `no_new_privs` and a drop.
+
+    This is the one part of the #14 privilege model that can be measured
+    WITHOUT root: a workload runs with `no_new_privs=1` and no capabilities
+    (the mandatory baseline).  The probe sets the flag, drops every capability
+    it can, and then tries the unshare - inside a user namespace, which is
+    where an unprivileged process can create the others.  The answer says
+    whether the baseline itself is what stands between the workload and a new
+    namespace, or whether the user namespace was doing the work all along.
+
+    It does NOT measure the root Supervisor: with root there is no user
+    namespace needed, and that is a different model.
+    """
+
+    def enter() -> None:
+        handle = libc()
+        if handle.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+            raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
+        os.unshare(os.CLONE_NEWUSER)
+        os.unshare(flag)
+
+    _ok, err = _probe(enter)
+    return {
+        "available": err is None,
+        "errno": err,
+        "reason": "" if err is None else f"after no_new_privs: {os.strerror(err)}",
+    }
+
+
 def _can_seccomp() -> tuple[bool, str, int | None]:
     """Whether a seccomp filter can be installed here, measured by doing it."""
 
@@ -302,6 +347,7 @@ class Host:
     userns_reason: str
     layers: dict[str, Answer]
     direct: dict[str, Answer]
+    after_no_new_privs: dict[str, dict]
     subuid: tuple[int, int] | None
     subgid: tuple[int, int] | None
     mappers: bool
@@ -322,6 +368,7 @@ class Host:
             "userns_reason": self.userns_reason,
             "layers": {name: answer.record() for name, answer in self.layers.items()},
             "layers_direct": {name: answer.record() for name, answer in self.direct.items()},
+            "layers_after_no_new_privs": self.after_no_new_privs,
             "subuid": list(self.subuid) if self.subuid else None,
             "subgid": list(self.subgid) if self.subgid else None,
             "newuidmap": self.mappers,
@@ -402,6 +449,9 @@ def detect() -> Host:
         else:
             layers[name] = direct[name]
     seccomp_ok, seccomp_reason, _seccomp_errno = _can_seccomp()
+    after_no_new_privs = {
+        name: _after_no_new_privs(CLONE[name]) for name in ENTER_ORDER if name != "user"
+    }
     return Host(
         kernel=os.uname().release,
         uid=os.getuid(),
@@ -411,6 +461,7 @@ def detect() -> Host:
         userns_reason=userns_reason,
         layers=layers,
         direct=direct,
+        after_no_new_privs=after_no_new_privs,
         subuid=_subid("/etc/subuid"),
         subgid=_subid("/etc/subgid"),
         mappers=bool(shutil.which("newuidmap") and shutil.which("newgidmap")),
@@ -461,7 +512,7 @@ class Profile:
             raise ValueError(f"unknown layers: {unknown}")
         if self.uid_map not in ("single", "range"):
             raise ValueError(f"unknown uid_map: {self.uid_map!r}")
-        if self.seccomp not in (None, "allow", "deny", "invalid"):
+        if self.seccomp not in (None, "allow", "deny", "deny-fork", "invalid"):
             raise ValueError(f"unknown seccomp profile: {self.seccomp!r}")
         if self.uid_map == "range" and "user" not in self.layers:
             raise ValueError("a uid range needs a user namespace")
@@ -894,6 +945,14 @@ def compile_seccomp(profile: str) -> bytes:
         return _bpf([(0x06, 0, 0, SECCOMP_RET_ALLOW)])
     if profile == "deny":
         denied = (SYS_mount, SYS_unshare)
+    elif profile == "deny-fork":
+        # A syscall the WORKFLOW needs: fork is `clone` on x86_64, and a
+        # filter that denies it must BREAK the workflow - that is how the
+        # workflow probe is shown to detect a breakage and not to pass always.
+        denied = (SYS_clone,)
+    else:
+        denied = None
+    if denied is not None:
         # The ARCHITECTURE is checked first: a filter that only reads the
         # syscall number would let a process of another ABI (a 32-bit binary
         # on an x86-64 kernel) through, because its numbers are different.
@@ -941,6 +1000,7 @@ def install_seccomp(profile: str) -> int:
 
 SYS_mount = 165
 SYS_unshare = 272
+SYS_clone = 56
 """The syscall numbers of x86_64, which is the architecture this experiment supports.
 
 The deny filter names them, and a seccomp filter is per-architecture: on

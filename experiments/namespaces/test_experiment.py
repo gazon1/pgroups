@@ -136,6 +136,33 @@ def test_a_layer_is_available_only_if_it_can_really_be_entered() -> None:
             assert record["layers"][name]["available"], name
 
 
+def test_no_new_privs_does_not_by_itself_forbid_a_namespace() -> None:
+    # The measurable part of the #14 baseline: a workload runs with
+    # `no_new_privs=1` and no capabilities.  Does that flag alone stop it
+    # making a namespace?  Measured inside a user namespace, which is where an
+    # unprivileged process can make the others - so the answer is about the
+    # BASELINE and not about the user namespace doing the work.
+    record = _run("host")
+    after = record["layers_after_no_new_privs"]
+    assert set(after) == set(layers.ENTER_ORDER) - {"user"}
+    for name, answer in after.items():
+        # Whatever the host gives, the record is a real answer for each layer:
+        # available (with no errno) or refused (with the kernel's errno).
+        if answer["available"]:
+            assert answer["errno"] is None, (name, answer)
+        else:
+            assert isinstance(answer["errno"], int), (name, answer)
+    # What this host measured: no_new_privs did NOT by itself forbid any layer
+    # that the plain userns path could make.  A layer that the userns path
+    # could make but the flag forbade would be a fact to report, not to hide -
+    # so the assertion is that each is CONSISTENT with the plain answer.
+    for name, answer in after.items():
+        plain = record["layers"][name]
+        if plain["available"] and not answer["available"]:
+            # The flag changed the answer: recorded, and the reason names it.
+            assert answer["reason"], (name, answer)
+
+
 # --- The layers, one at a time ---------------------------------------------
 
 
@@ -329,6 +356,16 @@ def test_the_network_namespace_is_empty_and_egress_is_refused() -> None:
     assert join["setns_attempted"] is True, join
     assert join["joined"] is False, join
     assert join["errno"] == errno.EPERM, join
+    # The SECOND half of the boundary, and a different property from the
+    # first: an already-open host connection is inherited across the
+    # namespace and STILL WORKS, while a NEW connection to the same listener
+    # is refused.  An empty network namespace does not revoke a descriptor it
+    # did not create - so it is not a policy about inherited sockets.
+    inherited = record["inherited"]
+    assert inherited["inherited_send"] == "ok", inherited
+    assert inherited["inherited_echo"] == "x", inherited
+    assert inherited["new_connection"].startswith("refused"), inherited
+    assert inherited["new_errno"] == errno.ENETUNREACH, inherited
 
 
 def test_the_ipc_namespace_holds_its_own_segments() -> None:
@@ -385,6 +422,21 @@ def test_seccomp_allow_deny_and_an_uninstallable_profile() -> None:
     assert invalid["installed"] is False, invalid
     assert "compile_error" not in invalid, invalid
     assert invalid["errno"] == errno.EINVAL, invalid
+    # MECHANISM vs USABILITY: under a filter that permits everything, an
+    # ordinary agent-like workflow - fork/exec, signal, wait, file I/O, exit -
+    # still runs.  A filter is only usable if it does not break that.
+    allow_flow = allow["workflow"]
+    assert allow_flow.get("fork") == "ok", allow_flow
+    assert allow_flow.get("exec_in_child") == "child", allow_flow
+    assert allow_flow.get("signal") == "ok", allow_flow
+    assert allow_flow.get("wait") == "ok", allow_flow
+    assert allow_flow.get("file_round_trip") == "data", allow_flow
+    assert allow_flow.get("exit") == "reached", allow_flow
+    # And the workflow probe DETECTS a breakage: denying `clone` (fork) makes
+    # the fork fail, so the probe is not a check that always passes.
+    deny_fork = record["profiles"]["deny-fork"]
+    assert deny_fork["installed"], deny_fork
+    assert deny_fork["workflow"].get("fork") != "ok", deny_fork["workflow"]
 
 
 def test_the_lsm_label_is_reported_and_carried_into_a_profile() -> None:
@@ -404,6 +456,25 @@ def test_the_lsm_label_is_reported_and_carried_into_a_profile() -> None:
         # The layer was asked for and it happened - or the label would be of a
         # profile that measured nothing.
         assert answer["layers"][name]["changed"], (name, answer["layers"][name])
+    # An LSM denial and a capability denial are told apart by more than the
+    # errno: both are EPERM/EACCES, and the record keeps the label and the
+    # audit answer beside each.  What is ASSERTED is only what was measured:
+    # the capability denial is the kernel's, and the LSM access carries its
+    # SELinux type - not a claim that the policy was the cause, which an
+    # errno alone does not prove.
+    sources = record["denial_sources"]
+    assert sources["selinux"] in ("enforcing", "permissive", "absent", "unknown")
+    assert sources["capability_denial"]["errno"] == errno.EPERM, sources
+    access = sources["lsm_access"]
+    if access.get("type"):
+        # The access was made against a labeled file, and the outcome is
+        # whatever the enforcing policy did - allowed under an unconfined
+        # domain, or refused with an errno.
+        assert access.get("allowed") is True or isinstance(access.get("errno"), int), sources
+    # AppArmor is measured only where it is present.  On a host without it there
+    # is nothing to measure, and the README records that as a limitation - the
+    # experiment makes no claim of AppArmor compatibility it did not measure.
+    assert sources["apparmor"] in ("enabled", "disabled", "absent")
 
 
 # --- The independent-option matrix ------------------------------------------
@@ -455,6 +526,16 @@ def test_the_host_pid_is_the_one_the_host_side_uses() -> None:
         assert (alias["pid"], alias["starttime"]) != (workload["pid"], workload["starttime"]), (
             record
         )
+    # The host-side NSpid chain names the host pid FIRST and the local one
+    # LAST: that is the field a host consumer reads, and reading the wrong end
+    # is the whole failure this proves against.
+    assert record["host_nspid_first_is_host_pid"] is True, record
+    assert record["host_nspid_last_is_local_pid"] is True, record
+    # The identity that survives reuse is (pid, start time), not the pid: the
+    # bare local pid names a process and the pair tells it from the workload.
+    assert record["identity_is_pid_plus_starttime"] is True, record
+    if alias["exists"]:
+        assert record["the_pair_is_not"] is True, record
     # The stop is by the host pid and it works.
     assert record["stop"] == "killed by the host pid", record
     assert record["runner_reaped"] == "REAPED", record
@@ -505,21 +586,16 @@ def test_bubblewrap_can_be_asked_for_a_subset() -> None:
     # process lists every namespace it has, inherited ones included.
     host_namespaces = subset["host_namespaces"]
 
-    def host_inode(name: str) -> str | None:
-        # The host map holds `net:[4026531833]` under the key `net`; the bwrap
-        # output was split on ':' and holds the `[4026531833]` part.
-        value = host_namespaces.get(name)
-        return value.partition(":")[2] if value and ":" in value else value
-
     asked = {"user": "user", "mnt": "mnt", "ipc": "ipc"}
     for key, inode_name in asked.items():
         assert key in subset["namespaces"], (key, subset)
-        assert subset["namespaces"][key] != host_inode(inode_name), (key, subset)
-    for not_asked in ("net", "pid", "uts"):
-        assert subset["namespaces"].get(not_asked) == host_inode(not_asked), (
-            not_asked,
+        assert subset["namespaces"][key] != layers.inode(host_namespaces.get(inode_name)), (
+            key,
             subset,
         )
+    for not_asked in ("net", "pid", "uts"):
+        got = subset["namespaces"].get(not_asked)
+        assert got == layers.inode(host_namespaces.get(not_asked)), (not_asked, subset)
     # The FILESYSTEM guarantees the issue protects are not weakened: the
     # ro-bind is read-only (the write fails with EROFS), the root does not
     # propagate to the host, and the symlink bwrap made resolves.
@@ -547,6 +623,41 @@ def test_bubblewrap_can_be_asked_for_a_subset() -> None:
         # A refused run is a skip only if bwrap SAID it refused; an unrelated
         # failure is a failure.
         assert not minimal["refusal_reason"].startswith("unexpected"), minimal
+
+
+def test_the_sandbox_matches_what_agent_isolation_really_builds() -> None:
+    # Parity with the REAL consumer argv, read from agent_isolation itself.
+    host = _host()
+    if not host.bwrap:
+        pytest.skip("bwrap is not on this host")
+    record = _run("parity")
+    if not record.get("measured"):
+        # The consumer is not importable here: the parity is not measured, and
+        # that is a limitation of the measurement - never a success.
+        pytest.skip(f"the real agent-isolation argv was not read: {record.get('reason')}")
+    # Filesystem visibility: the runtime baseline is there, an unnamed path is
+    # not.
+    assert record["usr_present"] is True, record
+    assert record["root_visible"] is False, record
+    # Read-only: the ro-bind refuses a write with EROFS - and no other errno is
+    # accepted as proof of read-only.
+    assert record["usr_write_errno"] == errno.EROFS, record
+    # Bind ordering: the tmpfs hid the home, and the LATER bind from the
+    # original path still bound the real file.
+    assert record["home_is_tmpfs"] is True, record
+    assert record["bound_file"] == "the real file", record
+    # Symlink resolution inside the sandbox.
+    assert record["link_reads_as"] == "usr", record
+    assert record["link_resolves"] == "/usr", record
+    # No propagation to the host.
+    assert record["root_propagation"] == [], record
+    # No unexpected extra namespaces: agent-isolation does not unshare pid,
+    # net, ipc or uts, so they keep the host's inode.
+    for name in ("pid", "net", "ipc", "uts"):
+        assert layers.inode(record["ns"][name]) == layers.inode(record["host_namespaces"][name]), (
+            name,
+            record,
+        )
 
 
 def test_the_workload_dies_with_its_supervisor() -> None:

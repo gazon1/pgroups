@@ -252,6 +252,58 @@ def _setup_shm() -> dict:
     return {"ok": True, "id": identifier, "sysvipc": layers.sysvipc("shm")}
 
 
+def _setup_inherited_connection(fd: int, address: list) -> dict:
+    """Whether an ALREADY-OPEN host connection still works inside the namespace.
+
+    This is the second half of the network boundary, and it is not the same
+    question as "can a new connection be made".  A socket descriptor that was
+    opened on the host BEFORE the namespace was entered is inherited across
+    it, and a network namespace does not close it: the route is checked when
+    a packet is sent, and the socket already has its peer.  So the two facts
+    are measured apart:
+
+    1. the INHERITED connection still carries data (send a byte, read it back
+       on the host side) - the namespace did NOT cut an established socket;
+    2. a NEW connection to the same host listener is refused - the namespace
+       has no route to it.
+
+    A workload that is handed a descriptor has the access the descriptor
+    gives it, and an empty network namespace is not a policy about that.  The
+    descriptor is closed here whatever happens.
+    """
+
+    import socket
+
+    result: dict = {"address": address}
+    try:
+        sock = socket.socket(fileno=fd)
+    except OSError as exc:
+        os.close(fd)
+        return {**result, "inherited_usable": False, "errno": exc.errno, "error": exc.strerror}
+    try:
+        try:
+            sock.sendall(b"x")
+            result["inherited_send"] = "ok"
+            sock.settimeout(2)
+            result["inherited_echo"] = sock.recv(1).decode(errors="replace")
+        except OSError as exc:
+            result["inherited_send"] = f"refused {exc.errno}: {exc.strerror}"
+        # A NEW connection to the same host-side listener, from this namespace.
+        fresh = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            fresh.settimeout(2)
+            fresh.connect(tuple(address))
+            result["new_connection"] = "connected"
+        except OSError as exc:
+            result["new_connection"] = f"refused {exc.errno}: {exc.strerror}"
+            result["new_errno"] = exc.errno
+        finally:
+            fresh.close()
+    finally:
+        sock.close()
+    return result
+
+
 def _setns_probe(path: str) -> dict:
     """Whether this process may JOIN the namespace at a path.
 
@@ -394,7 +446,21 @@ def _probe_in_child() -> dict:
     """
 
     read_fd, write_fd = os.pipe()
-    pid = os.fork()
+    try:
+        pid = os.fork()
+    except OSError as exc:
+        # The filter denied the FORK itself - a real answer about the filter,
+        # not a crash of the measurement: the probe could not be run because
+        # the filter forbids running anything.
+        os.close(read_fd)
+        os.close(write_fd)
+        return {
+            "succeeded": False,
+            "errno": exc.errno,
+            "error": exc.strerror,
+            "fork_denied": True,
+            "conclusive": False,
+        }
     if pid == 0:  # pragma: no cover - the child never returns
         os.close(read_fd)
         try:
@@ -416,6 +482,58 @@ def _probe_in_child() -> dict:
         return json.loads(b"".join(chunks))
     except ValueError:
         return {"error": b"".join(chunks).decode(errors="replace")}
+
+
+def _workflow() -> dict:
+    """A small, agent-like workflow, run under whatever filter is installed.
+
+    It is deliberately ordinary - the things every workload does and a
+    sandbox must not break: fork and exec a child, send it a signal, wait for
+    it, write and read a file, and exit with the child's code.  Each step is
+    recorded with its outcome, so a filter that breaks one of them is read
+    as "this step failed" and not as "the filter works".
+    """
+
+    import signal
+    import tempfile
+
+    steps: dict = {}
+    try:
+        read_fd, write_fd = os.pipe()
+        try:
+            pid = os.fork()
+        except OSError as exc:
+            # A denied fork is the answer the probe exists to detect.
+            os.close(read_fd)
+            os.close(write_fd)
+            steps["fork"] = f"refused {exc.errno}: {exc.strerror}"
+            return steps
+        if pid == 0:  # pragma: no cover - the child never returns
+            os.close(read_fd)
+            os.write(write_fd, b"child")
+            os.close(write_fd)
+            os.execv("/bin/sh", ["/bin/sh", "-c", "sleep 30"])
+        os.close(write_fd)
+        steps["fork"] = "ok"
+        steps["exec_in_child"] = os.read(read_fd, 16).decode() or "?"
+        os.close(read_fd)
+        try:
+            os.kill(pid, signal.SIGTERM)
+            steps["signal"] = "ok"
+        except OSError as exc:
+            steps["signal"] = f"refused {exc.errno}: {exc.strerror}"
+        _waited, status = os.waitpid(pid, 0)
+        steps["wait"] = "ok"
+        steps["child_exit"] = os.waitstatus_to_exitcode(status)
+        with tempfile.NamedTemporaryFile("w+", delete=True) as handle:
+            handle.write("data")
+            handle.flush()
+            handle.seek(0)
+            steps["file_round_trip"] = handle.read()
+        steps["exit"] = "reached"
+    except OSError as exc:
+        steps.setdefault("error", f"{exc.errno}: {exc.strerror}")
+    return steps
 
 
 def _seccomp(profile: str) -> dict:
@@ -442,6 +560,9 @@ def _seccomp(profile: str) -> dict:
         "profile": profile,
         "probe": probe,
         "control": control,
+        # The workflow runs under the filter, and its steps are the
+        # measurement of whether the filter is usable and not only installable.
+        "workflow": _workflow(),
         "status": _status(),
     }
 
@@ -497,6 +618,9 @@ def main(argv: list[str]) -> int:
         report["setup"]["setns"] = _setns_probe(setup["setns"])
     if "setns_fd" in setup:
         report["setup"]["setns"] = _setns_fd_probe(setup["setns_fd"])
+    if "inherited_connection" in setup:
+        fd, address = setup["inherited_connection"]
+        report["setup"]["inherited_connection"] = _setup_inherited_connection(fd, address)
     if "pid-child" in setup:
         # The stop paths need a workload that stays alive until the HOST
         # stops it; the layers only need the child's report.  The lingering
