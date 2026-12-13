@@ -154,7 +154,12 @@ def wait_for_pid(base: Path, timeout: float = 5.0) -> int:
     stop = time.monotonic() + timeout
     while time.monotonic() < stop:
         if marker(base, ".pid").exists():
-            return int(marker(base, ".pid").read_text())
+            # The file appears before it is written: a read that lands in
+            # the middle of the write sees an EMPTY file, and that is not
+            # a pid. The wait continues until the content is a number.
+            text = marker(base, ".pid").read_text().strip()
+            if text.isdigit():
+                return int(text)
         time.sleep(0.02)
     raise AssertionError("the descendant never started")
 

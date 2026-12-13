@@ -447,6 +447,7 @@ def test_run_command_accepts_any_ordered_iterable() -> None:
     ("argv", "message"),
     [
         ("echo hi", "ordered iterable of strings"),
+        (b"echo hi", "ordered iterable of strings"),
         ({"echo", "hi"}, "ordered iterable of strings"),
         ({"echo": "hi"}, "ordered iterable of strings"),
         ([], "must not be empty"),
@@ -698,6 +699,36 @@ def test_run_command_forwards_cancellation() -> None:
     cancelled = _run("import time; time.sleep(30)", cancelled=flag)
     assert isinstance(cancelled.outcome, Cancelled)
     assert cancelled.returncode is None
+
+
+@pytest.mark.filterwarnings("ignore::ResourceWarning")
+def test_run_command_hands_back_the_child_the_core_run_could_not_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The adapter hands the handle back when the stop did not take.
+
+    The whole semantics of `LeftRunning` are proven through `run()`; what
+    the adapter owes is that the handle reaches the caller unchanged and
+    that the child is stopped before the test ends. The refusal of the
+    signal is confined to a `monkeypatch.context()`, so a patched
+    `os.kill` never outlives it, and the child is stopped in a `finally`,
+    so a failing assertion leaves no process behind.
+    """
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "kill", _refuse)
+        result = _run(
+            "import time; time.sleep(30)",
+            strategy=DirectChildOnly(),
+            timeout=0.5,
+        )
+    try:
+        assert isinstance(result.outcome, TimedOut)
+        assert result.left_running is not None
+        assert result.stopped is False
+    finally:
+        if result.left_running is not None:
+            assert stop_left_running(result.left_running) is True
+            assert wait_gone(result.left_running.pid)
 
 
 def test_commandspec_is_reusable_and_immune_to_caller_mutation() -> None:
