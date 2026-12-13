@@ -438,8 +438,10 @@ def _setgroups_order() -> dict:
             try:
                 Path("/proc/self/setgroups").write_text("deny")
                 answer["setgroups_after"] = "accepted"
+                answer["setgroups_after_errno"] = None
             except OSError as exc:
                 answer["setgroups_after"] = f"refused {exc.errno}: {exc.strerror}"
+                answer["setgroups_after_errno"] = exc.errno
             try:
                 Path("/proc/self/gid_map").write_text(entry)
                 answer["gid_map_after_setgroups"] = "accepted"
