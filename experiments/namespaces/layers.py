@@ -123,16 +123,20 @@ def ns_inodes(prefix: str = "/proc/self/ns") -> dict[str, str]:
     inodes is the whole measurement of "is this layer on or off".
     """
 
-    found: dict[str, str] = {}
+    found: dict[str, str | None] = {}
     try:
         entries = sorted(os.listdir(prefix))
-    except OSError:
+    except OSError as exc:
+        # A missing namespace directory is not "no namespaces": it is an
+        # unknown measurement, and the caller must not treat it as success.
+        found["_error"] = f"cannot list {prefix}: {exc}"
         return found
     for name in entries:
         try:
             found[name] = os.readlink(f"{prefix}/{name}")
-        except OSError:
-            continue
+        except OSError as exc:
+            found[name] = None
+            found[f"{name}_error"] = str(exc)
     return found
 
 

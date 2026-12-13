@@ -152,14 +152,12 @@ def test_no_new_privs_does_not_by_itself_forbid_a_namespace() -> None:
             assert answer["errno"] is None, (name, answer)
         else:
             assert isinstance(answer["errno"], int), (name, answer)
-    # What this host measured: no_new_privs did NOT by itself forbid any layer
-    # that the plain userns path could make.  A layer that the userns path
-    # could make but the flag forbade would be a fact to report, not to hide -
-    # so the assertion is that each is CONSISTENT with the plain answer.
+    # This test records whether no_new_privs changed the answer on this
+    # host; it does not claim the flag never forbids a namespace.  README
+    # must not state a stronger conclusion.
     for name, answer in after.items():
         plain = record["layers"][name]
         if plain["available"] and not answer["available"]:
-            # The flag changed the answer: recorded, and the reason names it.
             assert answer["reason"], (name, answer)
 
 
