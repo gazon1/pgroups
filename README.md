@@ -60,13 +60,64 @@ builds from the tag, publishes the assets, and then installs the PUBLISHED
 wheel into a clean environment and runs a real child from it. The same
 check runs anywhere with `bash scripts/smoke-release.sh v0.3.0`.
 
-## The public API
+## Quickstart
+
+```python
+from process_kit import OwnedProcessGroup, run_command
+
+result = run_command(
+    ["git", "diff", "--stat"],
+    cwd=repo,
+    strategy=OwnedProcessGroup(drain_grace=2.0),
+    timeout=30.0,
+    output_limit=1_000_000,
+)
+
+if result.complete:
+    print(result.stdout.decode("utf-8", errors="replace"))
+```
+
+`run_command(...)` is a thin adapter: it builds a `CommandSpec` and a
+`ProcessPolicy`, then delegates to `run()`. There is exactly one
+spawn/supervision/finalization implementation.
+
+The strategy is mandatory. `OwnedProcessGroup(...)` stops the child and the
+descendants that stay in its process group; `DirectChildOnly()` signals only
+the direct child and never the group. A process group is not a containment
+mechanism: a descendant that leaves the group on its own (for example with
+`setsid()`) is not stopped by the group kill.
+
+## Advanced API
 
 ```python
 from process_kit import CommandSpec, ProcessPolicy, OwnedProcessGroup, StreamMode, run
 
-result = run(
-    CommandSpec("git", ("diff", "--stat")),
+spec = CommandSpec("git", ("diff", "--stat"), cwd=repo)
+policy = ProcessPolicy(
+    strategy=OwnedProcessGroup(drain_grace=2.0),
+    timeout=30.0,
+    streams=StreamMode.CAPTURED,
+    stdout_cap=1_000_000,
+)
+
+result = run(spec, policy)
+if result.complete:
+    print(result.stdout.decode("utf-8", errors="replace"))
+```
+
+The same `CommandSpec` can be reused with different policies:
+
+```python
+from process_kit import CommandSpec, DirectChildOnly, OwnedProcessGroup, ProcessPolicy, StreamMode, run
+
+spec = CommandSpec("git", ("status", "--short"), cwd=repo)
+
+fast = run(
+    spec,
+    ProcessPolicy(strategy=DirectChildOnly(), timeout=5.0, streams=StreamMode.CAPTURED),
+)
+bounded = run(
+    spec,
     ProcessPolicy(
         strategy=OwnedProcessGroup(drain_grace=2.0),
         timeout=30.0,
@@ -74,10 +125,47 @@ result = run(
         stdout_cap=1_000_000,
     ),
 )
-
-if result.complete:
-    print(result.stdout.decode("utf-8", errors="replace"))
 ```
+
+## API design: `run_command`
+
+Signature (final):
+
+```python
+def run_command(
+    argv: Sequence[str],
+    *,
+    strategy: TerminationStrategy,      # required, explicit
+    timeout: float | None,               # required, explicit
+    streams: StreamMode = StreamMode.CAPTURED,
+    stdout_cap: int | None = None,
+    stderr_cap: int | None = None,
+    output_limit: int | None = None,     # shorthand for both caps
+    cwd: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+    stdin: bytes | None = None,
+    inherit_stdin: bool = False,
+    pass_fds: Iterable[int] = (),
+    cancelled: Cancellation | None = None,
+) -> RawResult: ...
+```
+
+Rationale/defaults:
+
+- `argv` is an ordered sequence of strings (no shell string, no `shell=True`).
+- `strategy` and `timeout` are required so callers do not silently get a
+  process-group/direct-child choice or an unbounded/ambiguous deadline.
+- `streams` defaults to `CAPTURED` because separate stdout/stderr is the
+  common case; `INHERITED` and `MERGED` remain explicit options.
+- `output_limit` sets both stream caps; per-stream `stdout_cap`/`stderr_cap`
+  remain available and cannot be mixed with `output_limit`.
+- stdin/env preserve the existing three-state contracts (`None`/empty/explicit
+  for env; payload/inherited/DEVNULL for stdin).
+- drain grace stays on the strategy (`OwnedProcessGroup(drain_grace=...)`), not
+  on `run_command()`, so drain grace is not conflated with timeout or
+  termination/reap budgets.
+- The function constructs `CommandSpec` + `ProcessPolicy` and calls `run()`;
+  no second process loop, no builder, no command DSL.
 
 These things, and nothing else:
 
@@ -85,7 +173,8 @@ These things, and nothing else:
 |---|---|
 | `CommandSpec` | the identity of a command: argv, cwd, environment, passed descriptors |
 | `ProcessPolicy` | how to supervise it: deadline, streams, byte caps, termination strategy |
-| `run` | the one entry point that starts the child and owns its lifecycle |
+| `run_command` | the convenience entry point: argv + keyword options, then `run()` |
+| `run` | the core entry point that starts the child and owns its lifecycle |
 | `RawResult` | what the run produced: bytes, a return code, one typed outcome |
 | `stop_left_running` | how a caller ends a child that refused the signal and was handed back |
 | `left_running_of` | how a caller gets the child a failed run could not stop |

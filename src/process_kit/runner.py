@@ -86,6 +86,8 @@ import contextlib
 import enum
 import selectors
 import subprocess
+from collections.abc import Iterable, Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 from . import backend, capture, lifecycle
@@ -111,9 +113,10 @@ from .supervision import (
     Cancellation,
     ProcessPolicy,
     StreamMode,
+    TerminationStrategy,
 )
 
-__all__ = ["left_running_of", "run", "stop_left_running"]
+__all__ = ["left_running_of", "run", "run_command", "stop_left_running"]
 
 
 class _Reason(enum.Enum):
@@ -132,6 +135,120 @@ class _Reason(enum.Enum):
     CAPPED = "capped"
     CAPTURE_FAILED = "capture_failed"
 
+
+
+def run_command(
+    argv: Sequence[str],
+    *,
+    strategy: TerminationStrategy,
+    timeout: float | None,
+    streams: StreamMode = StreamMode.CAPTURED,
+    stdout_cap: int | None = None,
+    stderr_cap: int | None = None,
+    output_limit: int | None = None,
+    cwd: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+    stdin: bytes | None = None,
+    inherit_stdin: bool = False,
+    pass_fds: Iterable[int] = (),
+    cancelled: Cancellation | None = None,
+) -> RawResult:
+    """Run an argv under an explicit supervision policy.
+
+    This is the small convenience entry point: it builds a `CommandSpec`
+    and a `ProcessPolicy`, then delegates to `run()`. There is no second
+    supervision path - the only spawn, wait, capture and finalization
+    implementation is `run()`.
+
+    `argv` is the command line as an ordered sequence of strings: the
+    executable and its arguments. The boundaries between them are data, and
+    never a shell's business. A bare string is refused - a string here
+    would be read as one argument per character - and there is no
+    `shell=True`, no shell text and no parser.
+
+    The `strategy` is required and explicit. "Kill the process group" and
+    "signal the direct child" are different promises with different
+    consequences, and a default would hand one of them to a caller that
+    never asked for it.
+
+    `streams` defaults to `StreamMode.CAPTURED` (separate stdout and
+    stderr). `timeout` is a finite positive number of seconds, or `None`
+    for no deadline. The three stdin states are preserved: a byte payload
+    (`stdin=...`), the caller's own stdin (`inherit_stdin=True`), or the
+    empty device when neither is given. The three environment states are
+    preserved: inherited (`env=None`), intentionally empty (`env={}`), or
+    an explicit mapping.
+
+    `output_limit` is a shorthand that sets BOTH stdout and stderr byte
+    caps to the same value. It cannot be combined with `stdout_cap` or
+    `stderr_cap` - a caller that needs per-stream control names the
+    per-stream caps. A cap on an inherited stream is refused by the
+    policy, because there is nothing to cap.
+
+    The returned `RawResult` is exactly what `run()` returns: the same
+    typed outcomes, the same byte output, the same returncode rules, and
+    the same `LeftRunning` ownership when a child refuses to stop.
+    """
+    executable, args = _argv(argv)
+    if output_limit is not None and (stdout_cap is not None or stderr_cap is not None):
+        raise ValueError(
+            "output_limit sets both stream caps; do not combine it with "
+            "stdout_cap or stderr_cap"
+        )
+    if output_limit is not None:
+        stdout_cap = output_limit
+        # MERGED has one stream (stderr goes into stdout); a separate stderr
+        # cap is refused by the policy, so the shorthand caps the one stream.
+        stderr_cap = None if streams is StreamMode.MERGED else output_limit
+    command = CommandSpec(
+        executable,
+        args,
+        cwd=cwd,
+        env=env,
+        pass_fds=pass_fds,
+    )
+    policy = ProcessPolicy(
+        strategy=strategy,
+        timeout=timeout,
+        streams=streams,
+        stdout_cap=stdout_cap,
+        stderr_cap=stderr_cap,
+    )
+    return run(
+        command,
+        policy,
+        cancelled=cancelled,
+        stdin=stdin,
+        inherit_stdin=inherit_stdin,
+    )
+
+
+def _argv(argv: Sequence[str]) -> tuple[str, tuple[str, ...]]:
+    """Split a command line into executable and arguments.
+
+    The argv is an ORDERED sequence of strings. A bare string is refused
+    because iterating it would turn one argument into many characters. An
+    unordered collection is refused because a command line has an order.
+    """
+    if isinstance(argv, (str, bytes, bytearray)):
+        raise ValueError(
+            "the command line must be an ordered sequence of strings, not a string; "
+            "pass argv like ['git', 'diff', '--stat']"
+        )
+    if isinstance(argv, (set, frozenset, dict)):
+        raise ValueError("the command line must be an ordered sequence of strings")
+    try:
+        items = tuple(argv)
+    except TypeError:
+        raise ValueError("the command line must be an ordered sequence of strings") from None
+    if not items:
+        raise ValueError("the command line must not be empty")
+    executable = items[0]
+    args = items[1:]
+    for value in items:
+        if not isinstance(value, str):
+            raise ValueError(f"a command-line argument is not a string: {value!r}")
+    return executable, args
 
 def run(
     command: CommandSpec,

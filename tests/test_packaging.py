@@ -130,6 +130,7 @@ def test_the_public_api_is_small() -> None:
         "capabilities",
         "left_running_of",
         "run",
+        "run_command",
         "stop_left_running",
     ]
 

@@ -39,7 +39,7 @@ from process_kit.result import (
     SpawnFailureKind,
     TimedOut,
 )
-from process_kit.runner import left_running_of, run, stop_left_running
+from process_kit.runner import left_running_of, run, run_command, stop_left_running
 from process_kit.supervision import DirectChildOnly, OwnedProcessGroup, ProcessPolicy, StreamMode
 
 pytestmark = pytest.mark.os
@@ -405,6 +405,377 @@ def test_an_inherited_stream_is_not_captured(capfd: pytest.CaptureFixture[str]) 
     assert result.stderr == b""
     assert result.outcome == Exited()
     assert "to the terminal" in capfd.readouterr().out
+
+# --- run_command convenience API ---
+
+
+def test_run_command_is_a_thin_adapter_with_literal_argv() -> None:
+    argument = "a b; rm -rf / $(id) 'quoted' \"double\""
+    result = run_command(
+        [PYTHON, "-c", "import sys; sys.stdout.write(sys.argv[1])", argument],
+        strategy=OwnedProcessGroup(drain_grace=0.5),
+        timeout=5.0,
+    )
+    assert result.outcome == Exited()
+    assert result.stdout == argument.encode()
+
+
+def test_run_command_rejects_a_bare_string_and_unordered_argv() -> None:
+    with pytest.raises(ValueError, match="ordered sequence of strings"):
+        run_command("echo hi", strategy=OwnedProcessGroup(drain_grace=0.5), timeout=1.0)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="ordered sequence of strings"):
+        run_command({"echo", "hi"}, strategy=OwnedProcessGroup(drain_grace=0.5), timeout=1.0)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="not a string"):
+        run_command(["echo", 1], strategy=OwnedProcessGroup(drain_grace=0.5), timeout=1.0)  # type: ignore[list-item]
+    with pytest.raises(ValueError, match="must not be empty"):
+        run_command([], strategy=OwnedProcessGroup(drain_grace=0.5), timeout=1.0)
+
+
+def test_run_command_preserves_the_three_env_states() -> None:
+    marker = "PGROUPS_CONVENIENCE_ENV"
+    before = dict(os.environ)
+    os.environ[marker] = "present"
+    try:
+        inherited = run_command(
+            [PYTHON, "-c", "import os; print(os.environ.get('PGROUPS_CONVENIENCE_ENV','<none>'))"],
+            strategy=OwnedProcessGroup(drain_grace=0.5),
+            timeout=5.0,
+            env=None,
+        )
+        empty = run_command(
+            [PYTHON, "-c", "import os; print(os.environ.get('PGROUPS_CONVENIENCE_ENV','<none>'))"],
+            strategy=OwnedProcessGroup(drain_grace=0.5),
+            timeout=5.0,
+            env={},
+        )
+        explicit = run_command(
+            [PYTHON, "-c", "import os; print(os.environ.get('MARKER','<none>'))"],
+            strategy=OwnedProcessGroup(drain_grace=0.5),
+            timeout=5.0,
+            env={"MARKER": "yes"},
+        )
+    finally:
+        os.environ.pop(marker, None)
+    assert inherited.stdout.strip() == b"present"
+    assert empty.stdout.strip() == b"<none>"
+    assert explicit.stdout.strip() == b"yes"
+    assert os.environ == before
+
+
+def test_run_command_preserves_the_three_stdin_states(tmp_path: Path) -> None:
+    payload = run_command(
+        [PYTHON, "-c", "import sys; sys.stdout.write(sys.stdin.buffer.read().decode())"],
+        strategy=OwnedProcessGroup(drain_grace=0.5),
+        timeout=5.0,
+        stdin=b"the payload",
+    )
+    assert payload.stdout == b"the payload"
+
+    devnull = run_command(
+        [PYTHON, "-c", "import sys; sys.stdout.write(repr(sys.stdin.read()))"],
+        strategy=OwnedProcessGroup(drain_grace=0.5),
+        timeout=5.0,
+    )
+    assert devnull.stdout == b"''"
+
+    path = tmp_path / "inherited.txt"
+    path.write_text("the caller's stdin")
+    saved = os.dup(0)
+    try:
+        with path.open("rb") as handle:
+            os.dup2(handle.fileno(), 0)
+            inherited = run_command(
+                [PYTHON, "-c", "import sys; sys.stdout.write(sys.stdin.read())"],
+                strategy=OwnedProcessGroup(drain_grace=0.5),
+                timeout=5.0,
+                inherit_stdin=True,
+            )
+    finally:
+        os.dup2(saved, 0)
+        os.close(saved)
+    assert inherited.stdout == b"the caller's stdin"
+
+    with pytest.raises(ValueError, match="one stdin"):
+        run_command(
+            [PYTHON, "-c", "pass"],
+            strategy=OwnedProcessGroup(drain_grace=0.5),
+            timeout=1.0,
+            stdin=b"x",
+            inherit_stdin=True,
+        )
+
+
+def test_run_command_preserves_stream_modes_caps_and_pressure() -> None:
+    code = (
+        "import sys; "
+        "sys.stdout.write('out'); sys.stdout.flush(); "
+        "sys.stderr.write('err')"
+    )
+    captured = run_command(
+        [PYTHON, "-c", code],
+        strategy=OwnedProcessGroup(drain_grace=0.5),
+        timeout=5.0,
+        streams=StreamMode.CAPTURED,
+    )
+    assert captured.stdout == b"out"
+    assert captured.stderr == b"err"
+
+    merged = run_command(
+        [PYTHON, "-c", code],
+        strategy=OwnedProcessGroup(drain_grace=0.5),
+        timeout=5.0,
+        streams=StreamMode.MERGED,
+    )
+    assert merged.stdout == b"outerr"
+    assert merged.stderr == b""
+
+    inherited = run_command(
+        [PYTHON, "-c", "print('to terminal')"],
+        strategy=OwnedProcessGroup(drain_grace=0.5),
+        timeout=5.0,
+        streams=StreamMode.INHERITED,
+    )
+    assert inherited.stdout == b""
+    assert inherited.stderr == b""
+    assert inherited.outcome == Exited()
+
+    merged_capped = run_command(
+        [PYTHON, "-c", "import sys; sys.stdout.buffer.write(b'x' * 100000)"],
+        strategy=OwnedProcessGroup(drain_grace=0.5),
+        timeout=10.0,
+        streams=StreamMode.MERGED,
+        output_limit=1024,
+    )
+    assert isinstance(merged_capped.outcome, Capped)
+    assert merged_capped.stdout_bytes == 1024
+    assert merged_capped.stderr == b""
+
+    stdout_first = run_command(
+        [
+            PYTHON,
+            "-c",
+            "import sys, time; "
+            "sys.stdout.buffer.write(b'o' * 100000); sys.stdout.flush(); "
+            "sys.stderr.buffer.write(b'e' * 100000); sys.stderr.flush(); "
+            "time.sleep(30)",
+        ],
+        strategy=OwnedProcessGroup(drain_grace=0.5),
+        timeout=10.0,
+        output_limit=1024,
+    )
+    assert isinstance(stdout_first.outcome, Capped)
+    assert stdout_first.stdout_bytes <= 1024
+    assert stdout_first.stderr_bytes <= 1024
+
+    stderr_first = run_command(
+        [
+            PYTHON,
+            "-c",
+            "import sys, time; "
+            "sys.stderr.buffer.write(b'e' * 100000); sys.stderr.flush(); "
+            "sys.stdout.buffer.write(b'o' * 100000); sys.stdout.flush(); "
+            "time.sleep(30)",
+        ],
+        strategy=OwnedProcessGroup(drain_grace=0.5),
+        timeout=10.0,
+        output_limit=1024,
+    )
+    assert isinstance(stderr_first.outcome, Capped)
+    assert stderr_first.stdout_bytes <= 1024
+    assert stderr_first.stderr_bytes <= 1024
+
+    boundary = run_command(
+        [PYTHON, "-c", "import sys; sys.stdout.buffer.write(b'0123456789'); sys.stdout.flush()"],
+        strategy=OwnedProcessGroup(drain_grace=0.5),
+        timeout=5.0,
+        stdout_cap=5,
+    )
+    assert isinstance(boundary.outcome, Capped)
+    assert boundary.stdout == b"01234"
+
+    pressure = (
+        "import sys, threading\n"
+        "def w(stream):\n"
+        "    chunk = b'x' * 4096\n"
+        "    for _ in range(64):\n"
+        "        stream.buffer.write(chunk)\n"
+        "        stream.buffer.flush()\n"
+        "t1 = threading.Thread(target=w, args=(sys.stdout,))\n"
+        "t2 = threading.Thread(target=w, args=(sys.stderr,))\n"
+        "t1.start(); t2.start(); t1.join(); t2.join()\n"
+    )
+    pressed = run_command(
+        [PYTHON, "-c", pressure],
+        strategy=OwnedProcessGroup(drain_grace=0.5),
+        timeout=10.0,
+    )
+    assert pressed.outcome == Exited()
+    assert pressed.stdout_bytes == 64 * 4096
+    assert pressed.stderr_bytes == 64 * 4096
+
+    independent = run_command(
+        [
+            PYTHON,
+            "-c",
+            "import sys, time; "
+            "sys.stdout.buffer.write(b'o' * 100000); sys.stdout.buffer.flush(); "
+            "sys.stderr.buffer.write(b'e' * 100000); sys.stderr.buffer.flush(); "
+            "time.sleep(30)",
+        ],
+        strategy=OwnedProcessGroup(drain_grace=0.5),
+        timeout=10.0,
+        stderr_cap=1024,
+    )
+    assert isinstance(independent.outcome, Capped)
+    assert independent.stderr_bytes == 1024
+    assert independent.stdout_bytes == 100000
+
+    with pytest.raises(ValueError, match="output_limit"):
+        run_command(
+            [PYTHON, "-c", "pass"],
+            strategy=OwnedProcessGroup(drain_grace=0.5),
+            timeout=1.0,
+            output_limit=1,
+            stdout_cap=1,
+        )
+
+
+def test_run_command_covers_every_typed_outcome_and_left_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ok = run_command(
+        [PYTHON, "-c", "import sys; sys.exit(0)"],
+        strategy=OwnedProcessGroup(drain_grace=0.5),
+        timeout=5.0,
+    )
+    assert ok.outcome == Exited()
+    assert ok.returncode == 0
+
+    timed = run_command(
+        [PYTHON, "-c", "import time; time.sleep(30)"],
+        strategy=OwnedProcessGroup(drain_grace=0.5),
+        timeout=0.1,
+    )
+    assert isinstance(timed.outcome, TimedOut)
+    assert timed.returncode is None
+
+    flag = threading.Event()
+    flag.set()
+    cancelled = run_command(
+        [PYTHON, "-c", "import time; time.sleep(30)"],
+        strategy=OwnedProcessGroup(drain_grace=0.5),
+        timeout=5.0,
+        cancelled=flag,
+    )
+    assert isinstance(cancelled.outcome, Cancelled)
+
+    capped = run_command(
+        [PYTHON, "-c", "import sys; sys.stdout.buffer.write(b'x' * 100000)"],
+        strategy=OwnedProcessGroup(drain_grace=0.5),
+        timeout=5.0,
+        stdout_cap=100,
+    )
+    assert isinstance(capped.outcome, Capped)
+
+    held = run_command(
+        [
+            PYTHON,
+            "-c",
+            "import subprocess, sys; "
+            "subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)']); "
+            "sys.stdout.write('x'); sys.stdout.flush()",
+        ],
+        strategy=OwnedProcessGroup(drain_grace=0.1),
+        timeout=5.0,
+    )
+    assert isinstance(held.outcome, IncompleteCapture)
+
+    missing = run_command(
+        ["/definitely/not/a/real/command"],
+        strategy=OwnedProcessGroup(drain_grace=0.5),
+        timeout=1.0,
+    )
+    assert isinstance(missing.outcome, SpawnFailed)
+
+    def broken(fd: int) -> bytes:
+        raise OSError(5, "input/output error")
+
+    monkeypatch.setattr(process_kit.capture, "read_chunk", broken)
+    failed = run_command(
+        [PYTHON, "-c", "import sys; sys.stdout.buffer.write(b'x' * 500000); sys.stdout.flush()"],
+        strategy=OwnedProcessGroup(drain_grace=0.5),
+        timeout=None,
+    )
+    assert isinstance(failed.outcome, CaptureFailed)
+
+    # LeftRunning is preserved and stoppable through the public operation.
+    monkeypatch.setattr(
+        os,
+        "kill",
+        lambda pid, sig: (_ for _ in ()).throw(PermissionError(1, "operation not permitted")),
+    )
+    stuck = run_command(
+        [PYTHON, "-c", "import time; time.sleep(30)"],
+        strategy=DirectChildOnly(),
+        timeout=0.1,
+    )
+    assert isinstance(stuck.outcome, TimedOut)
+    assert stuck.left_running is not None
+    assert stuck.stopped is False
+    monkeypatch.undo()
+    assert stop_left_running(stuck.left_running) is True
+    assert wait_gone(stuck.left_running.pid)
+
+
+def test_run_command_matches_run_for_equivalent_configuration() -> None:
+    code = "import sys; sys.stdout.write('hello'); sys.stderr.write('err')"
+    spec = CommandSpec(PYTHON, ("-c", code))
+    policy = ProcessPolicy(
+        strategy=OwnedProcessGroup(drain_grace=0.5),
+        timeout=5.0,
+        streams=StreamMode.CAPTURED,
+    )
+    core = run(spec, policy)
+    convenience = run_command(
+        [PYTHON, "-c", code],
+        strategy=OwnedProcessGroup(drain_grace=0.5),
+        timeout=5.0,
+        streams=StreamMode.CAPTURED,
+    )
+    assert type(core.outcome) is type(convenience.outcome)
+    assert core.stdout == convenience.stdout
+    assert core.stderr == convenience.stderr
+    assert core.returncode == convenience.returncode
+    assert core.complete == convenience.complete
+    assert core.partial == convenience.partial
+    assert core.truncated == convenience.truncated
+
+
+def test_run_command_reuses_commandspec_semantics_for_mutated_inputs() -> None:
+    argv = [PYTHON, "-c", "import os; print(os.environ.get('MARKER','<none>'))"]
+    env = {"MARKER": "ok"}
+    result = run_command(argv, strategy=OwnedProcessGroup(drain_grace=0.5), timeout=5.0, env=env)
+    argv.append("--oops")
+    env["MARKER"] = "bad"
+    env["NEW"] = "x"
+    assert result.stdout.strip() == b"ok"
+
+    spec = CommandSpec(PYTHON, ("-c", "import os; print(os.getcwd())"))
+    a = run(
+        spec,
+        ProcessPolicy(
+            strategy=OwnedProcessGroup(drain_grace=0.5),
+            timeout=5.0,
+            streams=StreamMode.CAPTURED,
+        ),
+    )
+    b = run(
+        spec,
+        ProcessPolicy(strategy=DirectChildOnly(), timeout=5.0, streams=StreamMode.CAPTURED),
+    )
+    assert a.outcome == Exited()
+    assert b.outcome == Exited()
+
 
 
 def test_a_merged_stream_is_one_interleaved_log() -> None:
