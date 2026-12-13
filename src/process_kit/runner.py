@@ -86,7 +86,7 @@ import contextlib
 import enum
 import selectors
 import subprocess
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Set
 from pathlib import Path
 from typing import Any
 
@@ -228,7 +228,7 @@ def _split_argv(argv: Iterable[str]) -> tuple[str, tuple[str, ...]]:
             "the command line must be an ordered iterable of strings, not a string; "
             "pass argv like ['git', 'diff', '--stat']"
         )
-    if isinstance(argv, (set, frozenset, dict)):
+    if isinstance(argv, Set | Mapping):
         raise ValueError("the command line must be an ordered iterable of strings")
     try:
         items = tuple(argv)

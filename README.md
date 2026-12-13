@@ -108,7 +108,14 @@ if result.complete:
 The same `CommandSpec` can be reused with different policies:
 
 ```python
-from process_kit import CommandSpec, DirectChildOnly, OwnedProcessGroup, ProcessPolicy, StreamMode, run
+from process_kit import (
+    CommandSpec,
+    DirectChildOnly,
+    OwnedProcessGroup,
+    ProcessPolicy,
+    StreamMode,
+    run,
+)
 
 spec = CommandSpec("git", ("status", "--short"), cwd=repo)
 
@@ -135,12 +142,12 @@ Signature (final):
 def run_command(
     argv: Iterable[str],
     *,
-    strategy: TerminationStrategy,      # required, explicit
-    timeout: float | None,               # required, explicit
+    strategy: TerminationStrategy,  # required, explicit
+    timeout: float | None,  # required, explicit
     streams: StreamMode = StreamMode.CAPTURED,
     stdout_cap: int | None = None,
     stderr_cap: int | None = None,
-    output_limit: int | None = None,     # shorthand for both caps
+    output_limit: int | None = None,  # shorthand for both caps
     cwd: Path | str | None = None,
     env: Mapping[str, str] | None = None,
     stdin: bytes | None = None,

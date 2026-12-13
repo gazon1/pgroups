@@ -97,6 +97,28 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- `run_command` - THE CONVENIENCE ENTRY POINT. `run_command(argv, *,
+  strategy=..., timeout=..., cwd=..., env=..., stdin=..., inherit_stdin=...,
+  streams=..., stdout_cap=.../stderr_cap=.../output_limit=..., pass_fds=...,
+  cancelled=...)` builds a `CommandSpec` and a `ProcessPolicy` and delegates
+  to `run()`: there is exactly one spawn/supervision/finalization
+  implementation, and `run(CommandSpec, ProcessPolicy, ...)` remains the
+  advanced API, unchanged. The strategy (and the timeout) stay REQUIRED and
+  explicit - no caller silently gets `DirectChildOnly` or
+  `OwnedProcessGroup`, and a captured `OwnedProcessGroup` run still needs a
+  finite drain grace on the strategy, where drain grace is not conflated
+  with the execution timeout or the termination/reap budgets. `argv` is an
+  ordered iterable of strings: a bare string and unordered collections
+  (sets, mappings) are refused, arguments with spaces, quotes and shell
+  metacharacters stay literal data, and there is no `shell=True`. The three
+  environment states (`env=None` inherit, `env={}` empty, explicit mapping)
+  and the three stdin states (payload, inherited, DEVNULL) are preserved;
+  `output_limit` is a shorthand for both stream caps and cannot be mixed
+  with the per-stream caps. This is an ADDITIVE change over the immutable
+  0.3.0 release: it ships only in a new release, the runtime dependencies
+  stay empty and the supported Python/platform range does not expand. No
+  `Command`/`BoundCommand` hierarchy, no `bake()`/`bind()`/`with_cwd()`, no
+  builder, no shell-string API and no pipeline.
 - THE COMPATIBILITY MATRIX OF THE TWO CONSUMERS AGAINST THE WORKLOAD
   SUPERVISOR. `docs/compatibility-matrix.md` maps every contract of the
   contract matrix onto the proposed Supervisor of #5, #14 and #19, with
