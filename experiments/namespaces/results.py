@@ -1,22 +1,22 @@
-"""Unified result states for the experiment.
+"""Unified result states for the namespace/security experiment.
 
-Every layer, probe and scenario ends in one of four states.  The states are
-deliberately not booleans: "the host cannot do it" is not the same as "it
-worked", and "we could not tell" is not the same as "it failed".
+Every probe, scenario and integration check ends in one of four states.
+The states are not booleans: "the host cannot do it" is not "it worked",
+and "we could not tell" is not "it failed".
 
-    supported   - the mechanism works for this scenario on this host
-    unsupported - the host does not provide it (kernel/sysctl/privilege)
-    failed      - the mechanism was provided and did not work, or the probe
-                  itself broke
-    not-tested  - the scenario did not run (prerequisite missing, skipped)
+    supported   - measured and the mechanism works for this scenario
+    unsupported - the host/backend does not provide it
+    failed      - it was provided/required and did not work, or the
+                  measurement itself broke
+    not-tested  - the scenario did not run / was not measured
 
-A scenario that reports ``supported`` must have MEASURED it.  A scenario
-that reports ``unsupported`` must give a reason.  ``not-tested`` is the
-only state that may appear without a measurement, and it never counts as
-success.
+``not-tested`` is never a success. A required CI check must not return it.
 """
 
 from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
 
 SUPPORTED = "supported"
 UNSUPPORTED = "unsupported"
@@ -26,20 +26,49 @@ NOT_TESTED = "not-tested"
 ALL_STATES = (SUPPORTED, UNSUPPORTED, FAILED, NOT_TESTED)
 
 
-def is_success(state: str) -> bool:
-    return state == SUPPORTED
+@dataclass
+class Result:
+    state: str
+    reason: str = ""
+    evidence: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.state not in ALL_STATES:
+            raise ValueError(f"unknown result state: {self.state!r}")
+
+    @property
+    def ok(self) -> bool:
+        return self.state == SUPPORTED
+
+    def record(self) -> dict[str, Any]:
+        record = {"state": self.state}
+        if self.reason:
+            record["reason"] = self.reason
+        if self.evidence:
+            record["evidence"] = self.evidence
+        return record
 
 
-def classify(available: bool, worked: bool | None, reason: str = "") -> tuple[str, str]:
-    """Turn (available, worked) into (state, reason).
+def supported(reason: str = "", **evidence: Any) -> Result:
+    return Result(SUPPORTED, reason, evidence)
 
-    ``worked`` is ``None`` when the scenario did not run.
-    """
-    if not available:
-        return UNSUPPORTED, reason or "not available on this host"
-    if worked is None:
-        return NOT_TESTED, reason or "not tested"
-    if worked:
-        return SUPPORTED, reason
-    return FAILED, reason or "did not work"
-PY
+
+def unsupported(reason: str = "", **evidence: Any) -> Result:
+    return Result(UNSUPPORTED, reason, evidence)
+
+
+def failed(reason: str = "", **evidence: Any) -> Result:
+    return Result(FAILED, reason, evidence)
+
+
+def not_tested(reason: str = "", **evidence: Any) -> Result:
+    return Result(NOT_TESTED, reason, evidence)
+
+
+def is_required() -> bool:
+    """Whether missing prerequisites/consumer must fail instead of skip."""
+
+    import os
+
+    value = os.environ.get("NAMESPACE_EXPERIMENT_REQUIRED", "")
+    return value.lower() in {"1", "true", "yes", "required"}

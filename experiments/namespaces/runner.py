@@ -542,22 +542,51 @@ def _seccomp(profile: str) -> dict:
     # fails anyway.  The probe then runs again in a child that INHERITED the
     # filter, so the filter is what changed between the two answers.
     control = _probe_in_child()
+    # Prefer libseccomp-built filters (production direction). Fall back to the
+    # legacy BPF probe only when libseccomp is unavailable, and record engine.
+    engine = "libseccomp"
     try:
-        layers.install_seccomp(profile)
-    except layers.SeccompRefused as exc:
-        return {
-            "installed": False,
-            "profile": profile,
-            "errno": exc.errno,
-            "error": str(exc),
-            "control": control,
-        }
-    except layers.SeccompCompileError as exc:
-        return {"installed": False, "profile": profile, "compile_error": str(exc)}
+        import seccomp as seccomp_mod
+
+        result = seccomp_mod.install_or_error(profile)
+        if not result.get("installed"):
+            # Keep the old "invalid" semantic: invalid profile means refused.
+            return {
+                "installed": False,
+                "profile": profile,
+                "engine": engine,
+                "errno": None,
+                "error": result.get("error", "seccomp install failed"),
+                "control": control,
+            }
+    except Exception as exc:
+        # libseccomp path unavailable/broken: use legacy probe but say so.
+        engine = "legacy-bpf"
+        try:
+            layers.install_seccomp(profile)
+        except layers.SeccompRefused as err:
+            return {
+                "installed": False,
+                "profile": profile,
+                "engine": engine,
+                "errno": err.errno,
+                "error": str(err),
+                "control": control,
+            }
+        except layers.SeccompCompileError as err:
+            return {
+                "installed": False,
+                "profile": profile,
+                "engine": engine,
+                "compile_error": str(err),
+                "error": str(err),
+                "control": control,
+            }
     probe = _probe_in_child()
     return {
         "installed": True,
         "profile": profile,
+        "engine": engine,
         "probe": probe,
         "control": control,
         # The workflow runs under the filter, and its steps are the

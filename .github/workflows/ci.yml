@@ -40,5 +40,45 @@ jobs:
         run: uv run pytest experiments/host_root
       - name: The namespace and security-layer experiment, where the host allows it
         run: uv run pytest experiments/namespaces
+
+  # Real target-model integration: root Supervisor + delegated cgroup v2 +
+  # systemd + Bubblewrap + libseccomp. This job must not skip on missing
+  # prerequisites; the runner is selected to provide them.
+  namespace-integration:
+    runs-on: [self-hosted, linux, systemd-cgroupv2]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          python-version: "3.12"
+      - name: Install the pinned tools
+        run: uv sync --locked
+      - name: Host prerequisites are present (fail, not skip)
+        run: |
+          set -eu
+          test "$(id -u)" -eq 0
+          command -v systemctl >/dev/null
+          command -v bwrap >/dev/null
+          test -f /sys/fs/cgroup/cgroup.controllers
+          test -f /usr/lib64/libseccomp.so.2 -o -f /lib64/libseccomp.so.2 -o -f /usr/lib/x86_64-linux-gnu/libseccomp.so.2
+          python3 -c 'import ctypes.util,sys; sys.exit(0 if ctypes.util.find_library("seccomp") else 1)'
+      - name: Run namespace integration over real host_root Supervisor lifecycle
+        env:
+          NAMESPACE_EXPERIMENT_REQUIRED: "1"
+          POC_UNIT: poc-supervisor.service
+          POC_WORKLOAD_UID: "65534"
+          POC_WORKLOAD_GID: "65534"
+        run: |
+          set -eu
+          # The experiment expects a delegated systemd unit (host_root model).
+          # Install/refresh the unit and run the integration scenario.
+          bash experiments/host_root/install.sh poc-workload || true
+          uv run python -I experiments/namespaces/scenarios.py integration
+      - name: Run namespace experiment tests in required mode
+        env:
+          NAMESPACE_EXPERIMENT_REQUIRED: "1"
+        run: uv run pytest -q experiments/namespaces
       - name: The wheel and the sdist install and run a real child
         run: bash scripts/smoke-wheel.sh

@@ -1,28 +1,15 @@
-"""Parity with the Bubblewrap sandbox `agent-isolation` really builds (#8, 1.3).
+"""Parity with the Bubblewrap sandbox agent-isolation really builds.
 
-The experiment measures *a* bwrap run; this module measures the run the
-consumer makes.  It does not transcribe the flags by hand - it asks
-`agent_isolation.namespace` for them - so a change of the consumer's argv is a
-change of what is measured, and the parity is real and not a copy that drifts.
+This measures the consumer's real argv and observed sandbox behaviour. It
+does not hardcode a user path and it does not turn missing measurements
+into success.
 
-What is checked, as OBSERVED BEHAVIOUR inside the sandbox and not as a set of
-CLI arguments:
-
-* filesystem visibility - the runtime baseline is there, and a path the
-  operator never named is NOT;
-* read-only mounts - a write to a `--ro-bind` fails with EROFS, and any other
-  errno is not accepted as proof of read-only;
-* bind mounts - a writable bind is writable, and the mount ORDER is the
-  design: a `--tmpfs` over a directory does not erase a LATER `--bind` whose
-  source is in the original root;
-* symlink resolution - a symlink made in the sandbox resolves against the
-  sandbox's tree;
-* mount propagation - the sandbox's root does not propagate to the host;
-* no unexpected extra namespaces - the PID and the network namespace keep the
-  host's inode, because agent-isolation does not unshare them.
-
-If `agent_isolation` is not importable, the parity is NOT measured and the
-record says so - it is a limitation of the measurement, never a success.
+Environment:
+  AGENT_ISOLATION_REPO  Path to an agent-isolation checkout. Required in
+                        required CI mode. In local mode, absence yields
+                        a not-tested result.
+  NAMESPACE_EXPERIMENT_REQUIRED=1  Missing consumer / import / timeout are
+                        failures instead of not-tested.
 """
 
 from __future__ import annotations
@@ -32,34 +19,42 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-import layers
+from results import Result, failed, not_tested, supported, unsupported
 
 
-def _real_argv() -> list[str] | None:
-    """The runtime baseline from the consumer itself, or None if unavailable.
+def _consumer_repo() -> tuple[Path | None, Result | None]:
+    raw = os.environ.get("AGENT_ISOLATION_REPO")
+    required = os.environ.get("NAMESPACE_EXPERIMENT_REQUIRED", "").lower() in {
+        "1",
+        "true",
+        "yes",
+        "required",
+    }
+    if raw:
+        repo = Path(raw)
+        if not (repo / "src" / "agent_isolation").is_dir():
+            result = failed(
+                f"AGENT_ISOLATION_REPO does not contain src/agent_isolation: {repo}",
+                repo=str(repo),
+            )
+            return None, result
+        return repo, None
+    if required:
+        return None, failed(
+            "AGENT_ISOLATION_REPO is required in required CI mode but is not set"
+        )
+    return None, not_tested(
+        "agent-isolation consumer was not provided; set AGENT_ISOLATION_REPO to measure parity"
+    )
 
-    The consumer is imported in ITS OWN environment (`uv run` in its repo),
-    because it is not a dependency of this experiment and must not become
-    one: this is a comparison with another project, not a coupling to it.
-    """
 
-    repo_env = os.environ.get("AGENT_ISOLATION_REPO")
-    candidates = [Path(repo_env)] if repo_env else []
-    candidates.append(Path("/home/max/agent-isolation"))
-    repo = None
-    for c in candidates:
-        if c and (c / "src").is_dir():
-            repo = c
-            break
-    if repo is None:
-        return None
+def _real_argv(repo: Path) -> tuple[list[str] | None, Result | None]:
     script = (
-        "import json;"
-        "from agent_isolation import namespace;"
-        "print(json.dumps(namespace.runtime_baseline()))"
+        "import json\n"
+        "from agent_isolation import namespace\n"
+        "print(json.dumps(namespace.runtime_baseline()))\n"
     )
     try:
         done = subprocess.run(
@@ -69,14 +64,42 @@ def _real_argv() -> list[str] | None:
             text=True,
             timeout=120,
         )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
+    except FileNotFoundError as exc:
+        return None, failed(f"uv is not available for consumer parity: {exc}", repo=str(repo))
+    except subprocess.TimeoutExpired as exc:
+        return None, failed(
+            f"reading agent-isolation runtime_baseline timed out after {exc.timeout}s",
+            repo=str(repo),
+            stdout=(exc.stdout or "")[-4000:],
+            stderr=(exc.stderr or "")[-4000:],
+        )
+    except OSError as exc:
+        return None, failed(f"could not run agent-isolation parity probe: {exc}", repo=str(repo))
+
     if done.returncode != 0:
-        return None
+        return None, failed(
+            "agent-isolation runtime_baseline could not be read",
+            repo=str(repo),
+            returncode=done.returncode,
+            stdout=done.stdout[-4000:],
+            stderr=done.stderr[-4000:],
+        )
     try:
-        return json.loads(done.stdout.strip().splitlines()[-1])
-    except (ValueError, IndexError):
-        return None
+        argv = json.loads(done.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError) as exc:
+        return None, failed(
+            f"agent-isolation runtime_baseline output is not JSON: {exc}",
+            repo=str(repo),
+            stdout=done.stdout[-4000:],
+            stderr=done.stderr[-4000:],
+        )
+    if not isinstance(argv, list) or not all(isinstance(x, str) for x in argv):
+        return None, failed(
+            "agent-isolation runtime_baseline did not return a list[str]",
+            repo=str(repo),
+            value=argv,
+        )
+    return argv, None
 
 
 _PROBE = r"""
@@ -97,7 +120,7 @@ else:
     os.unlink("/usr/.poc-parity-write")
 # 3. The tmpfs-then-bind ordering: `home` was hidden behind a tmpfs, and a
 #    file under it was bound LATER from its original path - so the bind's
-#    SOURCE was resolved in the original root, and the file is the REAL one.
+#    SOURCE was resolved in the original root.
 result["home_is_tmpfs"] = os.path.ismount(HOME)
 try:
     result["bound_file"] = open(SECRET).read()
@@ -113,31 +136,42 @@ root = [row for row in rows if row[4] == "/"][0]
 optional = root[6:root.index("-")]
 result["root_propagation"] = [f for f in optional
                               if f.split(":")[0] in ("shared", "master", "propagate_from")]
-# 6. The namespaces agent-isolation does NOT unshare keep the host's inode.
+# 6. Namespaces agent-isolation does not unshare keep the host's inode.
 result["ns"] = {}
 for name in ("pid", "net", "ipc", "uts"):
     try:
         result["ns"][name] = os.readlink(f"/proc/self/ns/{name}")
-    except OSError:
-        result["ns"][name] = None
+    except OSError as exc:
+        result["ns"][name] = {"error": str(exc), "errno": exc.errno}
 print(json.dumps(result))
 """
 
 
-def measure() -> dict:
+def _record(state: str, reason: str = "", **evidence: Any) -> dict[str, Any]:
+    record = {"state": state, "measured": state == "supported"}
+    if reason:
+        record["reason"] = reason
+    record.update(evidence)
+    return record
+
+
+def measure() -> dict[str, Any]:
     """Run agent-isolation's sandbox shape and report what it guarantees."""
 
-    host = layers.detect()
-    if not host.bwrap:
-        return {"measured": False, "reason": "bwrap is not on this host"}
-    baseline = _real_argv()
-    if baseline is None:
-        return {
-            "measured": False,
-            "reason": "agent_isolation is not importable in its repo: the real argv was not read",
-        }
-    # A scratch home that the sandbox hides behind a tmpfs, and a file under it
-    # that is bound back LATER - the ordering rule of the consumer.
+    repo, repo_result = _consumer_repo()
+    if repo_result is not None:
+        return _record(repo_result.state, repo_result.reason, **repo_result.evidence)
+
+    assert repo is not None
+    baseline, baseline_result = _real_argv(repo)
+    if baseline_result is not None:
+        return _record(baseline_result.state, baseline_result.reason, **baseline_result.evidence)
+    assert baseline is not None
+
+    bwrap = shutil_which("bwrap")
+    if not bwrap:
+        return _record("unsupported", "bwrap is not on this host", repo=str(repo))
+
     scratch = Path(os.environ.get("TMPDIR", "/tmp")) / f"poc-parity-{os.getpid()}"
     scratch.mkdir(parents=True, exist_ok=True)
     home = scratch / "home"
@@ -145,7 +179,7 @@ def measure() -> dict:
     secret = home / "secret"
     secret.write_text("the real file")
     argv = [
-        host.bwrap,
+        bwrap,
         "--unshare-user",
         "--die-with-parent",
         *baseline,
@@ -164,19 +198,77 @@ def measure() -> dict:
         "-c",
         _PROBE.replace("HOME", repr(str(home))).replace("SECRET", repr(str(secret))),
     ]
-    done = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+    try:
+        done = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+    except FileNotFoundError as exc:
+        return _record("failed", f"bwrap could not be executed: {exc}", repo=str(repo), argv=argv)
+    except subprocess.TimeoutExpired as exc:
+        return _record(
+            "failed",
+            f"parity probe timed out after {exc.timeout}s",
+            repo=str(repo),
+            argv=argv,
+            stdout=(exc.stdout or "")[-4000:],
+            stderr=(exc.stderr or "")[-4000:],
+        )
+    except OSError as exc:
+        return _record("failed", f"parity probe could not be run: {exc}", repo=str(repo), argv=argv)
+
     if done.returncode != 0:
-        return {
-            "measured": False,
-            "returncode": done.returncode,
-            "stderr": done.stderr.strip(),
-            "argv": argv,
-        }
+        return _record(
+            "failed",
+            "bwrap parity probe exited non-zero",
+            repo=str(repo),
+            returncode=done.returncode,
+            stdout=done.stdout[-4000:],
+            stderr=done.stderr[-4000:],
+            argv=argv,
+            baseline_argv=baseline,
+        )
     try:
         observed = json.loads(done.stdout.strip().splitlines()[-1])
-    except (ValueError, IndexError):
-        return {"measured": False, "stdout": done.stdout, "stderr": done.stderr.strip()}
-    observed["measured"] = True
-    observed["host_namespaces"] = host.namespaces
-    observed["baseline_argv"] = baseline
+    except (ValueError, IndexError) as exc:
+        return _record(
+            "failed",
+            f"parity probe output is not JSON: {exc}",
+            repo=str(repo),
+            stdout=done.stdout[-4000:],
+            stderr=done.stderr[-4000:],
+            argv=argv,
+            baseline_argv=baseline,
+        )
+    if not isinstance(observed, dict):
+        return _record(
+            "failed",
+            "parity probe output is not a JSON object",
+            repo=str(repo),
+            value=observed,
+            baseline_argv=baseline,
+        )
+
+    # Host namespace inodes are the comparison baseline for "no unexpected
+    # extra namespaces" claims.
+    host_namespaces = {}
+    for name in ("pid", "net", "ipc", "uts", "mnt", "user", "cgroup"):
+        try:
+            host_namespaces[name] = os.readlink(f"/proc/self/ns/{name}")
+        except OSError as exc:
+            host_namespaces[name] = {"error": str(exc), "errno": exc.errno}
+
+    observed.update(
+        {
+            "state": "supported",
+            "measured": True,
+            "repo": str(repo),
+            "baseline_argv": baseline,
+            "argv": argv,
+            "host_namespaces": host_namespaces,
+        }
+    )
     return observed
+
+
+def shutil_which(name: str) -> str | None:
+    import shutil
+
+    return shutil.which(name)

@@ -63,8 +63,15 @@ do it and does not is a FAILURE, and never a skip.
 ## How to run it
 
 ```bash
-uv run pytest experiments/namespaces          # the proofs
-uv run python experiments/namespaces/scenarios.py host    # one scenario, one line of JSON
+uv run pytest experiments/namespaces          # local proofs (host-dependent scenarios may skip/not-test)
+uv run python experiments/namespaces/scenarios.py host
+uv run python experiments/namespaces/scenarios.py integration   # requires root + delegated systemd cgroup v2 + bwrap
+```
+
+Required CI mode (no silent skip for missing prerequisites/consumer):
+
+```bash
+NAMESPACE_EXPERIMENT_REQUIRED=1 AGENT_ISOLATION_REPO=/path/to/agent-isolation uv run pytest experiments/namespaces
 ```
 
 The scenarios are:

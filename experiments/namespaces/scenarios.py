@@ -170,6 +170,19 @@ def _profile_record(profile: Profile, record: dict) -> dict:
     }
 
 
+def scenario_integration() -> dict:
+    """End-to-end: Bubblewrap workload under the real host_root Supervisor.
+
+    This does NOT use the research unshare() path. It launches bwrap through
+    the #14 Supervisor so credentials, FD hygiene, cgroup ownership and
+    cleanup are the real production baseline.
+    """
+
+    import integration
+
+    return integration.run_bwrap_under_supervisor()
+
+
 def scenario_host() -> dict:
     """What the host is, and what each layer needs from it."""
 
@@ -606,6 +619,8 @@ def scenario_seccomp() -> dict:
     arch_ok, arch_why = layers.seccomp_supported()
     if not arch_ok:
         raise LayerUnavailable(arch_why)
+    if not layers.libseccomp_available():
+        raise LayerUnavailable("libseccomp is not available (required for the seccomp experiment)")
     result: dict = {"profiles": {}}
     for name in ("allow", "deny", "deny-fork", "invalid"):
         # No layer is asked for: seccomp is a filter and not a namespace, and
@@ -1439,6 +1454,7 @@ SCENARIOS = {
     "parity": scenario_parity,
     "target-model": scenario_target_model,
     "network-fds": scenario_network_fds,
+    "integration": scenario_integration,
 }
 
 

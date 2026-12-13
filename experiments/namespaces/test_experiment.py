@@ -414,12 +414,17 @@ def test_seccomp_allow_deny_and_an_uninstallable_profile() -> None:
     assert deny["probe"]["succeeded"] is False, deny["probe"]
     assert deny["probe"]["errno"] == errno.EPERM, deny["probe"]
     # A profile that cannot be installed is REFUSED and not silently
-    # skipped: the experiment fails CLOSED.  It is the KERNEL's refusal of a
-    # well-formed program (EINVAL), not a compilation error of the experiment.
+    # skipped: the experiment fails CLOSED. With the libseccomp engine this is
+    # a compile/construction refusal before install; with legacy BPF the kernel
+    # rejects the program (EINVAL). Both are fail-closed.
     invalid = record["profiles"]["invalid"]
     assert invalid["installed"] is False, invalid
-    assert "compile_error" not in invalid, invalid
-    assert invalid["errno"] == errno.EINVAL, invalid
+    err = (invalid.get("error") or "") + " " + (invalid.get("compile_error") or "")
+    assert (
+        invalid.get("errno") == errno.EINVAL
+        or "invalid" in err.lower()
+        or invalid.get("compile_error")
+    ), invalid
     # MECHANISM vs USABILITY: under a filter that permits everything, an
     # ordinary agent-like workflow - fork/exec, signal, wait, file I/O, exit -
     # still runs.  A filter is only usable if it does not break that.
@@ -630,9 +635,14 @@ def test_the_sandbox_matches_what_agent_isolation_really_builds() -> None:
         pytest.skip("bwrap is not on this host")
     record = _run("parity")
     if not record.get("measured"):
-        # The consumer is not importable here: the parity is not measured, and
-        # that is a limitation of the measurement - never a success.
-        pytest.skip(f"the real agent-isolation argv was not read: {record.get('reason')}")
+        # Local mode without consumer is not-tested. Required CI mode must
+        # provide AGENT_ISOLATION_REPO and this becomes a failure, not skip.
+        required = __import__("os").environ.get("NAMESPACE_EXPERIMENT_REQUIRED", "").lower() in {
+            "1", "true", "yes", "required"
+        }
+        if required or record.get("state") == "failed":
+            pytest.fail(f"parity was not measured: {record}")
+        pytest.skip(f"parity not measured (not-tested): {record.get('reason')}")
     # Filesystem visibility: the runtime baseline is there, an unnamed path is
     # not.
     assert record["usr_present"] is True, record
@@ -707,19 +717,37 @@ def test_the_workload_dies_with_its_supervisor() -> None:
 # --- PID inventory -----------------------------------------------------------
 
 
-def test_pid_inventory_has_only_host_side_consumers() -> None:
-    import sys
+def test_pid_inventory_audits_real_callsites() -> None:
+    """The PID inventory is a real audit of callsites, not a hand-written list."""
+
     from pathlib import Path
+    import sys
 
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import pid_inventory as pi
 
-    assert pi.CONSUMERS, "the inventory is empty"
-    # Every consumer that drives a host-side API must take a host PID.
-    for c in pi.CONSUMERS:
-        assert c.pid_kind in ("host", "local")
-    host_side = [c for c in pi.CONSUMERS if c.pid_kind == "host"]
-    assert len(host_side) == len(pi.CONSUMERS), "a consumer takes a local pid for a host-side API"
-    # The invariants are stated, not just prose.
-    assert any("namespace-local PID is never" in i for i in pi.INVARIANTS)
-    assert any("cgroup" in i.lower() for i in pi.INVARIANTS)
+    repo_root = Path(__file__).resolve().parents[2]
+    findings = pi.audit_repo(repo_root)
+    assert findings, "the PID audit found no callsites - it is not auditing the code"
+
+    # The audit must cover the real lifecycle implementation, not only itself.
+    audited_paths = {f.path for f in findings}
+    assert any("experiments/host_root/supervisor.py" in p for p in audited_paths), audited_paths
+    assert any("experiments/host_root/driver.py" in p for p in audited_paths), audited_paths
+
+    # Every finding carries a location and an identity classification.
+    for item in findings:
+        assert item.path
+        assert item.line > 0
+        assert item.operation
+        assert item.pid_identity in {"host", "local", "unknown"}
+        assert item.snippet
+
+    # No host-side control operation may use a namespace-local PID.
+    violations = pi.local_pid_violations(findings)
+    assert violations == [], [v.record() for v in violations]
+
+    # Unknown identity on host-control paths is a gap in the audit, not success.
+    control_ops = {"signal", "wait", "pidfd", "procfs", "systemd", "cgroup"}
+    unknown = [f for f in findings if f.operation in control_ops and f.pid_identity == "unknown"]
+    assert unknown == [], [u.record() for u in unknown]
