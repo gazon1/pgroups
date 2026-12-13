@@ -165,16 +165,11 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   hygiene and `no_new_privs` are the mandatory baseline of #14 and are not
   repeated. Nothing in `src/process_kit` changed, and it still knows
   nothing about namespaces. The measurements, the matrix and the limits
-  are in `experiments/namespaces/README.md`.
-
-- THE RESULT IS THE OUTCOME. `RawResult` is now the abstract base of the
-  concrete outcome-bearing results: `Exited`, `TimedOut`, `Cancelled`,
-  `Capped`, `CaptureFailed`, `IncompleteCapture` and `SpawnFailed`. A
-  caller can match the result directly with Python's `match`/`case`, and
-  `result.outcome` remains as a compatibility alias to the result itself.
-  The old `RawResult(outcome=..., ...)` constructor is replaced by the
-  concrete result constructor. This is an API change over 0.3.0 and ships
-  only in a new minor or major release.
+  are in `experiments/namespaces/README.md`. The selected production split
+  is systemd + cgroup v2 for lifecycle, Bubblewrap for the per-launch
+  namespace/filesystem sandbox, and libseccomp only for a per-launch syscall
+  policy that systemd's unit-wide `SystemCallFilter=` cannot express. Direct
+  `unshare` remains research-only.
 
 - THE CGROUP V2 EXPERIMENT, AND IT IS OUTSIDE THE PACKAGE. The directory
   `experiments/cgroup_v2` measures what a supervisor can do with a cgroup

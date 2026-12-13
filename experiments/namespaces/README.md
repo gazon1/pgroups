@@ -36,8 +36,9 @@ The short answer this experiment gives is measured, not argued:
 - seccomp is built with libseccomp: an allow filter, a deny filter, and
   profiles that cannot be installed (including an unresolved mandatory
   syscall name) - which fail CLOSED;
-- the LSM label is carried into the namespace unchanged, and the
-  experiment records it instead of claiming an isolation it does not have.
+- the LSM label is recorded before and inside the profile; it may change
+  under a user namespace transition (AppArmor did on the CI host), and the
+  experiment reports the observed label instead of assuming either outcome.
 
 Everything below was MEASURED on the host of the next section.  Every
 MEASUREMENT comes out of a scenario that prints one line of JSON, and every
@@ -84,28 +85,31 @@ skip and never a pass: consumer parity is then honestly `not-tested`
 locally and `failed` in required CI. Locally, without the consumer, the
 parity test skips as `not-tested`.
 
-The privileged integration job (`namespace-integration` in
-`.github/workflows/ci.yml`) is **manual-only** and runs on a
-single-use ephemeral runner (`privileged-ephemeral` label): it executes
-checked-out code as root (Supervisor unit install, delegated cgroup v2),
-so it must never run on a permanent self-hosted runner or on
-`pull_request`. Dispatch it only against a prepared ephemeral host:
+The privileged integration is deliberately absent from
+`.github/workflows/ci.yml`. A self-hosted runner label does not prove that a
+host is disposable, and this check executes checked-out code as root. Run it
+only on a disposable VM provisioned outside the workflow, with no credentials
+needed after the run:
 
 ```bash
-gh workflow run ci.yml --ref <branch> -f run_privileged=true
+git clone https://github.com/gazon1/agent-isolation.git /tmp/agent-isolation
+git -C /tmp/agent-isolation checkout 61773d3fa53cb4159c1016f9064cc9757e1dd7f4
+sudo env NAMESPACE_EXPERIMENT_REQUIRED=1 \
+  AGENT_ISOLATION_REPO=/tmp/agent-isolation \
+  systemd-run --wait --pipe --property=Delegate=yes --property=KillMode=control-group \
+  uv run python -I experiments/namespaces/scenarios.py integration
 ```
 
-Until such a runner is provisioned the job stays visibly un-run rather
-than green; the ordinary PR gate needs no root and measures everything
-that can be measured without it.
+Without that disposable host the privileged result remains `not-tested`; the
+ordinary PR gate never presents it as a green measurement.
 
 The four result states are not interchangeable: `supported` means the
 measurement happened and the public contract held; `unsupported` means a
 confirmed platform refusal with the kernel errno; `failed` means the
 measurement broke or the contract was violated; `not-tested` means the
 measurement did not happen.  Required mode turns a missing prerequisite or
-consumer into `failed`, and the integration job checks both the measured
-state and the scenario's contract findings rather than only the process exit.
+consumer into `failed`. The manual integration command must check both the
+measured state and the scenario's contract findings, not only the exit code.
 
 The scenarios are:
 
@@ -251,17 +255,14 @@ normal launch of the runner fails closed instead of continuing with a
 weaker filter.  The libseccomp context is released on every success and
 error path.
 
-### 7. The LSM label is carried, not changed
+### 7. The LSM label is recorded, not assumed
 
-The workload carries the SELinux label it inherited
-(`unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023`, ENFORCING on this
-host), and a namespace does not change it.  The label is read INSIDE a
-profile for EVERY layer, beside the layer that was asked for: a host whose
-policy refuses a namespace operation is then read with the label it
-happened under, and an LSM refusal is not silently reported as an ordinary
-permission failure.  The experiment records the label instead of claiming
-an isolation it does not have: a policy that needs a different label needs
-a policy change, and that is outside a namespace.
+The host label and the label inside every measured profile are read
+separately. On the Fedora host the SELinux label was unchanged; on the
+Ubuntu CI host AppArmor moved the user-namespace workload to
+`unprivileged_userns (enforce)`. Both are measurements, not a promise that
+namespaces preserve or change the label. An LSM refusal is therefore read
+with the label it happened under rather than attributed from the errno.
 
 ### 8. Bubblewrap's filesystem guarantees are measured, not assumed
 
@@ -317,7 +318,7 @@ refusal.
 
 | Capability | Checked | How | Result | Errno on refusal | Prerequisite | What the backend adds implicitly | What it does NOT prove |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| **user** | namespace created, uid/gid mapped, ownership translated | child unshares `CLONE_NEWUSER`, parent writes `setgroups`/`uid_map`/`gid_map`, host reads the owner of a file made as uid 0 | measured | `EPERM` (direct, this host) | unprivileged userns enabled; a range needs subuid/subgid + `newuidmap` | nothing | that the root Supervisor needs one (that is #6) |
+| **user** | namespace created, uid/gid mapped, ownership translated | child unshares `CLONE_NEWUSER`, parent writes `setgroups`/`uid_map`/`gid_map`, host reads the owner of a file made as uid 0 | measured | `EPERM` (direct, this host) | unprivileged userns enabled; a range needs subuid/subgid + `newuidmap` | conditional for bwrap, recorded per launch | that the root Supervisor needs one (that is #6) |
 | **mount** | private root, bind, read-only, symlink, no host propagation | `mount --make-rprivate /`, bind, `MS_REMOUNT|MS_RDONLY`, write probe, host-side mountinfo | measured | `EPERM` (RO remount in a userns) | a mount namespace (needs a userns here) | bwrap ALWAYS makes one | that a mount is read-only unless the write says `EROFS` |
 | **PID** | child is pid 1, `pid_for_children` changed, own procfs, host lookup and pidfd stop | fork inside the namespace, read `NSpid`, mount a fresh procfs, identify by host pid + starttime, stop through pidfd | measured | - (entered) | a PID namespace | none | that the root Supervisor's host PID consumers all use the host pid |
 | **network** | new netns, no route, loopback, cannot rejoin host | `if_nameindex`, UDP connect, loopback connect, `setns` to an OPEN host fd | measured | routed egress is refused; `EPERM` (`setns`) | a network namespace | none | that an empty netns is a deny policy: it is not, without the boundary |
@@ -329,7 +330,7 @@ Bubblewrap limitations, beside the independent options:
 
 | Capability | Independent option | Bubblewrap limitation | Result |
 | --- | --- | --- | --- |
-| User | measured | creates a user namespace on an unprivileged host even when not asked | limitation |
+| User | measured | may create a user namespace when its privilege model needs one; reported as conditional effective, not unconditionally implicit | limitation |
 | Mount | measured | bwrap ALWAYS creates a mount namespace | limitation |
 | PID | measured (`pid_for_children`) | host/local PID separation; init death kills the namespace | measured |
 | Network | measured | an empty netns is not a deny policy; the boundary is the `setns` refusal | measured |
@@ -393,17 +394,49 @@ independently, and what a backend imposes.  The measured answer:
   non-user namespaces need a user namespace first; that is a fact of THIS
   privilege model, not of the root Supervisor (#6 decides that, and this host
   cannot measure it - see the limits below).
-- **Imposed by Bubblewrap:** a mount namespace ALWAYS, and a user namespace on
-  an unprivileged host.  A profile can neither ask them off nor be promised
-  they are off - they are backend limitations (I2), measured in
-  `no_namespace_asked`.
-- **Needs a separate backend:** seccomp (libseccomp, a filter and not a
-  namespace), and cgroup ownership (the whole-workload boundary of #14, which
-  no namespace replaces - I1, I4).
+- **Imposed by Bubblewrap:** a mount namespace ALWAYS. A user namespace is
+  not an unconditional backend feature: it is observed per launch and is
+  recorded separately from requested and always-implicit capabilities. A
+  profile is never promised that either namespace is absent (I2).
+- **Lifecycle is not a namespace:** cgroup v2 ownership and the whole-workload
+  stop stay with the root Supervisor of #14. No namespace replaces them.
 - **Already provided by #14:** the credential drop, the supplementary group
   and capability removal, the FD hygiene, `no_new_privs`, and the cgroup
   ownership and termination of the whole workload.  They are the baseline and
   not layers here.
+
+### The selected production mechanisms
+
+| Guarantee | Mechanism | What it guarantees | What it does not guarantee |
+| --- | --- | --- | --- |
+| lifecycle, whole-tree stop, death cleanup | systemd + cgroup v2 Supervisor of #14 | one owner of the workload cgroup, `KillMode=control-group`, cgroup emptiness, bounded stop and reap | filesystem/network isolation or syscall policy |
+| filesystem view, user/mount/PID/net/IPC/UTS namespaces | Bubblewrap | the namespace and bind/tmpfs construction the consumer really uses | the outer lifecycle boundary, credential baseline, or a deny-all network policy |
+| optional per-launch syscall policy | libseccomp | syscall-name resolution for the running architecture, compilation and fail-closed installation | a complete policy by itself, filesystem/network policy, or lifecycle ownership |
+| service-wide syscall policy | systemd `SystemCallFilter=`, `SystemCallArchitectures=` | a kernel-enforced seccomp filter for the whole unit | a different policy for each subprocess inside one service |
+| service-wide namespace denial | systemd `RestrictNamespaces=` | refusal to create selected namespace types | creation of the requested sandbox namespaces; it is a deny switch, not a sandbox builder |
+| service-wide filesystem/network guards | systemd `ProtectSystem=`, `ProtectHome=`, `PrivateTmp=`, `PrivateDevices=`, `PrivateNetwork=`, `RestrictAddressFamilies=` | unit-level restrictions applied by PID 1 | per-command views compatible with the unprivileged `agent-isolation` launch model |
+
+`systemd-analyze security --offline=yes` on the Supervisor unit template on this
+host lists the relevant controls, including `RestrictNamespaces=`,
+`SystemCallFilter=`, `SystemCallArchitectures=`, `PrivateNetwork=`,
+`ProtectHome=`, `ProtectSystem=`, `NoNewPrivileges=` and the capability
+bounding set. The selected architecture is therefore not “systemd instead of
+Bubblewrap”:
+
+- systemd is the outer lifecycle and, when a service-wide policy is wanted,
+  the outer policy owner;
+- Bubblewrap is the inner per-launch sandbox and remains responsible for the
+  filesystem view and namespaces;
+- libseccomp is used only when a per-launch syscall policy is required and
+  systemd's unit-wide `SystemCallFilter=` cannot express it;
+- direct `unshare`, namespace handshakes and manual uid/gid mapping remain
+  research tools. They are not a production backend.
+
+The minimum custom production code is therefore the integration boundary:
+translate the selected policy into a Supervisor argument, pass the Bubblewrap
+sandbox arguments, install libseccomp only when requested, validate the
+effective result, and keep the workload inside the Supervisor's cgroup. The
+experiment does not add a second namespace manager.
 
 ### Readiness, per capability
 
@@ -427,21 +460,25 @@ independently, and what a backend imposes.  The measured answer:
   filter while a `clone` denial breaks it.  But the required syscall set of a
   real agent workflow is not determined here, and the versioning/maintenance
   owner of a policy is a decision this PR does not make.
-- **LSM - partially measured.**  SELinux is enforcing and the label is carried
-  unchanged into every profile; an errno alone does not attribute a denial to
-  the LSM (no AVC was available to confirm one).  AppArmor is ABSENT on this
-  host: that is a limitation, not evidence of compatibility.
+- **LSM - host-dependent.** The host and profile labels are recorded, and a
+  change is allowed and reported. An errno alone does not attribute a denial
+  to the LSM (no AVC was available on the local host), and AppArmor is absent
+  locally but was observed on the Ubuntu CI host.
 
-### Decisions an ADR must make before production
+### Remaining measured limits
 
-- Whether the root Supervisor needs a user namespace at all - it is NOT
-  answered here, because this environment has no root.
-- Whether a PID namespace is in the default profile, and the inventory of
-  every host-PID consumer if it is.
-- How an fd-hygiene rule makes the network namespace an actual policy.
-- Who owns and versions the seccomp policy, and what its syscall set is.
-- How LSM interaction is verified on a host with a confined domain (and with
-  AppArmor, where it exists).
+- The real root Supervisor + Bubblewrap integration is not measured on the
+  local non-root host. It remains `not-tested` until run on a disposable
+  privileged VM; the ordinary CI does not pretend otherwise.
+- The PID namespace is not a default until the consumers that persist host
+  PIDs are inventoried; `agent-isolation` deliberately keeps the host PID
+  namespace for its slot-holder records.
+- An inherited socket remains usable inside a new network namespace. FD
+  hygiene is therefore part of network policy, not an optional extra.
+- The seccomp mechanism is measured, but the real agent syscall policy and
+  its version owner are not defined by this experiment.
+- LSM behavior is host-dependent: the label is measured before and inside the
+  profile, including an AppArmor transition on the CI host.
 
 NO default profile is decided here: a default is only defined after the
 individual capabilities are measured, and this table is the measurement, not
@@ -473,9 +510,9 @@ measurement and not the decision:
   Supervisor.**  This host is unprivileged, and the claim "the other
   namespaces need a user namespace" is a claim about THIS host.  The
   root-Supervisor model of #14 (root service, `Delegate=yes`, separate
-  workload UID) is measured only by the dedicated privileged integration job;
-  if that job has no ephemeral runner, the result remains honestly
-  `not-tested` rather than green.  The local baseline-only measurement is
+  workload UID) must be measured on a disposable VM provisioned outside the
+  ordinary CI; the result remains honestly `not-tested` rather than green.
+  The local baseline-only measurement is
   `no_new_privs` (`test_no_new_privs_does_not_by_itself_forbid_a_namespace`).
 - **The baseline of #14 is not repeated.**  The credential drop, the
   capability removal, the descriptor hygiene and `no_new_privs` are
@@ -490,10 +527,10 @@ measurement and not the decision:
   syscall names for the host architecture and every requested rule is
   mandatory, but the required syscall set of the real agent workflow is not
   determined.  The workflow probe is ordinary, not the real agent's.
-- **AppArmor is not measured here**: it is absent on this host, and that is
-  a limitation of the measurement, not a proof of compatibility.  Under
-  SELinux the domain is unconfined, so no LSM denial was observed to
-  attribute.
+- **AppArmor is host-dependent**: it is absent on the local Fedora host and
+  present on the Ubuntu CI host, where it changed the label of a user
+  namespace workload.  The label is recorded in both cases; no general
+  compatibility conclusion is drawn.
 - **One host, one kernel, one privilege model.**  The numbers are the
   numbers of that host.
 
@@ -511,3 +548,9 @@ measurement and not the decision:
 | `parity.py` | parity with the real `agent-isolation` Bubblewrap argv, read from the consumer |
 | `pid_inventory.py` | diagnostic PID callsite inventory; not a lifecycle correctness gate |
 | `test_experiment.py` | the tests that read the records and say what they mean |
+
+The PID inventory is run explicitly, outside pytest:
+
+```bash
+uv run python experiments/namespaces/pid_inventory.py
+```

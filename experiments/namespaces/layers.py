@@ -37,10 +37,12 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 import seccomp as seccomp_module
 
 ENTER_ORDER = ("user", "mount", "pid", "net", "ipc", "uts")
+LayerName = Literal["user", "mount", "pid", "net", "ipc", "uts"]
 """The order the layers are entered in.
 
 The user namespace is FIRST: on an unprivileged host it is the thing that
@@ -104,6 +106,7 @@ __all__ = [
     "PR_SET_NO_NEW_PRIVS",
     "Answer",
     "Host",
+    "LayerName",
     "_subid",
     "detect",
     "inode",
@@ -124,7 +127,7 @@ class Profile:
     backend enabling it.
     """
 
-    layers: tuple[str, ...] = ()
+    layers: tuple[LayerName, ...] = ()
     uid_map: str = "single"  # "single" or "range"
     seccomp: str | None = None  # None or a name in seccomp.PROFILES
 
@@ -147,8 +150,9 @@ def compare_namespaces(
     host_ns: dict,
     observed_ns: dict,
     *,
-    requested: set[str],
-    implicit: set[str] | None = None,
+    requested: set[LayerName],
+    implicit: set[LayerName] | None = None,
+    conditional: set[LayerName] | None = None,
     pid_from_children: bool = False,
 ) -> dict:
     """Compare requested namespaces with the ones actually present.
@@ -159,6 +163,10 @@ def compare_namespaces(
     """
 
     implicit = implicit or set()
+    conditional = conditional or set()
+    unknown_names = (requested | implicit | conditional) - set(ENTER_ORDER)
+    if unknown_names:
+        raise ValueError(f"unknown namespaces: {sorted(unknown_names)}")
     changed: dict[str, bool | None] = {}
     errors: dict[str, object] = {}
     for name, key in NS_FILE.items():
@@ -179,11 +187,16 @@ def compare_namespaces(
     unknown = [name for name, value in changed.items() if value is None]
     missing_requested = [name for name in sorted(requested) if changed.get(name) is False]
     undeclared_effective = [
-        name for name in effective if name not in requested and name not in implicit
+        name
+        for name in effective
+        if name not in requested and name not in implicit and name not in conditional
     ]
+    conditional_effective = [name for name in effective if name in conditional]
     return {
         "requested": sorted(requested),
         "implicit": sorted(implicit),
+        "conditional": sorted(conditional),
+        "conditional_effective": conditional_effective,
         "effective": effective,
         "changed": changed,
         "unknown": unknown,
@@ -256,8 +269,20 @@ def write_report(path: str, report: dict) -> None:
     import json
 
     temporary = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-    temporary.write_text(json.dumps(report))
-    os.replace(temporary, target)
+    try:
+        temporary.write_text(json.dumps(report))
+        os.replace(temporary, target)
+    finally:
+        with contextlib.suppress(OSError):
+            temporary.unlink()
+
+
+def _require_reaped(pid: int, primary: str) -> None:
+    """Fail with cleanup evidence instead of claiming a child was cleaned."""
+
+    answer = reap(pid)
+    if answer == "TIMED OUT":
+        raise LayerBroken(f"{primary}; cleanup could not stop and reap child {pid}")
 
 
 def spawn(profile: Profile, spec: dict, scratch: Path, argv: list[str] | None = None) -> int:
@@ -278,8 +303,18 @@ def spawn(profile: Profile, spec: dict, scratch: Path, argv: list[str] | None = 
     command = argv or [sys.executable, "-I", runner, str(spec_path)]
 
     up_read, up_write = os.pipe()
-    go_read, go_write = os.pipe()
-    pid = os.fork()
+    try:
+        go_read, go_write = os.pipe()
+    except OSError:
+        os.close(up_read)
+        os.close(up_write)
+        raise
+    try:
+        pid = os.fork()
+    except OSError:
+        for fd in (up_read, up_write, go_read, go_write):
+            os.close(fd)
+        raise
     if pid == 0:  # pragma: no cover - the child never returns
         os.close(up_read)
         os.close(go_write)
@@ -314,16 +349,16 @@ def spawn(profile: Profile, spec: dict, scratch: Path, argv: list[str] | None = 
         if not ready:
             os.close(up_read)
             os.close(go_write)
-            reap(pid)
-            raise LayerBroken("the child never signalled its user namespace within 10s")
+            message = "the child never signalled its user namespace within 10s"
+            _require_reaped(pid, message)
+            raise LayerBroken(message)
         signal = os.read(up_read, 1)
         os.close(up_read)
         if signal != b"U":
             os.close(go_write)
-            reap(pid)
-            raise LayerBroken(
-                f"the child signalled {signal!r} instead of entering its user namespace"
-            )
+            message = f"the child signalled {signal!r} instead of entering its user namespace"
+            _require_reaped(pid, message)
+            raise LayerBroken(message)
         try:
             _map_user_namespace(pid, profile.uid_map)
         except (LayerUnavailable, LayerBroken, OSError, subprocess.TimeoutExpired) as exc:
@@ -334,7 +369,7 @@ def spawn(profile: Profile, spec: dict, scratch: Path, argv: list[str] | None = 
             # The wait is BOUNDED: a blocking waitpid after the kill would be a
             # wait without a deadline on a child a signal may not end.
             os.close(go_write)
-            reap(pid)
+            _require_reaped(pid, f"the user namespace map was not written: {exc}")
             raise
         try:
             os.write(go_write, b"G")
@@ -345,7 +380,7 @@ def spawn(profile: Profile, spec: dict, scratch: Path, argv: list[str] | None = 
             # reaped (bounded) before the error travels, and the descriptors
             # are closed whatever happens.
             os.close(go_write)
-            reap(pid)
+            _require_reaped(pid, f"the profile was not released to the child: {exc}")
             raise LayerBroken(f"the profile was not released to the child: {exc}") from exc
     else:
         os.close(up_read)

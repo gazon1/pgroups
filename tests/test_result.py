@@ -1,4 +1,4 @@
-"""The concrete `RawResult` outcomes, and the four words about them.
+"""`RawResult`: the one typed result, and the four words about it.
 
 The vocabulary is a CLOSED set of types, and the four adjectives - complete,
 partial, truncated, stopped - have ONE definition each. A consumer that
@@ -35,7 +35,7 @@ from process_kit.result import (
 
 
 def test_a_child_that_exited_is_complete_and_not_stopped() -> None:
-    result = Exited(returncode=0, stdout=b"out", stderr=b"err")
+    result = RawResult(outcome=Exited(), stdout=b"out", stderr=b"err", returncode=0)
     assert result.complete is True
     assert result.partial is False
     assert result.truncated is False
@@ -43,20 +43,20 @@ def test_a_child_that_exited_is_complete_and_not_stopped() -> None:
 
 
 def test_a_non_zero_exit_is_still_an_exit() -> None:
-    result = Exited(returncode=3)
+    result = RawResult(outcome=Exited(), returncode=3)
     assert result.returncode == 3
     assert result.complete is True
 
 
 def test_the_cap_makes_the_output_a_prefix_and_names_the_reason() -> None:
-    result = Capped(returncode=0, stdout=b"0123")
+    result = RawResult(outcome=Capped(), stdout=b"0123", returncode=0)
     assert result.truncated is True
     assert result.partial is True
     assert result.complete is False
 
 
 def test_the_cap_that_stopped_the_child_says_the_run_was_stopped() -> None:
-    result = Capped(stdout=b"0123")
+    result = RawResult(outcome=Capped(), stdout=b"0123")
     assert result.returncode is None
     assert result.stopped is True
 
@@ -64,12 +64,12 @@ def test_the_cap_that_stopped_the_child_says_the_run_was_stopped() -> None:
 def test_the_cap_the_child_reached_on_its_own_stopped_nothing() -> None:
     # The child wrote more than the cap and finished a moment later: nobody
     # stopped it, so the run was not stopped.
-    result = Capped(stdout=b"0123", returncode=0)
+    result = RawResult(outcome=Capped(), stdout=b"0123", returncode=0)
     assert result.stopped is False
 
 
 def test_a_held_pipe_is_a_prefix_but_not_a_truncation() -> None:
-    result = IncompleteCapture(returncode=0, stdout=b"half")
+    result = RawResult(outcome=IncompleteCapture(), stdout=b"half", returncode=0)
     assert result.partial is True
     assert result.truncated is False
     assert result.complete is False
@@ -79,7 +79,7 @@ def test_a_held_pipe_is_a_prefix_but_not_a_truncation() -> None:
 
 def test_a_failed_capture_is_a_prefix_and_not_a_truncation() -> None:
     """The pipe failed: the bytes are a prefix, and no limit was reached."""
-    result = CaptureFailed(stdout=b"half")
+    result = RawResult(outcome=CaptureFailed(), stdout=b"half")
     assert result.partial is True
     assert result.truncated is False
     assert result.complete is False
@@ -90,20 +90,23 @@ def test_a_failed_capture_is_a_prefix_and_not_a_truncation() -> None:
 
 def test_a_failed_capture_of_a_child_that_finished_first_stopped_nothing() -> None:
     """The child had already finished when the pipe failed: nobody stopped it."""
-    result = CaptureFailed(stdout=b"half", returncode=0)
+    result = RawResult(outcome=CaptureFailed(), stdout=b"half", returncode=0)
     assert result.stopped is False
     assert result.returncode == 0
 
 
 def test_a_stopped_run_carries_no_return_code() -> None:
-    for result in (TimedOut(stdout=b"part"), Cancelled(stdout=b"part"), Capped(stdout=b"part")):
+    for outcome in (TimedOut(), Cancelled(), Capped()):
+        result = RawResult(outcome=outcome, stdout=b"part")
         assert result.returncode is None
         assert result.partial is True
         assert result.complete is False
 
 
 def test_a_spawn_failure_has_no_output_and_no_return_code() -> None:
-    result = SpawnFailed(kind=SpawnFailureKind.MISSING_EXECUTABLE, errno=2, message="nope")
+    result = RawResult(
+        outcome=SpawnFailed(kind=SpawnFailureKind.MISSING_EXECUTABLE, errno=2, message="nope")
+    )
     assert result.returncode is None
     assert result.stdout == b""
     assert result.stderr == b""
@@ -114,93 +117,58 @@ def test_a_spawn_failure_has_no_output_and_no_return_code() -> None:
 
 
 def test_the_byte_counts_are_the_bytes_kept() -> None:
-    result = Exited(returncode=0, stdout=b"12345", stderr=b"67")
+    result = RawResult(outcome=Exited(), stdout=b"12345", stderr=b"67", returncode=0)
     assert result.stdout_bytes == 5
     assert result.stderr_bytes == 2
 
 
 def test_the_outcomes_are_distinct_types() -> None:
     outcomes = [
-        Exited(returncode=0),
+        Exited(),
         TimedOut(),
         Cancelled(),
         Capped(),
         CaptureFailed(),
-        IncompleteCapture(returncode=0),
+        IncompleteCapture(),
     ]
     assert len({type(outcome) for outcome in outcomes}) == len(outcomes)
 
 
-def test_the_result_can_be_branched_on_with_match_case() -> None:
-    """The result itself is the closed outcome a caller branches on."""
-
-    def describe(result: RawResult) -> str:
-        match result:
-            case Exited(returncode=0):
-                return "ok"
-            case Exited(returncode=code):
-                return f"exit {code}"
-            case TimedOut(left_running=None):
-                return "timeout"
-            case SpawnFailed(kind=SpawnFailureKind.MISSING_EXECUTABLE):
-                return "missing"
-            case _:
-                return "other"
-
-    assert describe(Exited(returncode=0)) == "ok"
-    assert describe(Exited(returncode=7)) == "exit 7"
-    assert describe(TimedOut()) == "timeout"
-    assert describe(SpawnFailed(kind=SpawnFailureKind.MISSING_EXECUTABLE)) == "missing"
-
-
-def test_the_outcome_union_can_be_matched_directly() -> None:
-    result = Exited(returncode=0, stdout=b"out")
-
-    match result:
-        case Exited(returncode=0, stdout=matched):
-            pass
-        case _:
-            matched = b"not an exit"
-
-    assert matched == b"out"
-    assert result.outcome is result
-
-
 def test_a_result_is_frozen() -> None:
-    result = Exited(returncode=0)
+    result = RawResult(outcome=Exited(), returncode=0)
     with pytest.raises(FrozenInstanceError):
         result.stdout = b"other"  # ty: ignore[invalid-assignment]
 
 
 def test_an_exited_run_without_an_exit_status_is_refused() -> None:
     with pytest.raises(ValueError):
-        Exited(returncode=None)  # ty: ignore[invalid-argument-type]
+        RawResult(outcome=Exited())
 
 
 def test_an_incomplete_capture_without_an_exit_status_is_refused() -> None:
     with pytest.raises(ValueError):
-        IncompleteCapture(returncode=None, stdout=b"half")  # ty: ignore[invalid-argument-type]
+        RawResult(outcome=IncompleteCapture(), stdout=b"half")
 
 
 def test_a_stopped_run_with_an_exit_status_is_refused() -> None:
-    with pytest.raises(TypeError):
-        TimedOut(returncode=0)  # ty: ignore[unknown-argument]
-    with pytest.raises(TypeError):
-        Cancelled(returncode=1)  # ty: ignore[unknown-argument]
+    with pytest.raises(ValueError):
+        RawResult(outcome=TimedOut(), returncode=0)
+    with pytest.raises(ValueError):
+        RawResult(outcome=Cancelled(), returncode=1)
 
 
 def test_a_spawn_failure_with_output_or_a_status_is_refused() -> None:
     with pytest.raises(ValueError):
-        SpawnFailed(kind=SpawnFailureKind.OTHER, stdout=b"x")
-    with pytest.raises(TypeError):
-        SpawnFailed(kind=SpawnFailureKind.OTHER, returncode=127)  # ty: ignore[unknown-argument]
+        RawResult(outcome=SpawnFailed(kind=SpawnFailureKind.OTHER), stdout=b"x")
+    with pytest.raises(ValueError):
+        RawResult(outcome=SpawnFailed(kind=SpawnFailureKind.OTHER), returncode=127)
 
 
 def test_a_failed_capture_with_an_impossible_status_is_refused() -> None:
     with pytest.raises(ValueError):
-        CaptureFailed(returncode=True)
+        RawResult(outcome=CaptureFailed(), returncode=True)
     with pytest.raises(ValueError):
-        CaptureFailed(returncode="0")  # ty: ignore[invalid-argument-type]
+        RawResult(outcome=CaptureFailed(), returncode="0")  # ty: ignore[invalid-argument-type]
 
 
 @pytest.mark.parametrize(
@@ -221,17 +189,17 @@ def test_a_spawn_failure_that_could_not_happen_is_refused(bad: Callable[[], Spaw
 
 def test_output_that_is_not_bytes_is_refused() -> None:
     with pytest.raises(ValueError):
-        Exited(returncode=0, stdout="text")  # ty: ignore[invalid-argument-type]
+        RawResult(outcome=Exited(), stdout="text", returncode=0)  # ty: ignore[invalid-argument-type]
 
 
-def test_the_abstract_result_cannot_be_constructed() -> None:
-    with pytest.raises(TypeError):
-        RawResult()
+def test_an_outcome_outside_the_closed_set_is_refused() -> None:
+    with pytest.raises(ValueError):
+        RawResult(outcome="exited", returncode=0)  # ty: ignore[invalid-argument-type]
 
 
 def test_a_boolean_is_not_an_exit_status() -> None:
     with pytest.raises(ValueError):
-        Exited(returncode=True)
+        RawResult(outcome=Exited(), returncode=True)
 
 
 @contextlib.contextmanager
@@ -248,7 +216,7 @@ def _child() -> Generator[subprocess.Popen[Any]]:
 def test_a_child_that_refused_the_signal_is_handed_back() -> None:
     """The child is still running, so nothing was stopped."""
     with _child() as proc:
-        result = TimedOut(left_running=LeftRunning(_process=proc))
+        result = RawResult(outcome=TimedOut(), left_running=LeftRunning(_process=proc))
         assert result.left_running is not None
         assert result.left_running.pid == proc.pid
         # The handle is CLOSED: the process and the ownership of the group
@@ -267,21 +235,26 @@ def test_a_finished_run_may_not_carry_a_running_child() -> None:
     """A child that chose its exit status is not running."""
     with _child() as proc:
         with pytest.raises(ValueError):
-            Exited(returncode=0, left_running=LeftRunning(_process=proc))
+            RawResult(outcome=Exited(), returncode=0, left_running=LeftRunning(_process=proc))
         with pytest.raises(ValueError):
-            IncompleteCapture(returncode=0, left_running=LeftRunning(_process=proc))
+            RawResult(
+                outcome=IncompleteCapture(), returncode=0, left_running=LeftRunning(_process=proc)
+            )
         with pytest.raises(ValueError):
-            SpawnFailed(kind=SpawnFailureKind.OTHER, left_running=LeftRunning(_process=proc))
+            RawResult(
+                outcome=SpawnFailed(kind=SpawnFailureKind.OTHER),
+                left_running=LeftRunning(_process=proc),
+            )
 
 
 def test_a_run_with_an_exit_status_may_not_carry_a_running_child() -> None:
     with _child() as proc, pytest.raises(ValueError):
-        Capped(returncode=0, left_running=LeftRunning(_process=proc))
+        RawResult(outcome=Capped(), returncode=0, left_running=LeftRunning(_process=proc))
 
 
 def test_a_hand_back_that_is_not_a_hand_back_is_refused() -> None:
     with pytest.raises(ValueError):
-        TimedOut(left_running="4321")  # ty: ignore[invalid-argument-type]
+        RawResult(outcome=TimedOut(), left_running="4321")  # ty: ignore[invalid-argument-type]
 
 
 @pytest.mark.parametrize(

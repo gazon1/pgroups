@@ -389,7 +389,12 @@ def _pid_child(proc_target: str, linger: bool = False) -> dict:
     """
 
     read_fd, write_fd = os.pipe()
-    pid = os.fork()
+    try:
+        pid = os.fork()
+    except OSError:
+        os.close(read_fd)
+        os.close(write_fd)
+        raise
     if pid == 0:  # pragma: no cover - the child never returns
         os.close(read_fd)
         # The pid of THIS process is the one of the namespace, not the host's:

@@ -126,11 +126,31 @@ def _subid(path: str) -> tuple[int, int] | None:
     return None
 
 
+def _waitpid_bounded(pid: int, timeout: float = 5.0) -> int | None:
+    """Wait for a probe child without the unbounded `waitpid(pid, 0)`."""
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            waited, status = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            raise ProbeCrashed(f"the probe child {pid} was reaped outside the probe") from None
+        if waited == pid:
+            return status
+        time.sleep(0.01)
+    return None
+
+
 def _probe(action) -> tuple[int | None, int | None]:
     """Run `action` in a child, and return (payload, errno) it reported."""
 
     read_fd, write_fd = os.pipe()
-    pid = os.fork()
+    try:
+        pid = os.fork()
+    except OSError:
+        os.close(read_fd)
+        os.close(write_fd)
+        raise
     if pid == 0:  # pragma: no cover - the child never returns
         os.close(read_fd)
         try:
@@ -166,19 +186,16 @@ def _probe(action) -> tuple[int | None, int | None]:
     if timed_out:
         with contextlib.suppress(ProcessLookupError):
             os.kill(pid, 9)
-        # Bounded reap: a child in uninterruptible sleep must not turn the
-        # probe's timeout into an unbounded wait.
-        reap_deadline = time.monotonic() + 5.0
-        while time.monotonic() < reap_deadline:
-            try:
-                waited, _status = os.waitpid(pid, os.WNOHANG)
-            except ChildProcessError:
-                break
-            if waited == pid:
-                break
-            time.sleep(0.01)
+        if _waitpid_bounded(pid) is None:
+            raise ProbeCrashed(f"the probe child {pid} was not reaped after the timeout")
         raise ProbeCrashed("the probe child did not finish within 10s")
-    _waited, status = os.waitpid(pid, 0)
+    status = _waitpid_bounded(pid)
+    if status is None:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, 9)
+        if _waitpid_bounded(pid) is None:
+            raise ProbeCrashed(f"the probe child {pid} was not reaped after EOF")
+        raise ProbeCrashed("the probe child held its pipe open past the deadline")
     answer = b"".join(chunks).decode(errors="replace")
     if os.WIFSIGNALED(status):
         raise ProbeCrashed(f"the probe child was killed by signal {os.WTERMSIG(status)}")

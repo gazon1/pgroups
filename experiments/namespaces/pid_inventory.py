@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import ast
 import re
+import sys
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -198,3 +199,8 @@ def render_markdown(findings: Iterable[Callsite]) -> str:
             f"| {item.path} | {item.line} | {item.operation} | {item.pid_identity} | `{snippet}` |"
         )
     return "\n".join(rows) + "\n"
+
+
+if __name__ == "__main__":
+    repo = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parents[2]
+    print(render_markdown(audit_repo(repo)), end="")

@@ -43,7 +43,7 @@ import enum
 import subprocess
 import threading
 from dataclasses import dataclass, field
-from typing import Any, Self, cast
+from typing import Any
 
 __all__ = [
     "Cancelled",
@@ -80,100 +80,90 @@ class SpawnFailureKind(enum.Enum):
     OTHER = "other"
 
 
-def _exit_status(value: int | None, message: str) -> None:
-    """Check that a value is the child's OWN exit status."""
-
-    if not isinstance(value, int) or isinstance(value, bool):
-        raise ValueError(message)
+@dataclass(frozen=True, slots=True)
+class Exited:
+    """The child ran to its own end, and all of its output was captured."""
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class RawResult:
-    """The common data of every run result.
+@dataclass(frozen=True, slots=True)
+class TimedOut:
+    """The deadline arrived and the child was stopped by it."""
 
-    A run is one of the seven concrete subclasses below, so `match`/`case`
-    branches on the result directly:
 
-        match result:
-            case Exited(returncode=0):
-                ...
-            case TimedOut(left_running=None):
-                ...
-            case SpawnFailed(kind=SpawnFailureKind.MISSING_EXECUTABLE):
-                ...
+@dataclass(frozen=True, slots=True)
+class Cancelled:
+    """The caller's cancel flag was set and the child was stopped by it."""
 
-    `outcome` remains available for consumers that already branch on it; for
-    a concrete result it is the result itself.
+
+@dataclass(frozen=True, slots=True)
+class Capped:
+    """The byte cap was reached: the captured bytes are a prefix.
+
+    The cap may have stopped the child, or the child may have finished on
+    its own a moment later - the result's return code says which, and so
+    does `stopped`.
     """
 
-    stdout: bytes = b""
-    stderr: bytes = b""
-    left_running: LeftRunning | None = None
 
-    def __new__(cls, *args: object, **kwargs: object) -> Self:
-        if cls is RawResult:
-            raise TypeError("construct one of the concrete result outcomes")
-        return object.__new__(cls)
+@dataclass(frozen=True, slots=True)
+class CaptureFailed:
+    """The capture FAILED: the pipe could not be read.
+
+    The pipe failed under the runner - an operating-system error on the
+    read - so the captured bytes are a prefix and no more are coming. This
+    is not a cap and not a timeout: the limit was never reached and the
+    deadline never arrived, and a caller that has to tell "the output was
+    cut short" from "the output could not be read" cannot do it from an
+    exit status.
+
+    The child is stopped, because a pipe nobody reads blocks the child that
+    writes to it. So the run carries no exit status of its own - unless the
+    child had already finished before the pipe failed, in which case the
+    status is its own and nothing was stopped.
+    """
+
+
+@dataclass(frozen=True, slots=True)
+class IncompleteCapture:
+    """The child finished, but the capture did not.
+
+    The child's own output arrived, but the pipe never reached EOF inside the
+    drain grace - usually because a DESCENDANT inherited it and was still
+    alive. The pipe is still OPEN, which is what makes this an incomplete
+    capture and not a failed one: a pipe that failed under the reader is
+    `CaptureFailed`, and the two are not the same fact.
+    """
+
+
+@dataclass(frozen=True, slots=True)
+class SpawnFailed:
+    """The child never started at all.
+
+    `errno` is the operating system's number when it gave one, and `message`
+    is its text: enough detail to tell a missing command from a command that
+    cannot be executed, and to say why.
+    """
+
+    kind: SpawnFailureKind
+    errno: int | None = None
+    message: str = ""
 
     def __post_init__(self) -> None:
-        """Validate the data every outcome carries."""
+        """Refuse a spawn failure that could not have happened.
 
-        if not isinstance(self.stdout, bytes) or not isinstance(self.stderr, bytes):
-            raise ValueError("the captured output is bytes")
-        if self.left_running is not None and not isinstance(self.left_running, LeftRunning):
-            raise ValueError("the child that is still running is a LeftRunning or nothing")
-
-    @property
-    def outcome(self) -> Outcome:
-        """The result itself, so existing outcome-based branches still work."""
-
-        return cast(Outcome, self)
-
-    @property
-    def returncode(self) -> int | None:
-        """The child's own exit status; outcomes without one return `None`."""
-
-        return None
-
-    @property
-    def complete(self) -> bool:
-        """The captured bytes are the WHOLE output."""
-
-        return isinstance(self, Exited)
-
-    @property
-    def partial(self) -> bool:
-        """The captured bytes are a PREFIX of the output, for any reason."""
-
-        return isinstance(self, Capped | CaptureFailed | IncompleteCapture | TimedOut | Cancelled)
-
-    @property
-    def truncated(self) -> bool:
-        """The BYTE CAP is why the output is a prefix."""
-
-        return isinstance(self, Capped)
-
-    @property
-    def stopped(self) -> bool:
-        """WE stopped the child (the deadline, the cancel flag or the cap)."""
-
-        if isinstance(self, TimedOut | Cancelled):
-            return self.left_running is None
-        if isinstance(self, Capped | CaptureFailed):
-            return self.returncode is None and self.left_running is None
-        return False
-
-    @property
-    def stdout_bytes(self) -> int:
-        """How many bytes of stdout were kept."""
-
-        return len(self.stdout)
-
-    @property
-    def stderr_bytes(self) -> int:
-        """How many bytes of stderr were kept."""
-
-        return len(self.stderr)
+        The kind is the FACT the caller branches on, so it has to be one of
+        the kinds and not a string that looks like one. The errno is a
+        number or nothing, and the message is text: a value that does not
+        say what it says is refused here, where it is built.
+        """
+        if not isinstance(self.kind, SpawnFailureKind):
+            raise ValueError("the spawn failure kind must be a SpawnFailureKind")
+        if self.errno is not None and (
+            not isinstance(self.errno, int) or isinstance(self.errno, bool)
+        ):
+            raise ValueError("the errno must be a number, or None")
+        if not isinstance(self.message, str):
+            raise ValueError("the message must be a string")
 
 
 class HandleState(enum.Enum):
@@ -330,104 +320,151 @@ class LeftRunning:
         )
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class Exited(RawResult):
-    """The child ran to its own end, and all of its output was captured."""
-
-    returncode: int
-
-    def __post_init__(self) -> None:
-        RawResult.__post_init__(self)
-        _exit_status(self.returncode, "an exited run carries the child's own exit status")
-        if self.left_running is not None and not self.left_running.stands_for_group:
-            raise ValueError("a finished run leaves no child running")
+#: The closed set of ways a supervised run can end. There is no seventh kind
+#: and no open base: a caller that has to branch on the end can branch on a
+#: closed set, and a new end is a new type rather than a new string.
+Outcome = Exited | TimedOut | Cancelled | Capped | CaptureFailed | IncompleteCapture | SpawnFailed
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class TimedOut(RawResult):
-    """The deadline arrived and the child was stopped by it."""
+def _exit_status(value: int | None, message: str) -> None:
+    """Check that a value is the child's OWN exit status.
+
+    A boolean is an integer only because Python says so, and a status of
+    `True` is not an exit status of anything.
+    """
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise ValueError(message)
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class Cancelled(RawResult):
-    """The caller's cancel flag was set and the child was stopped by it."""
+@dataclass(frozen=True, slots=True)
+class RawResult:
+    """What a supervised run produced.
 
+    `stdout` and `stderr` are the captured BYTES, exactly as the child wrote
+    them; `returncode` is the child's own exit status, or `None` when the
+    child never supplied one (we stopped it, or it never started).
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class Capped(RawResult):
-    """The byte cap was reached: the captured bytes are a prefix."""
+    `left_running` is the child that was still running when the run ended:
+    the signal did not take, or the strategy may not wait, so the caller owns
+    it now and may stop it with `stop_left_running`. It is `None` for
+    every run that left nothing behind.
 
-    returncode: int | None = None
-
-    def __post_init__(self) -> None:
-        RawResult.__post_init__(self)
-        if self.returncode is not None:
-            _exit_status(self.returncode, "a capped run carries an exit status or none")
-        if (
-            self.returncode is not None
-            and self.left_running is not None
-            and not self.left_running.stands_for_group
-        ):
-            raise ValueError("a child that chose its exit status is not running")
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class CaptureFailed(RawResult):
-    """The capture FAILED: the pipe could not be read."""
-
-    returncode: int | None = None
+    The combinations the contract does not allow are REFUSED here, where the
+    mistake is made, and not in every consumer that reads the result: an
+    exited run always carries the child's own exit status, a run we stopped
+    never carries one, a spawn failure carries neither an exit status nor
+    any output, and a run that left a child running says so and says nothing
+    else about it.
+    """
 
     def __post_init__(self) -> None:
-        RawResult.__post_init__(self)
-        if self.returncode is not None:
+        """Refuse the combinations this contract does not allow."""
+        if not isinstance(self.stdout, bytes) or not isinstance(self.stderr, bytes):
+            raise ValueError("the captured output is bytes")
+        outcome = self.outcome
+        if isinstance(outcome, Exited):
+            _exit_status(self.returncode, "an exited run carries the child's own exit status")
+        elif isinstance(outcome, TimedOut | Cancelled):
+            if self.returncode is not None:
+                raise ValueError("a run we stopped carries no exit status")
+        elif isinstance(outcome, Capped):
+            if self.returncode is not None:
+                _exit_status(self.returncode, "a capped run carries an exit status or none")
+        elif isinstance(outcome, CaptureFailed):
+            if self.returncode is not None:
+                _exit_status(
+                    self.returncode,
+                    "a failed capture carries the child's own exit status or none",
+                )
+        elif isinstance(outcome, IncompleteCapture):
             _exit_status(
                 self.returncode,
-                "a failed capture carries the child's own exit status or none",
+                "an incomplete capture still ended with the child's own exit status",
             )
-        if (
-            self.returncode is not None
-            and self.left_running is not None
-            and not self.left_running.stands_for_group
-        ):
-            raise ValueError("a child that chose its exit status is not running")
+        elif isinstance(outcome, SpawnFailed):
+            if self.returncode is not None or self.stdout or self.stderr:
+                raise ValueError("a spawn failure has no output and no exit status")
+        else:
+            raise ValueError(f"{outcome!r} is not one of the seven outcomes")
+        if self.left_running is not None:
+            if not isinstance(self.left_running, LeftRunning):
+                raise ValueError("the child that is still running is a LeftRunning or nothing")
+            # A handle that stands for the GROUP may travel with a run that
+            # finished: the leader ended on its own, and the members that
+            # stayed in the group it led did not. A handle that stands for
+            # a RUNNING child may not.
+            group_only = self.left_running.stands_for_group
+            if isinstance(outcome, SpawnFailed):
+                raise ValueError("a run that never started leaves nothing running")
+            if not group_only and isinstance(outcome, Exited | IncompleteCapture):
+                raise ValueError("a finished run leaves no child running")
+            if self.returncode is not None and not group_only:
+                raise ValueError("a child that chose its exit status is not running")
 
+    outcome: Outcome
+    stdout: bytes = b""
+    stderr: bytes = b""
+    returncode: int | None = None
+    left_running: LeftRunning | None = None
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class IncompleteCapture(RawResult):
-    """The child finished, but the capture did not."""
+    @property
+    def complete(self) -> bool:
+        """The captured bytes are the WHOLE output.
 
-    returncode: int
+        True only for a run that ended with the child's own exit and nothing
+        cut short. An inherited stream has nothing to capture, so it is whole
+        by having nothing in it.
+        """
+        return isinstance(self.outcome, Exited)
 
-    def __post_init__(self) -> None:
-        RawResult.__post_init__(self)
-        _exit_status(
-            self.returncode, "an incomplete capture still ended with the child's own exit status"
+    @property
+    def partial(self) -> bool:
+        """The captured bytes are a PREFIX of the output, for any reason.
+
+        The honest question for most callers is this one and not
+        `complete`: a diff read through a cap and a diff cut short because a
+        descendant held the pipe are both incomplete answers, and a caller
+        that hands either back unlabelled claims completeness.
+        """
+        return isinstance(
+            self.outcome, Capped | CaptureFailed | IncompleteCapture | TimedOut | Cancelled
         )
-        if self.left_running is not None and not self.left_running.stands_for_group:
-            raise ValueError("a finished run leaves no child running")
 
+    @property
+    def truncated(self) -> bool:
+        """The BYTE CAP is why the output is a prefix.
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class SpawnFailed(RawResult):
-    """The child never started at all."""
+        One meaning, because a caller deciding whether to report "the output
+        hit its limit" cannot act on "a descendant left the pipe open": the
+        remedies differ.
+        """
+        return isinstance(self.outcome, Capped)
 
-    kind: SpawnFailureKind
-    errno: int | None = None
-    message: str = ""
+    @property
+    def stopped(self) -> bool:
+        """WE stopped the child (the deadline, the cancel flag or the cap).
 
-    def __post_init__(self) -> None:
-        RawResult.__post_init__(self)
-        if not isinstance(self.kind, SpawnFailureKind):
-            raise ValueError("the spawn failure kind must be a SpawnFailureKind")
-        if self.errno is not None and (
-            not isinstance(self.errno, int) or isinstance(self.errno, bool)
-        ):
-            raise ValueError("the errno must be a number, or None")
-        if not isinstance(self.message, str):
-            raise ValueError("the message must be a string")
-        if self.stdout or self.stderr or self.left_running is not None:
-            raise ValueError("a spawn failure has no output and leaves nothing running")
+        A cap the child reached ON ITS OWN - it wrote more than the cap and
+        finished a moment later - stopped nothing, so the run is not stopped
+        even though the output is a prefix. The return code is what says
+        which of the two happened: no return code means we stopped it.
 
+        A child that REFUSED the signal is the third case, and the honest
+        one: the runner tried and the child is still running, so the run
+        stopped nothing - and the result says so in `left_running`.
+        """
+        if isinstance(self.outcome, TimedOut | Cancelled):
+            return self.left_running is None
+        if isinstance(self.outcome, Capped | CaptureFailed):
+            return self.returncode is None and self.left_running is None
+        return False
 
-#: The closed set of ways a supervised run can end.
-Outcome = Exited | TimedOut | Cancelled | Capped | CaptureFailed | IncompleteCapture | SpawnFailed
+    @property
+    def stdout_bytes(self) -> int:
+        """How many bytes of stdout were kept."""
+        return len(self.stdout)
+
+    @property
+    def stderr_bytes(self) -> int:
+        """How many bytes of stderr were kept."""
+        return len(self.stderr)

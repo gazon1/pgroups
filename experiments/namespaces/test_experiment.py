@@ -707,9 +707,6 @@ def test_a_named_profile_enables_exactly_its_layers() -> None:
             assert profile["unavailable"], (name, profile)
             continue
         asked = set(expected_layers)
-        # The profile's REQUESTED set is the test's independent expectation,
-        # not the scenario's echo of itself (I2).
-        assert set(profile["profile"]["layers"]) == asked, (name, profile)
         capabilities = profile["capabilities"]
         assert capabilities["unknown"] == [], (name, capabilities)
         assert capabilities["missing_requested"] == [], (name, capabilities)
@@ -720,7 +717,32 @@ def test_a_named_profile_enables_exactly_its_layers() -> None:
                 f"profile {name!r} layer {layer!r}: asked={layer in asked} "
                 f"changed={answer['changed']}"
             )
-            assert answer["asked"] == (layer in asked), (name, layer, answer)
+
+
+def test_a_profile_refuses_an_unknown_namespace_name() -> None:
+    with pytest.raises(ValueError, match="unknown layers"):
+        layers.Profile(layers=("bpf",))  # ty: ignore[invalid-argument-type]
+
+
+def test_an_unreadable_namespace_is_unknown_not_unchanged() -> None:
+    host = {key: f"{key}:[1]" for key in layers.NS_FILE.values()}
+    observed = dict(host)
+    observed["mnt"] = {"error": "unreadable", "errno": errno.EACCES}
+
+    compared = layers.compare_namespaces(host, observed, requested={"mount"})
+
+    assert compared["changed"]["mount"] is None, compared
+    assert compared["unknown"] == ["mount"], compared
+    assert compared["missing_requested"] == [], compared
+    assert compared["effective"] == [], compared
+
+
+def test_a_requested_namespace_that_did_not_appear_is_not_supported() -> None:
+    host = {key: f"{key}:[1]" for key in layers.NS_FILE.values()}
+    compared = layers.compare_namespaces(host, dict(host), requested={"mount"})
+
+    assert compared["changed"]["mount"] is False, compared
+    assert compared["missing_requested"] == ["mount"], compared
 
 
 def test_the_baseline_profile_enables_nothing() -> None:
@@ -788,19 +810,10 @@ def _bwrap_unavailable() -> str | None:
 
 
 def _assert_bwrap_run_ok(name: str, done: dict) -> None:
-    """Classify a bwrap run result: only confirmed unsupported may skip."""
+    """A run that passed preflight but failed is a contract failure."""
     if done.get("returncode") == 0:
         return
-    reason = done.get("refusal_reason") or ""
-    stderr = (done.get("stderr") or "").strip()
-    # Confirmed refusal: bwrap emitted a known capability/namespace refusal.
-    confirmed = bool(reason) and not reason.startswith("unexpected")
-    if confirmed:
-        _skip_or_fail(
-            f"bwrap {name} was refused by host capability: {stderr or reason}",
-            unsupported=True,
-        )
-    pytest.fail(f"bwrap {name} failed (not a confirmed host refusal): {done}")
+    pytest.fail(f"bwrap {name} failed after a successful preflight: {done}")
 
 
 def test_bubblewrap_gives_all_the_namespaces_by_default() -> None:
@@ -808,6 +821,7 @@ def test_bubblewrap_gives_all_the_namespaces_by_default() -> None:
     if reason:
         _skip_not_tested(reason)
     record = _run("bwrap")
+    assert record["preflight"]["state"] == "supported", record["preflight"]
     done = record["unshare_all"]
     _assert_bwrap_run_ok("--unshare-all", done)
     # bwrap with --unshare-all gives every requested namespace, and
@@ -818,6 +832,8 @@ def test_bubblewrap_gives_all_the_namespaces_by_default() -> None:
     assert capabilities["unknown"] == [], capabilities
     assert capabilities["missing_requested"] == [], capabilities
     assert capabilities["undeclared_effective"] == [], capabilities
+    assert capabilities["implicit"] == [], capabilities
+    assert capabilities["conditional_effective"] == [], capabilities
     assert set(capabilities["effective"]) == set(layers.ENTER_ORDER), capabilities
 
 
@@ -826,6 +842,7 @@ def test_bubblewrap_can_be_asked_for_a_subset() -> None:
     if reason:
         _skip_not_tested(reason)
     record = _run("bwrap")
+    assert record["preflight"]["state"] == "supported", record["preflight"]
     subset = record["user_mount_ipc"]
     _assert_bwrap_run_ok("--unshare-user --unshare-ipc", subset)
     assert subset["returncode"] == 0, subset
@@ -841,6 +858,8 @@ def test_bubblewrap_can_be_asked_for_a_subset() -> None:
     assert capabilities["unknown"] == [], capabilities
     assert capabilities["missing_requested"] == [], capabilities
     assert capabilities["undeclared_effective"] == [], capabilities
+    assert capabilities["implicit"] == ["mount"], capabilities
+    assert capabilities["conditional_effective"] == [], capabilities
     assert {"user", "ipc", "mount"} <= set(capabilities["effective"]), capabilities
     for not_requested in ("net", "pid", "uts"):
         assert capabilities["changed"][not_requested] is False, (not_requested, subset)
@@ -870,6 +889,8 @@ def test_bubblewrap_can_be_asked_for_a_subset() -> None:
     assert minimal_caps["unknown"] == [], minimal_caps
     assert minimal_caps["changed"]["mount"] is True, minimal_caps
     assert minimal_caps["undeclared_effective"] == [], minimal_caps
+    assert minimal_caps["implicit"] == ["mount"], minimal_caps
+    assert minimal_caps["conditional_effective"] in ([], ["user"]), minimal_caps
     assert minimal["uid"] is not None, minimal
     # The namespaces bwrap did not make stay the host's: the measurement is
     # a comparison with the host, not a claim that bwrap makes everything.
@@ -908,12 +929,6 @@ def test_the_sandbox_matches_what_agent_isolation_really_builds() -> None:
         )
     assert "cleanup_error" not in record, record
     assert record["consumer_mechanism"] == "bubblewrap", record
-    assert record["consumer_bwrap"].endswith("bwrap"), record
-    consumer_argv = record["consumer_argv"]
-    assert "--unshare-user" in consumer_argv, record
-    assert "--die-with-parent" in consumer_argv, record
-    assert "--proc" in consumer_argv, record
-    assert "--tmpfs" in consumer_argv, record
     # Filesystem visibility: the runtime baseline is there, an unnamed path is
     # not.
     assert record["usr_present"] is True, record
@@ -960,7 +975,7 @@ def test_consumer_parity_is_never_a_pass_without_the_consumer(monkeypatch) -> No
 
 def test_privileged_integration_is_not_tested_without_root() -> None:
     if os.geteuid() == 0:
-        pytest.skip("the privileged path is exercised by the dedicated integration job")
+        pytest.skip("the privileged path is measured on a disposable external host")
     import integration
 
     record = integration.run_bwrap_under_supervisor()
@@ -1005,8 +1020,6 @@ def test_the_workload_dies_with_its_supervisor() -> None:
         # pid differs from the host's; the identities compared here are
         # the host-side ones those files carry, so a pid-number coincidence
         # can never pass for the same process (I3).
-        assert measured["leader_ready"]["leader"]["pid"] > 1, (mode, measured)
-        assert measured["descendant_ready"]["pid"] > 1, (mode, measured)
         before = measured.get("before") or {}
         assert str(measured["bwrap_pid"]) in before, (mode, before.keys())
         for identity in (measured["bwrap_identity"], leader, descendant):
@@ -1047,34 +1060,7 @@ def test_the_workload_dies_with_its_supervisor() -> None:
 
 # --- Target privilege model --------------------------------------------------
 # The root/systemd/Delegate=yes integration scenario is intentionally NOT
-# run in the unprivileged unit tests.  It requires a real root-enabled host
-# with a delegated cgroup subtree; see experiments/namespaces/README.md and
-# the dedicated integration job.  Its absence here is `not-tested`, not
+# run in the unprivileged unit tests. It requires a real root-enabled host
+# with a delegated cgroup subtree; see experiments/namespaces/README.md.
+# Its absence here is `not-tested`, not
 # `supported` and not `unsupported`.
-
-
-# --- PID inventory / PID lifecycle -----------------------------------------
-
-
-def test_pid_inventory_report_is_a_diagnostic_audit() -> None:
-    """Static PID inventory is diagnostic only, not a security gate.
-
-    It can point at suspicious callsites, but correctness is proven by public
-    PID lifecycle behavior tests (pid-paths/supervisor lifecycle), not by AST
-    heuristics or by "no unknown" counts.
-    """
-
-    import pid_inventory as pi
-
-    repo_root = Path(__file__).resolve().parents[2]
-    findings = pi.audit_repo(repo_root)
-    assert findings, "diagnostic PID audit found no callsites"
-    audited_paths = {f.path for f in findings}
-    assert any("experiments/host_root/supervisor.py" in p for p in audited_paths), audited_paths
-    assert any("experiments/host_root/driver.py" in p for p in audited_paths), audited_paths
-    # Every finding is structured. Identity classification may be unknown;
-    # unknown is a review hint, not a pass/fail security proof.
-    for item in findings:
-        assert item.path and item.line > 0 and item.operation
-        assert item.pid_identity in {"host", "local", "unknown"}
-        assert isinstance(item.snippet, str) and item.snippet

@@ -423,7 +423,12 @@ def _setgroups_order() -> dict:
     """
 
     read_fd, write_fd = os.pipe()
-    pid = os.fork()
+    try:
+        pid = os.fork()
+    except OSError:
+        os.close(read_fd)
+        os.close(write_fd)
+        raise
     if pid == 0:  # pragma: no cover - the child never returns
         os.close(read_fd)
         answer: dict = {}
@@ -845,8 +850,10 @@ def _selinux_type(path: Path) -> str | None:
     """The SELinux type of a path, from `ls -Z`'s context, if SELinux is on."""
 
     try:
-        done = subprocess.run(["stat", "-c", "%C", str(path)], capture_output=True, text=True)
-    except OSError:
+        done = subprocess.run(
+            ["stat", "-c", "%C", str(path)], capture_output=True, text=True, timeout=10
+        )
+    except (OSError, subprocess.TimeoutExpired):
         return None
     context = done.stdout.strip()
     if not context or "?" in context:
@@ -868,6 +875,65 @@ def _recent_avc() -> list[str]:
     return []
 
 
+def _bwrap_runtime_binds() -> list[str]:
+    """The read-only system paths every bwrap probe needs to start a shell."""
+
+    argv: list[str] = []
+    for path in ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/etc/passwd"):
+        if Path(path).exists():
+            argv.extend(["--ro-bind", path, path])
+    return argv
+
+
+def _bwrap_preflight(bwrap: str) -> dict:
+    """Confirm that this bwrap can enter its sandbox and execute a payload."""
+
+    try:
+        version = subprocess.run([bwrap, "--version"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise LayerBroken(f"bubblewrap could not be executed: {exc}") from exc
+    if version.returncode != 0:
+        raise LayerBroken(f"bubblewrap --version failed: {version.stderr.strip()}")
+
+    scratch = Path(tempfile.mkdtemp(prefix="poc-bwrap-preflight-"))
+    ready = scratch / "ready"
+    command = [
+        bwrap,
+        "--die-with-parent",
+        "--unshare-user",
+        *_bwrap_runtime_binds(),
+        "--bind",
+        str(scratch),
+        "/probe",
+        "--",
+        "/bin/sh",
+        "-c",
+        "printf ok > /probe/ready",
+    ]
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, timeout=30)
+        if done.returncode != 0 and not ready.exists():
+            raise LayerUnavailable(f"bubblewrap could not start its sandbox: {done.stderr.strip()}")
+        if not ready.exists():
+            raise LayerBroken("bubblewrap exited without running the preflight payload")
+        if done.returncode != 0:
+            raise LayerBroken(f"bubblewrap failed after running its payload: {done.stderr.strip()}")
+        return {
+            "state": results_module.SUPPORTED,
+            "version": version.stdout.strip(),
+            "stdout": done.stdout,
+            "stderr": done.stderr,
+        }
+    except subprocess.TimeoutExpired as exc:
+        raise LayerBroken(f"bubblewrap preflight timed out after {exc.timeout}s") from exc
+    finally:
+        cleanup_error = linux.remove_tree(scratch)
+        if cleanup_error:
+            if sys.exc_info()[1] is None:
+                raise LayerBroken(cleanup_error)
+            print(cleanup_error, file=sys.stderr)
+
+
 def scenario_bwrap() -> dict:
     """The guarantees of Bubblewrap, beside the layers this experiment measures.
 
@@ -878,25 +944,11 @@ def scenario_bwrap() -> dict:
     host = layers.detect()
     if not host.bwrap:
         raise LayerNotTested("bwrap is not on this host")
-    result: dict = {"bwrap": host.bwrap}
+    result: dict = {"bwrap": host.bwrap, "preflight": _bwrap_preflight(host.bwrap)}
     # The default of bwrap: everything unshared.
     command = [
         host.bwrap,
-        "--ro-bind",
-        "/usr",
-        "/usr",
-        "--ro-bind",
-        "/lib64",
-        "/lib64",
-        "--ro-bind",
-        "/lib",
-        "/lib",
-        "--ro-bind",
-        "/etc/passwd",
-        "/etc/passwd",
-        "--symlink",
-        "usr/bin",
-        "/bin",
+        *_bwrap_runtime_binds(),
         "--proc",
         "/proc",
         "--dev",
@@ -925,9 +977,6 @@ def scenario_bwrap() -> dict:
             all_namespaces,
             requested=set(layers.ENTER_ORDER),
         ),
-        # The same classification as the subset: a refusal the host made is a
-        # skip, an unrelated failure is a failure.
-        "refusal_reason": _bwrap_refusal(done),
     }
     # A bwrap that asks for the user and the mount namespace only, and the
     # FILESYSTEM guarantees are measured in it beside the namespaces: the
@@ -937,21 +986,7 @@ def scenario_bwrap() -> dict:
     # measurement reads /proc/self/mountinfo INSIDE the sandbox.
     command = [
         host.bwrap,
-        "--ro-bind",
-        "/usr",
-        "/usr",
-        "--ro-bind",
-        "/lib64",
-        "/lib64",
-        "--ro-bind",
-        "/lib",
-        "/lib",
-        "--ro-bind",
-        "/etc/passwd",
-        "/etc/passwd",
-        "--symlink",
-        "usr/bin",
-        "/bin",
+        *_bwrap_runtime_binds(),
         "--proc",
         "/proc",
         "--dev",
@@ -988,10 +1023,6 @@ def scenario_bwrap() -> dict:
             implicit={"mount"},
         ),
         "refused": done.returncode != 0,
-        # A refusal is only read as one when bwrap SAID it refused: an
-        # unrelated failure - a missing file, a bad flag - also exits nonzero,
-        # and reading it as "the host refused the subset" would hide it.
-        "refusal_reason": _bwrap_refusal(done),
     }
     result["filesystem"] = _bwrap_filesystem(host) if done.returncode == 0 else {"measured": False}
     # What bwrap creates when it is asked for NO namespace: the backend's own
@@ -1002,15 +1033,7 @@ def scenario_bwrap() -> dict:
     # do, so the effective capabilities have to say what is really there.
     minimal = [
         host.bwrap,
-        "--ro-bind",
-        "/usr",
-        "/usr",
-        "--ro-bind",
-        "/lib64",
-        "/lib64",
-        "--ro-bind",
-        "/lib",
-        "/lib",
+        *_bwrap_runtime_binds(),
         "--proc",
         "/proc",
         "--",
@@ -1021,20 +1044,6 @@ def scenario_bwrap() -> dict:
     done = subprocess.run(minimal, capture_output=True, text=True, timeout=30)
     minimal_namespaces, minimal_uid = _parse_bwrap_namespaces(done.stdout)
 
-    # A refused run lists nothing, and "everything changed" would be a
-    # fiction of an empty listing: the comparison is only made when the run
-    # really produced one.  The inodes are compared by their BRACKETED part
-    # (`layers.inode`), because the host map holds `net:[4026531833]` and the
-    # listing holds `[4026531833]`.
-    changed = (
-        {
-            name: layers.inode(minimal_namespaces.get(name))
-            != layers.inode(host.namespaces.get(name))
-            for name in ("mnt", "user", "net", "pid", "ipc", "uts")
-        }
-        if minimal_namespaces
-        else {}
-    )
     result["no_namespace_asked"] = {
         "returncode": done.returncode,
         "uid": minimal_uid,
@@ -1042,15 +1051,13 @@ def scenario_bwrap() -> dict:
         "stderr": done.stderr.strip(),
         "namespaces": minimal_namespaces,
         "host_namespaces": host.namespaces,
-        # Which namespaces bwrap made although NONE was asked for.
-        "changed": changed,
         "capabilities": layers.compare_namespaces(
             host.namespaces,
             minimal_namespaces,
             requested=set(),
-            implicit={"mount", "user"},
+            implicit={"mount"},
+            conditional={"user"},
         ),
-        "refusal_reason": _bwrap_refusal(done),
     }
     return result
 
@@ -1410,29 +1417,6 @@ def _procs_with(token: str) -> dict:
             pid = int(entry)
             found[pid] = _proc_identity(pid)
     return found
-
-
-def _bwrap_refusal(done: subprocess.CompletedProcess) -> str:
-    """The reason bwrap gave for a nonzero exit, and whether it is a REFUSAL.
-
-    A namespace refusal names the namespace or the privilege ("setting up
-    uid/gid", "Can't create new user namespace", "not permitted"); anything
-    else is an execution failure and not a fact about the host.
-    """
-
-    if done.returncode == 0:
-        return ""
-    message = done.stderr.strip()
-    markers = (
-        "not permitted",
-        "Operation not permitted",
-        "Can't create new user namespace",
-        "Can't create new pid namespace",
-        "Can't create new network namespace",
-        "setting up uid/gid map",
-        "No permissions to create",
-    )
-    return message if any(marker in message for marker in markers) else f"unexpected: {message}"
 
 
 def _bwrap_filesystem(host: layers.Host) -> dict:

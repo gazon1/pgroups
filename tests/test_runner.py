@@ -288,7 +288,7 @@ def test_the_argv_boundaries_survive_verbatim() -> None:
     argument = "a b; rm -rf /"
     result = run(python("import sys; sys.stdout.write(sys.argv[1])", argument), group_policy())
     assert result.stdout == argument.encode()
-    assert isinstance(result, Exited)
+    assert result.outcome == Exited()
 
 
 def test_the_child_runs_in_the_working_directory_it_was_given(tmp_path: Path) -> None:
@@ -403,7 +403,7 @@ def test_an_inherited_stream_is_not_captured(capfd: pytest.CaptureFixture[str]) 
     )
     assert result.stdout == b""
     assert result.stderr == b""
-    assert isinstance(result, Exited)
+    assert result.outcome == Exited()
     assert "to the terminal" in capfd.readouterr().out
 
 
@@ -427,8 +427,8 @@ def test_the_same_command_runs_under_different_policies() -> None:
         spec,
         ProcessPolicy(strategy=DirectChildOnly(), timeout=5.0, streams=StreamMode.CAPTURED),
     )
-    assert isinstance(grouped, Exited) and grouped.stdout == b"reuse"
-    assert isinstance(direct, Exited) and direct.stdout == b"reuse"
+    assert grouped.outcome == Exited() and grouped.stdout == b"reuse"
+    assert direct.outcome == Exited() and direct.stdout == b"reuse"
 
 
 # --- run_command convenience API ---
@@ -452,7 +452,7 @@ def _run(code: str, *args: str, **kwargs: Any) -> RawResult:
 def test_run_command_runs_a_literal_argv() -> None:
     argument = "a b; rm -rf / $(id) 'quoted' \"double\""
     result = _run("import sys; sys.stdout.write(sys.argv[1])", argument)
-    assert isinstance(result, Exited)
+    assert result.outcome == Exited()
     assert result.stdout == argument.encode()
 
 
@@ -463,7 +463,7 @@ def test_run_command_accepts_any_ordered_iterable() -> None:
         strategy=OwnedProcessGroup(drain_grace=0.5),
         timeout=5.0,
     )
-    assert isinstance(result, Exited)
+    assert result.outcome == Exited()
     assert result.stdout == b"sentinel"
 
 
@@ -601,7 +601,7 @@ def test_run_command_inherited_streams_are_not_captured(
     result = _run("print('to terminal')", streams=StreamMode.INHERITED)
     assert result.stdout == b""
     assert result.stderr == b""
-    assert isinstance(result, Exited)
+    assert result.outcome == Exited()
     assert "to terminal" in capfd.readouterr().out
 
 
@@ -723,7 +723,7 @@ def test_run_command_with_no_deadline_waits_for_the_child() -> None:
         timeout=None,
     )
     elapsed = time.monotonic() - began
-    assert isinstance(result, Exited)
+    assert result.outcome == Exited()
     assert result.returncode == 0
     assert result.stdout == b"late"
     assert elapsed >= 0.5, elapsed
@@ -805,7 +805,7 @@ def test_both_streams_under_pressure_come_back_whole() -> None:
     result = run(python(code), group_policy())
     assert result.stdout_bytes == 200000
     assert result.stderr_bytes == 200000
-    assert isinstance(result, Exited)
+    assert result.outcome == Exited()
 
 
 def test_both_streams_under_pressure_at_the_same_time_come_back_whole() -> None:
@@ -833,7 +833,7 @@ def test_both_streams_under_pressure_at_the_same_time_come_back_whole() -> None:
         "second.join()\n"
     )
     result = run(python(code), group_policy(timeout=10.0))
-    assert isinstance(result, Exited)
+    assert result.outcome == Exited()
     assert result.stdout_bytes == 256 * 4096
     assert result.stderr_bytes == 256 * 4096
 
@@ -871,12 +871,12 @@ def test_an_uncapped_capture_keeps_everything() -> None:
     code = "import sys; sys.stdout.buffer.write(b'x' * 100000)"
     result = run(python(code), group_policy())
     assert result.stdout_bytes == 100000
-    assert isinstance(result, Exited)
+    assert result.outcome == Exited()
 
 
 def test_a_non_zero_exit_is_reported_as_the_exit_it_is() -> None:
     result = run(python("import sys; sys.exit(3)"), group_policy())
-    assert isinstance(result, Exited)
+    assert result.outcome == Exited()
     assert result.returncode == 3
     assert result.complete is True
 
@@ -1207,7 +1207,7 @@ def test_a_descendant_that_holds_the_stdin_pipe_does_not_hang_the_run() -> None:
 
 def test_a_child_that_exits_without_reading_the_payload_does_not_hang_the_run() -> None:
     result = run(python("pass"), group_policy(), stdin=b"x" * 2_000_000)
-    assert isinstance(result, Exited)
+    assert result.outcome == Exited()
 
 
 class _WriteEnd:
@@ -2326,7 +2326,7 @@ def test_a_run_after_a_broken_one_still_answers() -> None:
     assert broken.returncode == 3
     for _ in range(3):
         result = run(python(BOTH), group_policy())
-        assert isinstance(result, Exited)
+        assert result.outcome == Exited()
         assert result.stdout == b"out"
 
 

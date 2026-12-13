@@ -172,8 +172,12 @@ def _start_inherited_socket() -> tuple[
     """A host-connected TCP socket that stays open in the parent across launch."""
 
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    listener.bind(("127.0.0.1", 0))
-    listener.listen(1)
+    try:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+    except OSError:
+        listener.close()
+        raise
     port = listener.getsockname()[1]
     stop = threading.Event()
 
@@ -190,8 +194,15 @@ def _start_inherited_socket() -> tuple[
     t = threading.Thread(target=accept_one, daemon=True)
     t.start()
     client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    client.connect(("127.0.0.1", port))
-    inode = os.readlink(f"/proc/self/fd/{client.fileno()}")
+    try:
+        client.connect(("127.0.0.1", port))
+        inode = os.readlink(f"/proc/self/fd/{client.fileno()}")
+    except OSError:
+        client.close()
+        stop.set()
+        listener.close()
+        t.join(timeout=1)
+        raise
     # Clear CLOEXEC so the test measures explicit FD hygiene, not CLOEXEC.
     os.set_inheritable(client.fileno(), True)
     return listener, client, port, inode, t, stop
@@ -263,7 +274,7 @@ def _effective_caps(
         host_ns,
         workload_ns,
         requested=set(requested),
-        implicit={"mount", "user"},
+        implicit={"mount"},
     )
 
 
@@ -335,7 +346,7 @@ def run_bwrap_under_supervisor() -> dict[str, Any]:
         "model": "host_root_supervisor_plus_bwrap",
         "required": _required(),
         "requested_backend": "bubblewrap",
-        "requested_namespaces": ["pid", "ipc", "uts", "mnt", "user"],
+        "requested_namespaces": ["pid", "ipc", "uts", "mount", "user"],
         "measured": False,
         "inherited_socket_fd": inherited_fd,
         "inherited_socket_inode": inherited_socket_inode,
