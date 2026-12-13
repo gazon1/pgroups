@@ -47,15 +47,16 @@ class _Scratch:
     """The temporary files of one scenario, and their removal.
 
     Everything a scenario writes goes into a directory of its own, and the
-    directory goes away when the scenario is over: a run that leaves its
-    scratch behind is a run that fills the disk of the host.  The scratch
-    is NOT sticky, so that a workload of another uid could write it - a
-    future layer may need that, and a sticky directory refuses it whatever
-    the mode says.
+    directory goes away when the scenario is over. The base dir can be set by
+    the test harness (POC_NS_SCRATCH_BASE) so a timed-out scenario's leftovers
+    can be removed by the owner of the subprocess.
     """
 
     def __init__(self) -> None:
-        self.directory = Path(tempfile.mkdtemp(prefix="poc-ns-"))
+        base = os.environ.get("POC_NS_SCRATCH_BASE")
+        if base:
+            Path(base).mkdir(parents=True, exist_ok=True)
+        self.directory = Path(tempfile.mkdtemp(prefix="poc-ns-", dir=base))
         try:
             self.directory.chmod(0o755)
         except OSError:
@@ -66,9 +67,13 @@ class _Scratch:
         return self.directory / f"report-{name}.json"
 
     def close(self) -> str:
+        if not self.directory.exists():
+            return ""
         try:
             shutil.rmtree(self.directory)
         except OSError as exc:
+            if not self.directory.exists():
+                return ""
             return f"the scratch {self.directory} was not removed: {exc}"
         return ""
 
@@ -588,14 +593,25 @@ def _join(profile: Profile, net_fd: int | None) -> dict:
 def scenario_ipc() -> dict:
     """The IPC namespace: a System V segment is local to it."""
 
-    host_before = layers.sysvipc("shm")
     profile = _profile("ipc")
     record = _run(profile, {"shm": True})
-    host_after = layers.sysvipc("shm")
     result = _profile_record(profile, record)
-    result["shm"] = record["setup"].get("shm")
-    result["host_sysvipc_before"] = host_before
-    result["host_sysvipc_after"] = host_after
+    shm = record["setup"].get("shm") or {}
+    result["shm"] = shm
+    # Verify by the unique segment id, not by global IPC snapshots: another
+    # process may create/delete unrelated segments concurrently.
+    host_after = layers.sysvipc("shm")
+    host_ids = []
+    for line in host_after:
+        parts = line.split()
+        if len(parts) >= 2:
+            try:
+                host_ids.append(int(parts[1]))
+            except ValueError:
+                continue
+    result["host_sysvipc_after_ids"] = host_ids
+    result["segment_id"] = shm.get("id")
+    result["segment_visible_on_host"] = shm.get("id") in host_ids if isinstance(shm.get("id"), int) else None
     return result
 
 
@@ -603,9 +619,16 @@ def scenario_uts() -> dict:
     """The UTS namespace: the hostname is local to it."""
 
     profile = _profile("uts")
-    record = _run(profile, {"hostname": "poc-uts"})
+    name = f"poc-uts-{os.getpid()}-{time.monotonic_ns() & 0xfffffff:x}"[:63]
+    host_before = __import__("socket").gethostname()
+    record = _run(profile, {"hostname": name})
     result = _profile_record(profile, record)
-    result["hostname"] = record["setup"].get("hostname")
+    hostname = record["setup"].get("hostname") or {}
+    result["hostname"] = hostname
+    result["host_hostname_before"] = host_before
+    # Host hostname is read after the run; it must not have changed.
+    result["host_hostname_after"] = __import__("socket").gethostname()
+    result["expected_hostname"] = name
     result["report"] = record
     return result
 
@@ -927,50 +950,121 @@ def scenario_bwrap() -> dict:
 
 
 _SUPERVISOR = r"""
-import json, os, subprocess, sys, time
-token, record, mode = sys.argv[1], sys.argv[2], sys.argv[3]
+import json, os, signal, subprocess, sys, time
+token, record, ready_dir, mode = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+
+def write_json(path, obj):
+    tmp = path + '.tmp'
+    with open(tmp, 'w') as f:
+        json.dump(obj, f)
+    os.replace(tmp, path)
+
+def proc_identity(pid):
+    try:
+        with open(f'/proc/{pid}/stat') as f:
+            stat = f.read().rsplit(')', 1)[1].split()
+        with open(f'/proc/{pid}/comm') as f:
+            comm = f.read().strip()
+        with open(f'/proc/{pid}/cmdline', 'rb') as f:
+            cmdline = f.read().replace(b'\x00', b' ').decode(errors='replace')
+        starttime = stat[19]
+        return {'pid': pid, 'starttime': starttime, 'comm': comm, 'cmdline': cmdline}
+    except OSError as exc:
+        return {'pid': pid, 'missing': str(exc)}
+
 def procs_with(t):
     found = {}
     for entry in os.listdir('/proc'):
         if not entry.isdigit():
             continue
         try:
-            cmdline = open(f'/proc/{entry}/cmdline', 'rb').read().replace(b'\x00', b' ')
+            with open(f'/proc/{entry}/cmdline', 'rb') as f:
+                cmdline = f.read().replace(b'\x00', b' ')
         except OSError:
             continue
         if t.encode() in cmdline:
-            try:
-                found[int(entry)] = open(f'/proc/{entry}/comm').read().strip()
-            except OSError:
-                found[int(entry)] = '?'
+            pid = int(entry)
+            found[str(pid)] = proc_identity(pid)
     return found
-workload = "import os, time\nd = os.fork()\ntime.sleep(60)\n"
-argv = [BWRAP, '--ro-bind', '/usr', '/usr', '--ro-bind', '/lib64', '/lib64',
-        '--ro-bind', '/lib', '/lib', '--proc', '/proc', '--dev', '/dev']
+
+workload = r'''
+import json, os, signal, sys
+ready_dir = sys.argv[2]
+
+def write_json(path, obj):
+    tmp = path + '.tmp'
+    with open(tmp, 'w') as f:
+        json.dump(obj, f)
+    os.replace(tmp, path)
+
+def ident(pid=None):
+    pid = os.getpid() if pid is None else pid
+    with open(f'/proc/{pid}/stat') as f:
+        stat = f.read().rsplit(')', 1)[1].split()
+    return {'pid': pid, 'starttime': stat[19], 'ppid': int(stat[1]), 'sid': int(stat[3])}
+
+child = os.fork()
+if child == 0:
+    write_json(os.path.join(ready_dir, 'descendant.ready'), ident())
+    signal.pause()
+else:
+    write_json(os.path.join(ready_dir, 'leader.ready'), {'leader': ident(), 'descendant_pid': child})
+    signal.pause()
+'''
+
+argv = [BWRAP, '--die-with-parent',
+        '--ro-bind', '/usr', '/usr',
+        '--ro-bind', '/lib64', '/lib64',
+        '--ro-bind', '/lib', '/lib',
+        '--proc', '/proc', '--dev', '/dev',
+        '--bind', ready_dir, '/scratch']
 if mode == 'pid':
     argv += ['--unshare-pid']
-argv += ['--die-with-parent', '--', PYTHON, '-c', f"{workload}\n# {token}"]
+argv += ['--', PYTHON, '-I', '-c', workload, token, '/scratch']
 child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL)
-time.sleep(1.2)
-open(record, 'w').write(json.dumps({
-    'supervisor': os.getpid(), 'bwrap': child.pid, 'token': token,
-    'bwrap_alive_before': child.poll() is None, 'before': procs_with(token)}))
+                        stderr=subprocess.DEVNULL, start_new_session=False)
+
+deadline = time.monotonic() + 10
+leader_path = os.path.join(ready_dir, 'leader.ready')
+desc_path = os.path.join(ready_dir, 'descendant.ready')
+while time.monotonic() < deadline:
+    if os.path.exists(leader_path) and os.path.exists(desc_path):
+        break
+    if child.poll() is not None:
+        break
+    time.sleep(0.05)
+
+result = {
+    'supervisor': proc_identity(os.getpid()),
+    'bwrap_pid': child.pid,
+    'bwrap_identity': proc_identity(child.pid),
+    'token': token,
+    'mode': mode,
+    'bwrap_alive_before': child.poll() is None,
+}
+try:
+    with open(leader_path) as f:
+        result['leader_ready'] = json.load(f)
+except Exception as exc:
+    result['leader_ready_error'] = str(exc)
+try:
+    with open(desc_path) as f:
+        result['descendant_ready'] = json.load(f)
+except Exception as exc:
+    result['descendant_ready_error'] = str(exc)
+result['before'] = procs_with(token)
+write_json(record, result)
 os.kill(os.getpid(), 9)
 """
-
 
 def scenario_supervisor_death() -> dict:
     """The chain supervisor -> bwrap(--die-with-parent) -> workload -> descendant.
 
     The SUPERVISOR is the process killed, not bwrap: a supervisor that dies
     without a chance to clean up cannot signal anything, and what is left is
-    the kernel's own `--die-with-parent` - bwrap dies with the supervisor,
-    and the workload dies with bwrap.  Both are measured, with and without a
-    PID namespace, because they are different mechanisms: the PID namespace
-    makes bwrap the init of the namespace, and an init that dies takes its
-    namespace's processes with it (SIGKILL to all), which a reparented
-    descendant outside it does not share.
+    the kernel's own `--die-with-parent`. The scenario uses explicit readiness
+    files from the workload leader and descendant before recording state and
+    killing the supervisor. Process identity is (pid,starttime), not pid/name.
     """
 
     host = layers.detect()
@@ -997,46 +1091,122 @@ def _sandbox_python() -> str:
     raise LayerUnavailable("no Python interpreter is visible inside the sandbox (/usr/bin)")
 
 
+def _proc_identity(pid: int) -> dict:
+    identity: dict[str, object] = {"pid": pid}
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        identity["starttime"] = stat[19]
+        identity["ppid"] = int(stat[1])
+        identity["sid"] = int(stat[3])
+        identity["comm"] = Path(f"/proc/{pid}/comm").read_text().strip()
+    except OSError as exc:
+        identity["missing"] = str(exc)
+    return identity
+
+
+def _alive(identity: dict | None) -> bool:
+    if not identity or "pid" not in identity or "starttime" not in identity:
+        return False
+    pid = int(identity["pid"])
+    current = _proc_identity(pid)
+    return current.get("starttime") == identity.get("starttime") and "missing" not in current
+
+
+def _wait_gone(identity: dict | None, *, deadline_seconds: float) -> dict:
+    deadline = time.monotonic() + deadline_seconds
+    samples = 0
+    while time.monotonic() < deadline:
+        samples += 1
+        if not _alive(identity):
+            return {"gone": True, "samples": samples}
+        time.sleep(0.05)
+    return {"gone": False, "samples": samples, "last": _proc_identity(int(identity["pid"])) if identity else None}
+
+
 def _supervisor_death_once(host: layers.Host, mode: str) -> dict:
     scratch = _Scratch()
     record_path = scratch.directory / "record.json"
+    ready_dir = scratch.directory / "ready"
+    ready_dir.mkdir()
     token = f"poc-dwd-{os.getpid()}-{time.monotonic_ns()}"
     program = _SUPERVISOR.replace("BWRAP", repr(host.bwrap)).replace(
         "PYTHON", repr(_sandbox_python())
     )
+    supervisor = None
     try:
         supervisor = subprocess.Popen(
-            [sys.executable, "-I", "-c", program, token, str(record_path), mode]
+            [sys.executable, "-I", "-c", program, token, str(record_path), str(ready_dir), mode],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
         )
         exit_status = supervisor.wait(timeout=15)
+        stdout, stderr = supervisor.communicate(timeout=5)
         deadline = time.monotonic() + 5
         while not record_path.exists() and time.monotonic() < deadline:
-            time.sleep(0.02)
+            time.sleep(0.05)
         if not record_path.exists():
-            return {"supervisor_exit": exit_status, "error": "the supervisor left no record"}
+            return {
+                "supervisor_exit": exit_status,
+                "error": "the supervisor left no record",
+                "stdout": stdout,
+                "stderr": stderr,
+            }
         record = json.loads(record_path.read_text())
         record["supervisor_exit"] = exit_status
-        # The supervisor was SIGKILLed: its exit is a death by signal 9.
         record["supervisor_killed"] = exit_status == -9
-        # Wait for the chain to unwind, then look for survivors by the token.
-        deadline = time.monotonic() + 5
-        while _procs_with(token) and time.monotonic() < deadline:
-            time.sleep(0.02)
-        record["after"] = _procs_with(token)
+        record["supervisor_stdout"] = stdout
+        record["supervisor_stderr"] = stderr
+
+        bwrap_identity = record.get("bwrap_identity") or {"pid": record.get("bwrap_pid")}
+        leader_ready = (record.get("leader_ready") or {}).get("leader")
+        descendant_ready = record.get("descendant_ready")
+
+        # The contract under test: --die-with-parent terminates bwrap after the
+        # supervisor is killed. Poll with a monotonic deadline (no snapshots).
+        record["bwrap_gone"] = _wait_gone(bwrap_identity, deadline_seconds=5)
+        # Workload leader is inside bwrap; once bwrap is dead, leader must be gone.
+        record["leader_gone"] = _wait_gone(leader_ready, deadline_seconds=5)
+        # Descendant fate is mechanism-specific and observed, not assumed.
+        record["descendant_gone"] = _wait_gone(descendant_ready, deadline_seconds=5)
+
+        # Survivors by token are diagnostic; identities make them attributable.
+        survivors = _procs_with(token)
+        record["after"] = survivors
+        record["survivor_identities"] = {str(pid): _proc_identity(pid) for pid in survivors}
         return record
     finally:
-        # Anything the chain left behind is killed by the token, so a failed
-        # measurement does not leak a sleeping process into the host.
-        for pid in _procs_with(token):
-            with contextlib.suppress(OSError):
+        # Bounded cleanup: kill the supervisor session if it still exists, then
+        # kill any remaining token-matched processes by their observed pids.
+        if supervisor is not None and supervisor.poll() is None:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(supervisor.pid, 9)
+            with contextlib.suppress(Exception):
+                supervisor.communicate(timeout=5)
+        leaked = _procs_with(token)
+        for pid in list(leaked):
+            with contextlib.suppress(ProcessLookupError):
                 os.kill(pid, 9)
+        if leaked:
+            deadline = time.monotonic() + 5
+            while _procs_with(token) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            leaked_after = _procs_with(token)
+            scratch_cleanup = scratch.close()
+            if leaked_after:
+                raise AssertionError(
+                    f"supervisor-death scenario leaked processes: {leaked_after}; "
+                    f"scratch_cleanup={scratch_cleanup!r}"
+                )
         scratch_cleanup = scratch.close()
-        if scratch_cleanup:
-            print(scratch_cleanup, file=sys.stderr)
+        if scratch_cleanup and scratch.directory.exists():
+            raise AssertionError(scratch_cleanup)
 
 
 def _procs_with(token: str) -> dict:
-    """The processes whose argv carries the token, by pid - read from /proc."""
+    """Processes whose argv carries the token, by pid, with stable identity."""
 
     found: dict = {}
     for entry in os.listdir("/proc"):
@@ -1047,13 +1217,9 @@ def _procs_with(token: str) -> dict:
         except OSError:
             continue
         if token.encode() in cmdline:
-            try:
-                comm = Path(f"/proc/{entry}/comm").read_text().strip()
-            except OSError:
-                comm = "?"
-            found[int(entry)] = comm
+            pid = int(entry)
+            found[pid] = _proc_identity(pid)
     return found
-
 
 def _bwrap_refusal(done: subprocess.CompletedProcess) -> str:
     """The reason bwrap gave for a nonzero exit, and whether it is a REFUSAL.

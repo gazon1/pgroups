@@ -249,7 +249,16 @@ def _setup_shm() -> dict:
         identifier = layers.shmget()
     except OSError as exc:
         return {"ok": False, "errno": exc.errno, "error": exc.strerror}
-    return {"ok": True, "id": identifier, "sysvipc": layers.sysvipc("shm")}
+    lines = layers.sysvipc("shm")
+    ids = []
+    for line in lines:
+        parts = line.split()
+        if len(parts) >= 2:
+            try:
+                ids.append(int(parts[1]))
+            except ValueError:
+                continue
+    return {"ok": True, "id": identifier, "sysvipc": lines, "ids": ids}
 
 
 def _setup_inherited_connection(fd: int, address: list) -> dict:
