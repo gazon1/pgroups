@@ -10,7 +10,8 @@ The public API is these things:
 - `CommandSpec` - what to run (argv, cwd, environment, passed descriptors);
 - `ProcessPolicy` - how to supervise it (deadline, streams, byte caps, the
   termination strategy);
-- `run` - the one entry point that starts the child and owns its lifecycle;
+- `run_command` - the convenience entry point that builds both and delegates;
+- `run` - the core entry point that starts the child and owns its lifecycle;
 - `RawResult` - what the run produced, in bytes, with one typed outcome;
 - `stop_left_running` - how a caller ends a child that refused the signal
   and was handed back;
@@ -38,7 +39,7 @@ from .result import (
     SpawnFailureKind,
     TimedOut,
 )
-from .runner import left_running_of, run, stop_left_running
+from .runner import left_running_of, run, run_command, stop_left_running
 from .supervision import (
     Cancellation,
     DirectChildOnly,
@@ -70,5 +71,6 @@ __all__ = [
     "capabilities",
     "left_running_of",
     "run",
+    "run_command",
     "stop_left_running",
 ]

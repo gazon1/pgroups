@@ -121,6 +121,15 @@ def test_the_collections_the_value_holds_are_tuples() -> None:
     assert spec.argv == ("rg", "--files")
 
 
+def test_the_arguments_are_copied_on_the_way_in() -> None:
+    """A caller that keeps its list cannot change the command afterwards."""
+    args = ["--files"]
+    spec = CommandSpec("rg", args)
+    args.append("--hidden")
+    args[0] = "--other"
+    assert spec.args == ("--files",)
+
+
 def test_an_inherited_environment_is_not_an_empty_one() -> None:
     """`None` inherits, `{}` is empty on purpose. They are different commands."""
     inherited = CommandSpec("env")

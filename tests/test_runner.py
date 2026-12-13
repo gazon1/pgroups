@@ -39,7 +39,7 @@ from process_kit.result import (
     SpawnFailureKind,
     TimedOut,
 )
-from process_kit.runner import left_running_of, run, stop_left_running
+from process_kit.runner import left_running_of, run, run_command, stop_left_running
 from process_kit.supervision import DirectChildOnly, OwnedProcessGroup, ProcessPolicy, StreamMode
 
 pytestmark = pytest.mark.os
@@ -405,6 +405,383 @@ def test_an_inherited_stream_is_not_captured(capfd: pytest.CaptureFixture[str]) 
     assert result.stderr == b""
     assert result.outcome == Exited()
     assert "to the terminal" in capfd.readouterr().out
+
+
+def test_the_same_command_runs_under_different_policies() -> None:
+    """A command is a VALUE: it may be run again, under another policy.
+
+    The command says WHAT to run, and the policy says how it is
+    supervised. The same command may be run under two of them, and it
+    answers the same both times.
+    """
+    spec = CommandSpec(PYTHON, ("-c", "import sys; sys.stdout.write('reuse')"))
+    grouped = run(
+        spec,
+        ProcessPolicy(
+            strategy=OwnedProcessGroup(drain_grace=0.5),
+            timeout=5.0,
+            streams=StreamMode.CAPTURED,
+        ),
+    )
+    direct = run(
+        spec,
+        ProcessPolicy(strategy=DirectChildOnly(), timeout=5.0, streams=StreamMode.CAPTURED),
+    )
+    assert grouped.outcome == Exited() and grouped.stdout == b"reuse"
+    assert direct.outcome == Exited() and direct.stdout == b"reuse"
+
+
+# --- run_command convenience API ---
+#
+# These tests pin only what is NEW about the convenience entry point: that
+# argv/kwargs are translated into the same CommandSpec/ProcessPolicy/run()
+# semantics a caller gets from the core API directly. The supervision
+# machinery itself (deadlines, caps under pressure, capture failure,
+# LeftRunning, held pipes) is proven once, through run(), further down this
+# file and in the other test modules - it is not re-proven here through a
+# second entry point.
+
+
+def _run(code: str, *args: str, **kwargs: Any) -> RawResult:
+    """`run_command` over this interpreter, with a short drain grace."""
+    kwargs.setdefault("strategy", OwnedProcessGroup(drain_grace=0.5))
+    kwargs.setdefault("timeout", 5.0)
+    return run_command([PYTHON, "-c", code, *args], **kwargs)
+
+
+def test_run_command_runs_a_literal_argv() -> None:
+    argument = "a b; rm -rf / $(id) 'quoted' \"double\""
+    result = _run("import sys; sys.stdout.write(sys.argv[1])", argument)
+    assert result.outcome == Exited()
+    assert result.stdout == argument.encode()
+
+
+def test_run_command_accepts_any_ordered_iterable() -> None:
+    """`argv` is an ordered iterable, not only a sequence: a generator works."""
+    result = run_command(
+        (item for item in [PYTHON, "-c", "import sys; sys.stdout.write(sys.argv[1])", "sentinel"]),
+        strategy=OwnedProcessGroup(drain_grace=0.5),
+        timeout=5.0,
+    )
+    assert result.outcome == Exited()
+    assert result.stdout == b"sentinel"
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        ("echo hi", "ordered iterable of strings"),
+        (b"echo hi", "ordered iterable of strings"),
+        ({"echo", "hi"}, "ordered iterable of strings"),
+        ({"echo": "hi"}, "ordered iterable of strings"),
+        ([], "must not be empty"),
+        ([PYTHON, 1], "not a string"),
+        ([""], "non-empty string"),
+    ],
+)
+def test_run_command_rejects_invalid_argv(argv: Any, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        run_command(argv, strategy=OwnedProcessGroup(drain_grace=0.5), timeout=1.0)
+
+
+def test_run_command_requires_an_explicit_strategy_and_timeout() -> None:
+    # The termination boundary is never chosen silently, and a deadline is
+    # never invented: both are required keyword arguments.
+    with pytest.raises(TypeError):
+        run_command([PYTHON, "-c", "pass"], timeout=1.0)  # ty: ignore[missing-argument]
+    with pytest.raises(TypeError):
+        run_command(
+            [PYTHON, "-c", "pass"],
+            strategy=OwnedProcessGroup(drain_grace=0.5),
+        )  # ty: ignore[missing-argument]
+    with pytest.raises(ValueError, match="not a termination strategy"):
+        run_command(
+            [PYTHON, "-c", "pass"],
+            strategy="group",  # ty: ignore[invalid-argument-type]
+            timeout=1.0,
+        )
+
+
+@pytest.mark.parametrize(("env", "expected"), [(None, b"present"), ({}, b"<none>")])
+def test_run_command_env_none_inherits_and_empty_means_empty(
+    monkeypatch: pytest.MonkeyPatch, env: Any, expected: bytes
+) -> None:
+    """`env=None` inherits the caller's environment; `env={}` is empty.
+
+    The marker is set through `monkeypatch`, so the caller's environment is
+    restored by the fixture whatever the ambient CI environment held, and
+    the run is checked not to mutate it.
+    """
+    marker = "PGROUPS_CONVENIENCE_ENV"
+    monkeypatch.setenv(marker, "present")
+    before = dict(os.environ)
+    result = _run(
+        "import os; print(os.environ.get('PGROUPS_CONVENIENCE_ENV','<none>'))",
+        env=env,
+    )
+    assert result.stdout.strip() == expected
+    assert dict(os.environ) == before
+
+
+def test_run_command_env_explicit_mapping_is_the_childs_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("MARKER", raising=False)
+    result = _run(
+        "import os; print(os.environ.get('MARKER','<none>'))",
+        env={"MARKER": "yes"},
+    )
+    assert result.stdout.strip() == b"yes"
+    assert "MARKER" not in os.environ
+
+
+def test_run_command_stdin_payload_and_devnull() -> None:
+    payload = _run(
+        "import sys; sys.stdout.write(sys.stdin.buffer.read().decode())",
+        stdin=b"the payload",
+    )
+    assert payload.stdout == b"the payload"
+
+    devnull = _run("import sys; sys.stdout.write(repr(sys.stdin.read()))")
+    assert devnull.stdout == b"''"
+
+    with pytest.raises(ValueError, match="one stdin"):
+        _run("pass", stdin=b"x", inherit_stdin=True, timeout=1.0)
+
+
+def test_run_command_inherited_stdin_reaches_the_child_from_a_harness() -> None:
+    """Inherited stdin is proven in a CHILD process, not by rewiring FD 0 here.
+
+    Replacing this test process's own stdin would change global state for
+    every other test; spawning a harness whose stdin is a known file and
+    letting IT call `run_command(inherit_stdin=True)` proves the same
+    public behaviour - the child receives the caller's stdin - in
+    isolation.
+    """
+    harness = (
+        "import sys; "
+        "from process_kit import OwnedProcessGroup, run_command; "
+        "result = run_command("
+        "[sys.executable, '-c', 'import sys; sys.stdout.write(sys.stdin.read())'], "
+        "strategy=OwnedProcessGroup(drain_grace=0.5), timeout=5.0, inherit_stdin=True); "
+        "sys.stdout.write(result.stdout.decode())"
+    )
+    completed = subprocess.run(
+        [PYTHON, "-c", harness],
+        input=b"the caller's stdin",
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout == b"the caller's stdin"
+
+
+@pytest.mark.parametrize(
+    ("streams", "stdout", "stderr"),
+    [
+        (StreamMode.CAPTURED, b"out", b"err"),
+        (StreamMode.MERGED, b"outerr", b""),
+    ],
+)
+def test_run_command_captured_and_merged_streams(
+    streams: StreamMode, stdout: bytes, stderr: bytes
+) -> None:
+    result = _run(
+        "import sys; sys.stdout.write('out'); sys.stdout.flush(); sys.stderr.write('err')",
+        streams=streams,
+    )
+    assert result.stdout == stdout
+    assert result.stderr == stderr
+
+
+def test_run_command_inherited_streams_are_not_captured(
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    result = _run("print('to terminal')", streams=StreamMode.INHERITED)
+    assert result.stdout == b""
+    assert result.stderr == b""
+    assert result.outcome == Exited()
+    assert "to terminal" in capfd.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("stream", "kwargs", "expected_bytes"),
+    [
+        ("stdout", {"stdout_cap": 1024}, 1024),
+        ("stderr", {"stderr_cap": 1024}, 1024),
+        ("stdout", {"output_limit": 1024}, 1024),
+        ("stderr", {"output_limit": 1024}, 1024),
+        ("stdout", {"stdout_cap": 1024, "stderr_cap": 64}, 1024),
+        ("stderr", {"stderr_cap": 1024, "stdout_cap": 64}, 1024),
+    ],
+)
+def test_run_command_per_stream_caps_and_output_limit_shorthand(
+    stream: str, kwargs: dict[str, Any], expected_bytes: int
+) -> None:
+    """A cap bites the stream it was given, and only that stream.
+
+    The child writes only to the stream under test, so the cap that must
+    bite is unambiguous, and the other stream - that nobody wrote to -
+    stays empty. Where BOTH caps are given, the cap of the silent
+    stream did not shorten the stream that was written, and the two
+    caps were not swapped either, for then the written stream would
+    have come back whole. Simultaneous-load behaviour is proven through
+    `run()` in `test_both_streams_under_pressure_at_the_same_time_*`.
+    """
+    code = f"import sys; sys.{stream}.buffer.write(b'x' * 100000)"
+    result = _run(code, timeout=10.0, **kwargs)
+    assert isinstance(result.outcome, Capped)
+    assert getattr(result, f"{stream}_bytes") == expected_bytes
+    other = "stderr" if stream == "stdout" else "stdout"
+    assert getattr(result, f"{other}_bytes") == 0
+
+
+def test_run_command_output_limit_caps_the_merged_stream() -> None:
+    result = _run(
+        "import sys; sys.stdout.buffer.write(b'x' * 100000)",
+        timeout=10.0,
+        streams=StreamMode.MERGED,
+        output_limit=1024,
+    )
+    assert isinstance(result.outcome, Capped)
+    assert result.stdout_bytes == 1024
+    assert result.stderr == b""
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"output_limit": 1, "stdout_cap": 1},
+        {"output_limit": 1, "stderr_cap": 1},
+    ],
+)
+def test_run_command_rejects_output_limit_mixed_with_per_stream_caps(
+    kwargs: dict[str, Any],
+) -> None:
+    with pytest.raises(ValueError, match="output_limit"):
+        _run("pass", timeout=1.0, **kwargs)
+
+
+def test_run_command_rejects_a_cap_on_an_inherited_stream() -> None:
+    with pytest.raises(ValueError, match="cannot be capped"):
+        _run("pass", timeout=1.0, streams=StreamMode.INHERITED, output_limit=1)
+
+
+def test_run_command_matches_run_for_an_equivalent_configuration(tmp_path: Path) -> None:
+    """The adapter is a TRANSLATION: the same configuration, the same answer.
+
+    The two calls differ in nothing but the way they were written, and
+    they answer alike - in the outcome, in the bytes, in the exit status
+    and in the ownership of the child.
+    """
+    code = (
+        "import os, sys; sys.stdout.write(sys.stdin.read() + os.environ.get('M','') + sys.argv[1])"
+    )
+    env = {"M": "ark"}
+    spec = CommandSpec(PYTHON, ("-c", code, "arg"), cwd=tmp_path, env=env)
+    policy = ProcessPolicy(
+        strategy=OwnedProcessGroup(drain_grace=0.5),
+        timeout=5.0,
+        streams=StreamMode.CAPTURED,
+        stdout_cap=64,
+    )
+    core = run(spec, policy, stdin=b"hi")
+    convenience = run_command(
+        [PYTHON, "-c", code, "arg"],
+        cwd=tmp_path,
+        env=env,
+        stdin=b"hi",
+        strategy=OwnedProcessGroup(drain_grace=0.5),
+        timeout=5.0,
+        streams=StreamMode.CAPTURED,
+        stdout_cap=64,
+    )
+    assert type(core.outcome) is type(convenience.outcome)
+    assert core.stdout == convenience.stdout == b"hiarkarg"
+    assert core.stderr == convenience.stderr
+    assert core.returncode == convenience.returncode
+    assert core.complete == convenience.complete
+    assert core.partial == convenience.partial
+    assert core.truncated == convenience.truncated
+    assert core.stopped == convenience.stopped
+    assert (core.left_running is None) == (convenience.left_running is None)
+
+
+def test_run_command_with_no_deadline_waits_for_the_child() -> None:
+    """`timeout=None` is NO DEADLINE: the run ends when the child ends.
+
+    The child works for a second and then answers, and the run waits for
+    it and reports its own exit. The bound below is a lower one, and not
+    a tolerance: the child itself takes the second, so the run cannot
+    have finished before it. What is promised is that nothing stopped
+    the child early - not that the run took a certain number of seconds.
+    """
+    began = time.monotonic()
+    result = _run(
+        "import sys, time; time.sleep(1.0); sys.stdout.write('late')",
+        timeout=None,
+    )
+    elapsed = time.monotonic() - began
+    assert result.outcome == Exited()
+    assert result.returncode == 0
+    assert result.stdout == b"late"
+    assert elapsed >= 0.5, elapsed
+
+
+def test_run_command_forwards_the_cancellation_flag(tmp_path: Path) -> None:
+    """The cancel flag reaches the core run: the same flag, the same answer.
+
+    The mechanics of the cancellation belong to `run()`; what the adapter
+    owes is that the flag of the call reaches it, and the two ways of
+    writing the same call answer alike.
+    """
+    flag = threading.Event()
+    flag.set()
+    code = "import time; time.sleep(30)"
+    core = run(
+        CommandSpec(PYTHON, ("-c", code), cwd=tmp_path),
+        ProcessPolicy(
+            strategy=OwnedProcessGroup(drain_grace=0.5),
+            timeout=5.0,
+            streams=StreamMode.CAPTURED,
+        ),
+        cancelled=flag,
+    )
+    convenience = run_command(
+        [PYTHON, "-c", code],
+        cwd=tmp_path,
+        strategy=OwnedProcessGroup(drain_grace=0.5),
+        timeout=5.0,
+        cancelled=flag,
+    )
+    assert type(core.outcome) is type(convenience.outcome) is Cancelled
+    assert core.returncode == convenience.returncode is None
+    assert (core.left_running is None) == (convenience.left_running is None)
+
+
+def test_run_command_does_not_mutate_the_collections_of_the_caller() -> None:
+    """The adapter reads the collections of the caller, and changes nothing.
+
+    The `argv` and the environment the caller passed are still the
+    caller's own after the call: the adapter copies what it needs and
+    leaves the rest alone. The immutability of `CommandSpec` itself and
+    its reusability under different policies are the contracts of the
+    core API, and they are proven in the tests of `CommandSpec` and of
+    `run()` - not here, through a second entry point.
+    """
+    argv = [PYTHON, "-c", "import os; print(os.environ.get('MARKER','<none>'))"]
+    env = {"MARKER": "ok"}
+    result = run_command(
+        argv,
+        strategy=OwnedProcessGroup(drain_grace=0.5),
+        timeout=5.0,
+        env=env,
+    )
+    # The caller's own collections are left as they were.
+    assert argv == [PYTHON, "-c", "import os; print(os.environ.get('MARKER','<none>'))"]
+    assert env == {"MARKER": "ok"}
+    assert result.stdout.strip() == b"ok"
 
 
 def test_a_merged_stream_is_one_interleaved_log() -> None:

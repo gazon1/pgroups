@@ -50,17 +50,22 @@ export VIRTUAL_ENV="$work/venv"
 uv pip install --offline --no-deps "$wheel" >/dev/null
 
 # Outside the checkout: the package must not need the source tree.
+# The venv's own interpreter is used directly, not `uv run --active`: on a
+# host whose default `python` is a different version than the venv's,
+# `uv run` can resolve to that default interpreter and the installed
+# package (in the venv's site-packages) is not importable from it.
 cd "$work"
 echo "importing the installed package"
-uv run --active --no-project python -c '
+"$work/venv/bin/python" -c '
 import process_kit
 
 assert process_kit.__all__, process_kit.__all__
+assert "run_command" in process_kit.__all__, process_kit.__all__
 print(process_kit.CommandSpec("true").argv)
 '
 
 echo "running a real child from the installed package"
-uv run --active --no-project python -c '
+"$work/venv/bin/python" -c '
 import sys
 
 from process_kit import CommandSpec, OwnedProcessGroup, ProcessPolicy, StreamMode, run
@@ -76,6 +81,22 @@ result = run(
 assert result.stdout == b"installed", result
 assert result.complete, result
 print("the wheel installs and runs")
+'
+
+echo "running the convenience entry point from the installed package"
+"$work/venv/bin/python" -c '
+import sys
+
+from process_kit import OwnedProcessGroup, run_command
+
+result = run_command(
+    [sys.executable, "-c", "import sys; sys.stdout.write(sys.argv[1])", "convenience"],
+    strategy=OwnedProcessGroup(drain_grace=0.5),
+    timeout=30.0,
+)
+assert result.stdout == b"convenience", result
+assert result.complete, result
+print("the convenience entry point installs and runs")
 '
 
 echo "checking the sdist carries the sources and the metadata"
@@ -108,10 +129,17 @@ uv venv "$work/venv-sdist" >/dev/null
 VIRTUAL_ENV="$work/venv-sdist" uv pip install --offline --no-deps "$sdist" >/dev/null
 
 echo "running a real child from the package built out of the sdist"
-VIRTUAL_ENV="$work/venv-sdist" uv run --active --no-project python -c '
+"$work/venv-sdist/bin/python" -c '
 import sys
 
-from process_kit import CommandSpec, OwnedProcessGroup, ProcessPolicy, StreamMode, run
+from process_kit import (
+    CommandSpec,
+    OwnedProcessGroup,
+    ProcessPolicy,
+    StreamMode,
+    run,
+    run_command,
+)
 
 result = run(
     CommandSpec(sys.executable, ("-c", "import sys; sys.stdout.write(sys.argv[1])", "sdist")),
@@ -123,5 +151,13 @@ result = run(
 )
 assert result.stdout == b"sdist", result
 assert result.complete, result
+
+convenience = run_command(
+    [sys.executable, "-c", "import sys; sys.stdout.write(\"convenience\")"],
+    strategy=OwnedProcessGroup(drain_grace=0.5),
+    timeout=30.0,
+)
+assert convenience.stdout == b"convenience", convenience
+assert convenience.complete, convenience
 print("the sdist installs and runs")
 '
