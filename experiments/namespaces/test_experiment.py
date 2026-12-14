@@ -15,10 +15,12 @@ other reason is a failure.
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import errno
 import json
 import os
 import select
+import shutil
 import socket
 import subprocess
 import sys
@@ -32,6 +34,9 @@ import pytest
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+
+ROOT = HERE.parents[1]
+DOCS = ROOT / "docs"
 
 import layers  # noqa: E402
 import linux  # noqa: E402
@@ -3186,3 +3191,556 @@ def test_a_successful_handshake_does_not_hand_the_pid_over_when_a_close_fails(
         _assert_the_child_is_gone(probe)
     finally:
         probe.leftovers()
+
+
+# --- The syscall policy of the real workflow (issue #31) -------------------
+
+
+def _consumer_scenario(name: str) -> dict:
+    """Run a scenario that needs the pinned consumer, and read its record.
+
+    The consumer checkout is a prerequisite: without it the measurement did
+    not happen, and the record says `not-tested` - a skip locally, a failure
+    in required mode.
+    """
+
+    reason = _bwrap_unavailable()
+    if reason:
+        if _parity_required():
+            pytest.fail(f"the {name} scenario is required but there is no Bubblewrap: {reason}")
+        _skip_not_tested(reason)
+    proc = subprocess.run(
+        [sys.executable, "-I", str(HERE / "scenarios.py"), name],
+        capture_output=True,
+        text=True,
+        timeout=TIMEOUT,
+        env=os.environ.copy(),
+    )
+    lines = [line for line in proc.stdout.splitlines() if line.strip()]
+    assert lines, f"the {name} scenario emitted no record: {proc.stderr}"
+    record = json.loads(lines[-1])
+    if record.get("state") == "not-tested":
+        if _parity_required():
+            pytest.fail(f"the {name} scenario is not-tested in required mode: {record}")
+        pytest.skip(f"the {name} scenario is not-tested: {record.get('reason')}")
+    return record
+
+
+def test_the_real_agent_workflow_runs_under_the_syscall_policy() -> None:
+    record = _consumer_scenario("syscall-policy")
+    assert record["state"] == "supported", record
+    policy = record["policy"]
+    # The policy is EXPLICIT and LEAST-PRIVILEGE: an allow list, a refusal
+    # for everything else, and names that libseccomp resolved.
+    assert policy["engine"] == "libseccomp", record
+    assert policy["default_action"] == "EPERM", record
+    assert policy["required"], record
+    assert not set(policy["required"]) & set(policy["dangerous"]), record
+    # The workflow ran inside the consumer's own sandbox, under the policy,
+    # and CHECKED its answers: a denied syscall that makes an answer wrong
+    # is a failure of the workflow, not a success.
+    under = record["under_the_policy"]
+    assert under["returncode"] == 0, record
+    assert under["problems"] == [], record
+    assert under["answer"]["text"] == "the work", record
+    assert under["answer"]["pid"] > 0, record
+    # Every forbidden call was refused with the EXPECTED errno - and not
+    # accepted on another errno.
+    refusals = record["refusals"]
+    assert refusals, record
+    for name, answer in refusals.items():
+        assert answer["errno"] == "EPERM", (name, record)
+    # The refusals the POLICY made are the ones the kernel did not make
+    # anyway: a call the kernel already refused proves nothing about the
+    # policy, and the record keeps the two apart.
+    allowed_before = {name for name, a in refusals.items() if a["baseline_errno"] != "EPERM"}
+    refused_by_policy = {name for name, a in refusals.items() if a["the_policy_refused_it"]}
+    assert allowed_before == refused_by_policy, record
+    assert refused_by_policy, record
+    for name in ("uname", "ptrace", "socket", "chroot", "mount", "unshare", "setuid"):
+        assert name in refusals, (name, record)
+    # FAIL CLOSED: an unresolved name, a filter the kernel refuses and a
+    # policy without the exec all mean NO LAUNCH.
+    closed = record["fail_closed"]
+    assert closed["an_unresolved_name"]["refused"] is True, record
+    assert closed["a_filter_the_kernel_refuses"]["the_command_ran"] is False, record
+    assert closed["a_policy_without_the_exec"]["the_command_ran"] is False, record
+
+
+def test_the_syscall_surface_is_measured_and_classified() -> None:
+    import syscall_policy
+
+    record = _consumer_scenario("syscall-surface")
+    assert record["state"] == "supported", record
+    required = set(record["required"])
+    optional = set(record["optional"])
+    # The policy is exactly the MEASURED required set: a name the workflow
+    # does not need is not in the policy, and a name it does need is.
+    assert required == set(syscall_policy.REQUIRED), record
+    assert not required & optional, record
+    assert optional <= set(syscall_policy.OPTIONAL), record
+    surface = set(record["surface"]["names"])
+    assert required <= surface, record
+    # The optional ones are MEASURED to be optional: the workflow completes
+    # with correct answers when each of them is denied on its own.
+    assert optional, record
+
+
+# --- The PID inventory of the consumer (issue #35) -------------------------\n+
+
+
+def test_the_pid_inventory_names_every_producer_and_consumer() -> None:
+    record = _consumer_scenario("pid-inventory")
+    assert record["state"] == "supported", record
+    # NO DRIFT: every callsite of the pinned checkout is classified, and
+    # every row of the table is a callsite of that checkout.
+    assert record["unclassified"] == [], record
+    assert record["stale"] == [], record
+    assert record["wrong_class"] == [], record
+    assert record["count"] > 0, record
+    classes = record["classes"]
+    for name in ("host-pid", "namespace-local", "diagnostic-only"):
+        assert classes[name] > 0, record
+    signalling = {"os.kill", "os.killpg", "os.waitpid", "os.waitid", "os.pidfd_open"}
+    for item in record["callsites"]:
+        # A HOST pid is only ever READ: nothing in the consumer signals a
+        # host pid, so a namespace-local number can never reach a host API.
+        # The class of a signalling callsite is DERIVED from the code - the
+        # source of the pid and the API that takes it are checked against
+        # each other - and not read back from the table: a table that says
+        # the right thing about the wrong code would pass the old check.
+        if item["call"] in signalling:
+            assert item["derived_class"] == "namespace-local", item
+            assert item["derived_class"] == item["class"], item
+        # A diagnostic-only use is a NAME, never a signal.
+        if item["class"] == "diagnostic-only":
+            assert item["call"] == "os.getpid", item
+
+
+def test_no_namespace_local_pid_reaches_a_host_api() -> None:
+    _needs("pid")
+    crossing = _run("pid-paths")
+    assert "scratch_cleanup_error" not in crossing, crossing
+    # The crossing measurement: the namespace-local pid is NOT the workload
+    # on the host, and the host reaches the workload by its host pid.
+    workload = crossing["workload_identity"]
+    alias = crossing["a_host_kill_by_the_local_pid_would_reach"]
+    if alias["exists"]:
+        assert (alias["pid"], alias["starttime"]) != (
+            workload["pid"],
+            workload["starttime"],
+        ), crossing
+    assert crossing["host_can_signal"] is True, crossing
+    assert crossing["stop"]["pidfd"] is True, crossing
+    # And the inventory says WHICH of the consumer's callsites would hand
+    # such a number to a host API: none of them.
+    record = _consumer_scenario("pid-inventory")
+    signalling = {"os.kill", "os.killpg", "os.waitpid", "os.waitid", "os.pidfd_open"}
+    host_signals = [
+        item
+        for item in record["callsites"]
+        if item["call"] in signalling and item["class"] == "host-pid"
+    ]
+    assert host_signals == [], record
+    # The pidfd is the verified signal path, and the kill by pid that the
+    # bound keeps as a fallback is NAMED as such.
+    pidfds = [item for item in record["callsites"] if item["call"] == "os.pidfd_open"]
+    assert len(pidfds) == 1, record
+    kills = [item for item in record["callsites"] if item["call"] in ("os.kill", "os.killpg")]
+    assert kills, record
+    assert all(item["scope"] == "BOUND_SCRIPT" for item in kills), record
+
+
+# --- The measurement of the syscall surface: it is measured or it is not ---
+
+
+def _hang_program() -> list[str]:
+    """A workload that never ends on its own."""
+
+    return [sys.executable, "-I", "-c", "import signal; signal.pause()"]
+
+
+def _short_program() -> list[str]:
+    """A workload that ends on its own, right away."""
+
+    return [sys.executable, "-I", "-c", "pass"]
+
+
+class _MarkerOnly:
+    """The only thing `measure_surface` needs of a scratch: the marker."""
+
+    def __init__(self, marker: Path) -> None:
+        self.marker = marker
+
+
+def test_the_syscall_surface_of_a_tracee_that_hangs_ends_with_the_deadline() -> None:
+    """The deadline of the walk is a deadline, and not a wish.
+
+    The old tracer waited for the tracee WITHOUT a bound, so a tracee that
+    never ended held the measurement forever: the deadline was checked
+    before a wait that could block without an end.
+    """
+
+    import syscall_surface
+
+    started = time.monotonic()
+    record = syscall_surface.trace(_hang_program(), timeout=2.0, cleanup_timeout=3.0)
+    elapsed = time.monotonic() - started
+    # The walk ends within the deadline, and the cleanup has its OWN
+    # budget on top of it - both of them are bounded.
+    assert elapsed < 2.0 + 3.0 + 5.0, (elapsed, record)
+    assert record["timed_out"] is True, record
+    # A trace that did not finish is not a measurement: the syscalls that
+    # were seen before the timeout are not a surface.
+    assert record["measured"] is False, record
+    assert record["error"], record
+    # And the tracee the tracer owned was killed and reaped.
+    assert record["cleanup"]["leftover"] == [], record
+
+
+def test_the_syscall_surface_kills_and_reaps_every_descendant_of_the_workload() -> None:
+    """Every process of the tree belongs to the tracer, and is cleaned up."""
+
+    import syscall_surface
+
+    program = (
+        "import os, signal\nchild = os.fork()\nif child == 0:\n    signal.pause()\nsignal.pause()\n"
+    )
+    record = syscall_surface.trace(
+        [sys.executable, "-I", "-c", program], timeout=3.0, cleanup_timeout=5.0
+    )
+    assert record["timed_out"] is True, record
+    cleanup = record["cleanup"]
+    # NOTHING is left: the tracer owns every tracee, and the cleanup ends
+    # with the reaping of all of them.
+    assert cleanup["leftover"] == [], cleanup
+    assert cleanup["error"] == "", cleanup
+    # The child of the child was seen by the tracer: the walk covered the
+    # whole tree and not only the process it started.
+    assert len(record["seen"]) >= 2, record
+    assert set(record["seen"]) <= set(cleanup["reaped"]), record
+
+
+def test_the_syscall_surface_survives_an_interrupted_wait(monkeypatch) -> None:
+    """An interrupted wait is not the end of the measurement.
+
+    The old tracer broke out of the walk when `waitpid` failed, and it
+    failed on a signal that arrived in the middle of the wait: the walk
+    ended early and the measurement said so with a partial surface.
+    """
+
+    import syscall_surface
+
+    original = syscall_surface._Libc.waitpid_any
+    calls = {"count": 0}
+
+    def interrupted(self):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            ctypes.set_errno(errno.EINTR)
+            return -1
+        return original(self)
+
+    monkeypatch.setattr(syscall_surface._Libc, "waitpid_any", interrupted)
+    record = syscall_surface.trace(_short_program(), timeout=30.0)
+    # The wait was interrupted, and the walk CONTINUED.
+    assert calls["count"] > 1, calls
+    assert record["timed_out"] is False, record
+    assert record["measured"] is True, record
+
+
+def test_the_syscall_surface_of_a_failed_ptrace_call_is_not_a_measurement(monkeypatch) -> None:
+    """A tracer that fails does not report the syscalls it did not see."""
+
+    import syscall_surface
+
+    def broken(self, pid):
+        ctypes.set_errno(errno.EIO)
+        return -1, syscall_surface._SyscallInfo()
+
+    monkeypatch.setattr(syscall_surface._Libc, "syscall_info", broken)
+    record = syscall_surface.trace(_short_program(), timeout=30.0)
+    # The failure of the tracer is visible, and the measurement is NOT
+    # successful: an error is not the absence of a syscall.
+    assert record["measured"] is False, record
+    assert record["error"], record
+    assert "PTRACE_GET_SYSCALL_INFO" in record["error"], record
+    # The tracee the tracer owned was still cleaned up.
+    assert record["cleanup"]["leftover"] == [], record
+
+
+def test_the_syscall_surface_whose_cleanup_failed_is_not_a_surface(monkeypatch) -> None:
+    """A cleanup that failed is a failure of the measurement."""
+
+    import syscall_surface
+
+    original = syscall_surface._cleanup
+
+    def failing(libc, live, budget):
+        result = original(libc, live, budget)
+        result["error"] = "the tracee 999999 was not reaped"
+        return result
+
+    monkeypatch.setattr(syscall_surface, "_cleanup", failing)
+    record = syscall_surface.trace(_short_program(), timeout=30.0)
+    assert record["measured"] is False, record
+    assert record["cleanup"]["error"], record
+    assert record["error"], record
+
+
+def test_the_syscall_surface_of_a_workload_that_timed_out_is_not_a_surface(tmp_path: Path) -> None:
+    """A timeout cannot turn into a successful measurement."""
+
+    import agent_workflow
+
+    marker = tmp_path / "marker"
+    marker.write_text("1")
+    record = agent_workflow.measure_surface(_hang_program(), _MarkerOnly(marker), timeout=2.0)
+    assert record["measured"] is False, record
+    assert record["kind"] == "incomplete", record
+    assert record["reason"], record
+    # The reason says that the trace did not finish - and the names that
+    # were seen before the timeout are NOT a surface.
+    assert "names" not in record, record
+
+
+def test_the_syscall_surface_with_a_marker_and_an_incomplete_trace_is_not_a_surface(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A marker is not a proof that the walk was complete.
+
+    The old code took the marker, took the sequences of the trace and
+    reported `measured: True` - even when the trace had timed out and even
+    when the workload was not among the processes the tracer saw.
+    """
+
+    import agent_workflow
+    import syscall_surface
+
+    marker = tmp_path / "marker"
+    marker.write_text("4242")
+
+    def incomplete(argv, **_kwargs):
+        return {
+            "available": True,
+            "measured": True,
+            "timed_out": False,
+            "error": "",
+            "syscalls": {"4242": {}},
+            "sequences": {"4242": ["write"]},
+            "children": {},
+            "seen": [],
+            "cleanup": {"killed": [], "reaped": [], "leftover": [], "error": ""},
+        }
+
+    monkeypatch.setattr(syscall_surface, "trace", incomplete)
+    record = agent_workflow.measure_surface(_short_program(), _MarkerOnly(marker))
+    assert record["measured"] is False, record
+    assert record["kind"] == "incomplete", record
+    assert "not among the traced" in record["reason"], record
+
+
+def test_the_syscall_surface_of_an_incomplete_process_tree_is_not_a_surface(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A tree that was not walked completely is not a surface."""
+
+    import agent_workflow
+    import syscall_surface
+
+    marker = tmp_path / "marker"
+    marker.write_text("4242")
+
+    def partial(argv, **_kwargs):
+        return {
+            "available": True,
+            "measured": True,
+            "timed_out": False,
+            "error": "",
+            "syscalls": {"4242": {}, "4243": {}},
+            "sequences": {"4242": ["write"], "4243": ["execve"]},
+            "children": {"4242": [4243]},
+            "seen": [4242],
+            "cleanup": {"killed": [], "reaped": [], "leftover": [], "error": ""},
+        }
+
+    monkeypatch.setattr(syscall_surface, "trace", partial)
+    record = agent_workflow.measure_surface(_short_program(), _MarkerOnly(marker))
+    assert record["measured"] is False, record
+    assert "not walked completely" in record["reason"], record
+
+
+def test_the_syscall_policy_refuses_a_surface_that_was_not_measured() -> None:
+    """An unmeasured surface does not become a policy."""
+
+    import syscall_policy
+
+    unavailable = {
+        "measured": False,
+        "kind": "unavailable",
+        "reason": "this host does not let the experiment trace its own child",
+    }
+    state, reason = syscall_policy._verdict({"surface": unavailable, "problems": []})
+    assert state == "not-tested", (state, reason)
+    assert reason, reason
+
+    incomplete = {
+        "measured": False,
+        "kind": "incomplete",
+        "reason": "the syscall trace did not finish in time",
+    }
+    state, reason = syscall_policy._verdict({"surface": incomplete, "problems": []})
+    # A trace that ran and did not finish is a FAILURE, and not a host that
+    # cannot do the measurement: the host CAN trace, the walk failed.
+    assert state == "failed", (state, reason)
+    assert "did not finish" in reason, reason
+
+
+def test_the_syscall_policy_of_an_unmeasured_surface_has_no_syscalls() -> None:
+    """The lists of the policy stay empty when there is no measurement."""
+
+    import agent_workflow
+    import syscall_policy
+
+    repo = _consumer_repo_or_skip()
+
+    def incomplete(argv, scratch, **_kwargs):
+        return {
+            "measured": False,
+            "kind": "incomplete",
+            "reason": "the syscall trace did not finish in time",
+            "names": {},
+        }
+
+    original = agent_workflow.measure_surface
+    agent_workflow.measure_surface = incomplete  # type: ignore[assignment]
+    try:
+        record = syscall_policy.classify(repo)
+    finally:
+        agent_workflow.measure_surface = original  # type: ignore[assignment]
+    assert record["measured"] is False, record
+    assert record["state"] == "failed", record
+    # A surface that was not measured does NOT become an allow list: the
+    # names of a partial trace are not a policy.
+    assert record["required"] == [], record
+    assert record["optional"] == [], record
+    assert record["reason"], record
+
+
+# --- The PID inventory: completeness AND correctness are two proofs --------
+
+
+def _consumer_repo_or_skip() -> Path:
+    """The pinned consumer checkout, or a skip when there is none."""
+
+    raw = os.environ.get("AGENT_ISOLATION_REPO")
+    if not raw:
+        _skip_not_tested(
+            "the pinned consumer checkout was not provided; "
+            "set AGENT_ISOLATION_REPO to measure the inventory"
+        )
+    repo = Path(raw)
+    if not (repo / "src" / "agent_isolation").is_dir():
+        _skip_not_tested(f"{repo} does not contain src/agent_isolation")
+    return repo
+
+
+def test_the_pid_inventory_notices_a_class_that_does_not_follow_from_the_code() -> None:
+    """A table that swapped two classes is still a complete table.
+
+    The old check asked whether the class of a row was ONE OF the three
+    classes: a row that said `namespace-local` where the code says
+    `host-pid` passed it.  The derivation is what notices.
+    """
+
+    import pid_inventory
+
+    repo = _consumer_repo_or_skip()
+    doc = DOCS / "pid-inventory.md"
+    text = doc.read_text(encoding="utf-8")
+    found = pid_inventory.scan(repo)
+    table = pid_inventory.checked_table(doc)
+    unsupported = pid_inventory._named_unsupported(text)
+    decided = []
+    for item in found:
+        derived, _reason = pid_inventory._derived_class(item, item.get("facts") or {})
+        if derived != pid_inventory.READER_RELATIVE:
+            decided.append((item["id"], derived))
+    assert decided, "the pinned checkout has no row whose class the code decides"
+    item_id, derived = decided[0]
+    # Another class that is ALLOWED by the old check.
+    other = next(name for name in pid_inventory.CLASSES if name != derived)
+    broken = {key: dict(value) for key, value in table.items()}
+    broken[item_id] = dict(broken[item_id])
+    broken[item_id]["class"] = other
+    errors = pid_inventory._semantic_errors(found, broken, unsupported)
+    assert any(error["id"] == item_id for error in errors), (item_id, derived, other, errors)
+
+
+def test_the_pid_inventory_notices_a_callsite_the_table_does_not_name(tmp_path: Path) -> None:
+    """A callsite that appeared after the table was written is a DRIFT."""
+
+    import pid_inventory
+
+    repo = _consumer_repo_or_skip()
+    copy = tmp_path / "consumer"
+    shutil.copytree(repo / "src" / "agent_isolation", copy / "src" / "agent_isolation")
+    path = copy / "src" / "agent_isolation" / "quarantine.py"
+    path.write_text(
+        path.read_text(encoding="utf-8")
+        + "\n\ndef _a_call_the_table_does_not_name():\n    os.kill(1234, 15)\n",
+        encoding="utf-8",
+    )
+    record = pid_inventory.inventory(copy, DOCS / "pid-inventory.md")
+    assert record["unclassified"], record
+    assert record["drift"] is True, record
+    assert any("quarantine.py" in name for name in record["unclassified"]), record
+
+
+def test_the_pid_inventory_notices_a_row_the_code_does_not_have(tmp_path: Path) -> None:
+    """A row of a callsite that is not there any more is a STALE row."""
+
+    import pid_inventory
+
+    repo = _consumer_repo_or_skip()
+    doc = tmp_path / "pid-inventory.md"
+    lines = (DOCS / "pid-inventory.md").read_text(encoding="utf-8").splitlines()
+    index = next(i for i, line in enumerate(lines) if line.strip() == pid_inventory.SECTION)
+    lines.insert(
+        index + 4,
+        "| `ghost.py:_nowhere:os.kill#1` | namespace-local | none | a row of a callsite "
+        "that is not there |",
+    )
+    doc.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    record = pid_inventory.inventory(repo, doc)
+    assert record["stale"], record
+    assert record["drift"] is True, record
+
+
+def test_the_namespace_local_pid_fallback_keeps_issue_35_open() -> None:
+    """The `kill(pid)` fallback is still there, and #35 is still open.
+
+    Naming the fallback is not removing it: the acceptance criteria of
+    issue #35 ask that there is no `kill(pid)` fallback, and the pinned
+    checkout still has one.  This PR does not change the consumer, so it
+    does NOT close #35 - and it says so where a reader of the PR will see
+    it.
+    """
+
+    repo = _consumer_repo_or_skip()
+    source = (repo / "src" / "agent_isolation" / "systemd.py").read_text(encoding="utf-8")
+    # The fallback is in the pinned checkout: the requirement of #35 is NOT
+    # met by this PR, and the PR must not pretend that it is.
+    assert "os.kill(pid, signum)" in source, "the pinned checkout has no kill(pid) fallback"
+    # The documents of this PR say the same, in the same words, so that the
+    # claim of the PR and the state of the consumer cannot drift apart.
+    for name in (
+        "README.md",
+        "docs/pid-inventory.md",
+        "experiments/namespaces/README.md",
+    ):
+        # The words are read over the line breaks of the prose: the claim
+        # is a claim about the PR, and it must not depend on how the
+        # paragraph is wrapped.
+        text = " ".join((ROOT / name).read_text(encoding="utf-8").split())
+        assert "issue #35 stays open" in text, name

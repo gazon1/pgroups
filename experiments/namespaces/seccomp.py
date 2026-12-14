@@ -48,6 +48,9 @@ def _load() -> ctypes.CDLL:
     # int seccomp_syscall_resolve_name(const char *name);
     lib.seccomp_syscall_resolve_name.argtypes = [ctypes.c_char_p]
     lib.seccomp_syscall_resolve_name.restype = ctypes.c_int
+    # int seccomp_export_bpf(void *ctx, int fd);
+    lib.seccomp_export_bpf.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.seccomp_export_bpf.restype = ctypes.c_int
     return lib
 
 
@@ -132,6 +135,53 @@ def compile_filter(profile: str):
 
 def release(lib: ctypes.CDLL, ctx) -> None:
     lib.seccomp_release(ctx)
+
+
+def compile_allow_filter(names: tuple[str, ...], default_action: int = SCMP_ACT_ERRNO_EPERM):
+    """Compile a filter that allows EXACTLY `names` and refuses the rest.
+
+    The default action is a REFUSAL, so a syscall the policy does not name
+    is refused with `EPERM` - the policy is an allow list and not a deny
+    list, and the refusal is the answer of the kernel, not of this code.
+
+    Every name is MANDATORY: a name libseccomp cannot resolve for this
+    architecture fails the compilation, because a filter that quietly
+    dropped a rule would protect less than it says it protects.
+    """
+
+    lib = _load()
+    ctx = lib.seccomp_init(default_action)
+    if not ctx:
+        raise SeccompError("seccomp_init failed")
+    try:
+        for name in names:
+            nr = _resolve(lib, name)
+            rc = lib.seccomp_rule_add(ctx, SCMP_ACT_ALLOW, nr, 0)
+            if rc != 0:
+                raise SeccompError(f"seccomp_rule_add failed for {name} (nr={nr}): rc={rc}")
+        return lib, ctx
+    except Exception:
+        lib.seccomp_release(ctx)
+        raise
+
+
+def export_bpf(lib: ctypes.CDLL, ctx, path: str) -> str:
+    """Write the compiled filter to `path` as a BPF program.
+
+    Bubblewrap takes a filter as a descriptor (`--seccomp FD`), and the
+    program it reads is the one libseccomp exported.  The file is written
+    and closed here, so the descriptor the caller passes is a FRESH read
+    at offset zero.
+    """
+
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        rc = lib.seccomp_export_bpf(ctx, fd)
+        if rc != 0:
+            raise SeccompError(f"seccomp_export_bpf failed: rc={rc}")
+    finally:
+        os.close(fd)
+    return path
 
 
 def install(profile: str) -> dict:

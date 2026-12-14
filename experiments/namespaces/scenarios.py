@@ -280,6 +280,91 @@ def scenario_parity() -> dict:
     return parity.measure()
 
 
+def _consumer_or_record(capability: str) -> tuple[Path | None, dict | None]:
+    """The pinned consumer, or the record of why there is none.
+
+    The consumer checkout is a PREREQUISITE, not a failure: without it the
+    measurement did not happen, and it says so - unless the run is a
+    REQUIRED one, where a missing prerequisite is a failure.
+    """
+
+    import parity
+
+    repo, result = parity._consumer_repo()
+    if repo is not None:
+        return repo, None
+    assert result is not None
+    record = result.record()
+    record["capability"] = capability
+    record["measured"] = False
+    return None, record
+
+
+def scenario_syscall_policy() -> dict:
+    """The syscall policy of the REAL agent workflow, measured here.
+
+    The workload runs inside the consumer's own sandbox under an allow-list
+    policy, and the syscalls it does not need are refused with `EPERM`.
+    """
+
+    import syscall_policy
+
+    repo, record = _consumer_or_record("syscall-policy")
+    if repo is None:
+        assert record is not None
+        return record
+    record = syscall_policy.measure(repo)
+    record["capability"] = "syscall-policy"
+    return record
+
+
+def scenario_syscall_surface() -> dict:
+    """Which syscalls the workflow NEEDS, and which it only happens to make.
+
+    Every measured syscall is denied on its own and the workflow is run
+    again: the syscalls the workflow survives without are the optional ones,
+    and they are not in the policy.
+    """
+
+    import syscall_policy
+
+    repo, record = _consumer_or_record("syscall-surface")
+    if repo is None:
+        assert record is not None
+        return record
+    record = syscall_policy.classify(repo)
+    record["capability"] = "syscall-surface"
+    return record
+
+
+def scenario_pid_inventory() -> dict:
+    """Every PID producer and consumer of the pinned consumer, checked.
+
+    The table of `docs/pid-inventory.md` is the inventory; the AST of the
+    pinned checkout is what it is checked against.  A callsite the table
+    does not name, or a row the code does not have, is a drift.
+    """
+
+    import pid_inventory
+
+    repo, record = _consumer_or_record("pid-inventory")
+    if repo is None:
+        assert record is not None
+        return record
+    doc = Path(__file__).resolve().parents[2] / "docs" / "pid-inventory.md"
+    record = pid_inventory.inventory(repo, doc)
+    record["capability"] = "pid-inventory"
+    record["state"] = "failed" if record["drift"] else "supported"
+    record["measured"] = not record["drift"]
+    if record["drift"]:
+        record["reason"] = (
+            "the inventory does not match the consumer: "
+            f"unclassified={record['unclassified']}, stale={record['stale']}, "
+            f"wrong_class={record['wrong_class']}, misclassified={record['misclassified']}"
+        )
+    return record
+
+
 def _profile(*names: str) -> Profile:
     """A profile of the given layers, in the privilege model of this host.
 
@@ -1653,6 +1738,9 @@ SCENARIOS = {
     "pid-paths": scenario_pid_paths,
     "bwrap-parent-death": scenario_bwrap_parent_death,
     "parity": scenario_parity,
+    "syscall-policy": scenario_syscall_policy,
+    "syscall-surface": scenario_syscall_surface,
+    "pid-inventory": scenario_pid_inventory,
     "integration": scenario_integration,
 }
 

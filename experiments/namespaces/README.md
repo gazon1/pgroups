@@ -45,14 +45,34 @@ The short answer this experiment gives is measured, not argued:
 This PR is a measurement base for #8. It does not complete #8 and it is not a
 completed production ADR. These acceptance gaps remain:
 
-- all host PID producers and consumers in `agent-isolation` are not
-  inventoried, so PID-namespace enablement is not established;
-- the real syscall policy for the agent workflow is not defined, so the
-  libseccomp experiment is mechanism evidence only;
 - the real root Supervisor integration remains `not-tested` until it runs on
   a privileged disposable host;
 - the measurements on an unprivileged Fedora host do not establish whether
   the root Supervisor needs a user namespace.
+
+Two of the gaps of #8 are closed here, as measurements and not as claims:
+
+- **the real syscall policy of the agent workflow** (`docs/syscall-policy.md`)
+  - the syscalls the pinned consumer's real workflow needs were measured
+  with ptrace, the required ones were separated from the optional and the
+  dangerous ones, and the workflow runs end to end under the resulting
+  allow-list policy inside the consumer's own sandbox;
+- **the host PID producers and consumers of `agent-isolation`**
+  (`docs/pid-inventory.md`) - every PID callsite of the pinned checkout is
+  classified, the classification is CHECKED against the code with the AST
+  (the class of a callsite is DERIVED from what the code does with the pid,
+  not read back from the table), and the paths that are not ready for a PID
+  namespace are named.
+
+**Issue #35 is NOT closed by this PR.**  Its acceptance criteria ask that
+the `kill(pid)` fallback of the bound wrapper is GONE, and the pinned
+consumer still has it (`systemd.BOUND_SCRIPT` falls back to
+`os.kill(pid, signum)` when the child's process group is not there yet).
+Naming the fallback, listing it in the inventory and testing that it is
+there is not removing it, so **issue #35 stays open**: closing it needs a
+change in `agent-isolation` itself - the fallback may only go after the
+order of the process group and the pidfd has been proven safe - and then a
+moved pinned SHA and repeated measurements.
 
 No production default, consumer behavior or security policy is changed or
 declared ready here. Statements below marked as measured come from a scenario
@@ -157,6 +177,9 @@ The scenarios are:
 | `pid-paths` | the host pid lookup and the stop path across the PID namespace |
 | `bwrap-parent-death` | bwrap parent death and PID-namespace init death with a synthetic parent; not systemd/cgroup lifecycle |
 | `parity` | the pinned `agent-isolation` Bubblewrap argv and its filesystem/namespace contract |
+| `syscall-policy` | the real agent workflow under the measured allow-list policy, and the refusals it makes |
+| `syscall-surface` | which syscalls the workflow NEEDS, and which it only happens to make |
+| `pid-inventory` | every PID producer and consumer of the pinned consumer, checked against the code |
 | `integration` | Bubblewrap payload under the real `host_root` Supervisor; privileged disposable-VM evidence |
 
 ## The matrix
@@ -436,6 +459,10 @@ scenario name is not evidence that it succeeded.
 | I19 | an unobserved state is not a proof | `process_identity.wait_gone` classification; the unreadable/reused/zombie regressions |
 | I20 | a bounded handshake leaves no owned process behind | `runner._pid_child` readiness deadline, owned-child stop and reap |
 | I21 | an incomplete measurement is never a success | the FD inventory rules of `integration` and `parity`; the `fd_inventory` record |
+| I22 | the syscall policy is measured, not argued | the `syscall-policy` and `syscall-surface` scenarios; `docs/syscall-policy.md` |
+| I23 | every PID callsite of the consumer is classified, and the classification is checked | the `pid-inventory` scenario; `docs/pid-inventory.md` |
+| I24 | an incomplete measurement is never a measurement | the bounded tracer of `syscall_surface.py`; the timeout, cleanup, ptrace-error and incomplete-trace regressions |
+| I25 | the classification is derived, not read back | `pid_inventory._derived_class`; the wrong-class, unknown-callsite and stale-row regressions |
 
 ## The working architectural split
 
@@ -504,7 +531,11 @@ inside the Supervisor's cgroup. It does not add a second namespace manager.
   signalling by the host pid). It is not a default: `agent-isolation`
   deliberately runs WITHOUT `--unshare-pid` because the `heavy` slot holder
   record names a host pid. The external PID producer/consumer inventory is
-  still missing.
+  now CHECKED against the pinned checkout (`docs/pid-inventory.md`), and it
+  names the paths that are not ready: the holder record of the external
+  `heavy` binary, the ancestor walk it seeds, and the `kill(pid)` fallback
+  of the bound wrapper.  That fallback is still IN the pinned consumer, so
+  issue #35 stays open.
 - **Network namespace - not a policy yet.** A new connection is refused and
   the host namespace cannot be rejoined, but an INHERITED connection keeps
   working: an empty netns is not a policy about descriptors the workload was
@@ -518,9 +549,17 @@ inside the Supervisor's cgroup. It does not add a second namespace manager.
   defined.** A filter
   installs, blocks a chosen syscall, fails closed when uninstallable, and an
   ordinary workflow (fork/exec/signal/wait/file I/O/exit) runs under an allow
-  filter while a `clone` denial breaks it.  But the required syscall set of a
-  real agent workflow is not determined here, and the versioning/maintenance
-  owner of a policy is a decision this PR does not make.
+  filter while a `clone` denial breaks it.  The required syscall set of the
+  real agent workflow IS determined here - measured with ptrace and checked
+  by denying one syscall at a time (`docs/syscall-policy.md`) - but the
+  versioning/maintenance owner of a production policy is a decision this PR
+  does not make.
+  The measurement itself is BOUNDED and COMPLETE-OR-NOT: every wait of the
+  walk has one monotonic deadline, an interrupted wait is retried, a
+  timeout kills and reaps every tracee the tracer owns within its own
+  budget, and a trace that timed out, that failed or that left a tracee
+  behind is NOT a surface - it is a measurement that did not happen, and
+  it never becomes an allow list.
 - **LSM - metadata only.** Active LSM names, availability/mode and process
   labels are recorded. `lsm-enforcement` remains `not-tested`; this PR has no
   controlled action proven to be blocked by an LSM.
@@ -532,6 +571,12 @@ inside the Supervisor's cgroup. It does not add a second namespace manager.
   privileged VM; the ordinary CI does not pretend otherwise.
 - The PID namespace is not a default. The process identity path is measured;
   every external consumer that stores a PID is outside this proof.
+- The PID inventory's classification is derived INSIDE ONE SCOPE: a pid
+  that crosses a function boundary is not followed, and the inventory does
+  not prove that no namespace-local pid can reach a host API anywhere in
+  the consumer - it proves that every callsite it can see is classified,
+  that the class follows from the code, and that the callsites it cannot
+  decide are named as unsupported.
 - An inherited socket remains usable inside a new network namespace. FD
   hygiene is therefore part of network policy, not an optional extra.
 - The seccomp mechanism is measured, but the real agent syscall policy and
@@ -564,9 +609,11 @@ measurement and not the decision:
 ## What this experiment does NOT prove
 
 - **It does not complete issue #8.** The missing acceptance evidence is the
-  external host PID producer/consumer inventory, the real agent syscall policy,
-  the privileged root-Supervisor integration, and the root-Supervisor user
-  namespace model.
+  privileged root-Supervisor integration and the root-Supervisor user
+  namespace model.  The external host PID producer/consumer inventory and
+  the real agent syscall policy are measured here; what they do not
+  establish is the ENABLEMENT of a PID namespace and the OWNERSHIP of a
+  production policy.
 - **It is not a security boundary between two workloads.**  A namespace is
   an isolation of a VIEW, and the kernel is the boundary: a workload that
   finds a kernel bug is not stopped by a namespace.
@@ -589,8 +636,11 @@ measurement and not the decision:
   name (time, cgroup) is not measured here.
 - **The seccomp policy is not a production profile.**  libseccomp resolves
   syscall names for the host architecture and every requested rule is
-  mandatory, but the required syscall set of the real agent workflow is not
-  determined.  The workflow probe is ordinary, not the real agent's.
+  mandatory, and the required syscall set of the real agent workflow is
+  measured - but the policy belongs to the experiment, and nobody's
+  production launch is filtered by it.  The workload inside the sandbox is
+  the SHAPE of an agent's work (a file, a fork, a wait, and answers that
+  are checked), not the real agent's whole job.
 - **AppArmor is host-dependent**: it is absent on the local Fedora host and
   present on the Ubuntu CI host, where it changed the label of a user
   namespace workload.  The label is recorded in both cases; no general
@@ -611,4 +661,8 @@ measurement and not the decision:
 | `process_identity.py` | the one host identity, pidfd signal and bounded disappearance helper |
 | `integration.py` | the root Supervisor + Bubblewrap lifecycle probe |
 | `parity.py` | parity with the real `agent-isolation` Bubblewrap argv, read from the consumer |
+| `agent_workflow.py` | the real consumer sandbox with a workload that checks its own answers |
+| `syscall_surface.py` | the syscall surface of a workflow, taken out of the kernel with ptrace |
+| `syscall_policy.py` | the measured allow-list policy of the workflow, and its measurement |
+| `pid_inventory.py` | the AST scan that checks the PID inventory against the consumer |
 | `test_experiment.py` | the tests that read the records and say what they mean |
