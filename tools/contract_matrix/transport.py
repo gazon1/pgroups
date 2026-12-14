@@ -196,7 +196,10 @@ def attempt(url: str, timeout: float, fetch, wall=utcnow) -> str:
     try:
         return fetch(url, timeout)
     except urllib.error.HTTPError as error:
-        raise classify_http(url, error, wall) from error
+        try:
+            raise classify_http(url, error, wall) from error
+        finally:
+            error.close()
     except OSError as error:
         raise classify_transport(url, error) from error
 

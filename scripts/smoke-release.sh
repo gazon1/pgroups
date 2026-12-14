@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Install the PUBLISHED wheel into a clean virtualenv and run from it.
 set -euo pipefail
 
 tag="${1:?the release tag, e.g. v0.4.0}"
@@ -7,14 +6,28 @@ python_version="${2:-3.12}"
 repo="${PROCESS_KIT_REPO:-gazon1/pgroups}"
 version="${tag#v}"
 wheel_name="process_kit-${version}-py3-none-any.whl"
+sdist_name="process_kit-${version}.tar.gz"
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
+gh release download "$tag" --repo "$repo" -p "$wheel_name" -p "$sdist_name" -p "SHA256SUMS" -D "$work"
+
+for artifact in "$wheel_name" "$sdist_name"; do
+  expected="$(awk -v file="$artifact" '$2 == file { print $1 }' "$work/SHA256SUMS")"
+  count="$(printf '%s\n' "$expected" | grep -c . || true)"
+  if [ "$count" -ne 1 ]; then
+    echo "error: $artifact has $count checksum entries" >&2
+    exit 1
+  fi
+  actual="$(sha256sum "$work/$artifact" | awk '{ print $1 }')"
+  if [ "$expected" != "$actual" ]; then
+    echo "error: checksum mismatch for $artifact" >&2
+    exit 1
+  fi
+done
+
 uv venv "$work/venv" --python "$python_version" >/dev/null
-
-gh release download "$tag" --repo "$repo" -p "$wheel_name" -D "$work"
-
 VIRTUAL_ENV="$work/venv" uv pip install --no-deps "$work/${wheel_name}" >/dev/null
 
 cd "$work"
