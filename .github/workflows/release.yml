@@ -70,15 +70,9 @@ jobs:
           fi
       - name: build the wheel and the sdist
         run: uv build --out-dir dist
-      - name: check the wheel metadata
+      - name: validate the built distributions
         run: |
           set -euo pipefail
-          version="${TAG#v}"
-          wheel="$(find dist -maxdepth 1 -name '*.whl' -print -quit)"
-          if [ -z "$wheel" ]; then
-            echo "error: no wheel in dist" >&2
-            exit 1
-          fi
           if [ "$(find dist -maxdepth 1 -name '*.whl' | wc -l)" -ne 1 ]; then
             echo "error: expected exactly one wheel" >&2
             exit 1
@@ -87,7 +81,8 @@ jobs:
             echo "error: expected exactly one sdist" >&2
             exit 1
           fi
-          uv run python scripts/check-wheel.py "$wheel" "$version"
+          uvx twine check dist/*
+          uvx check-wheel-contents dist/*.whl
       - name: upload the built artifacts
         uses: actions/upload-artifact@v4
         with:

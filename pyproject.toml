@@ -25,7 +25,6 @@ classifiers = [
 
 [dependency-groups]
 dev = [
-    "packaging>=24",
     # The checker of the contract matrix is a STATIC INVENTORY: it reads
     # the document, the AST of the files the document names and the
     # answers of a server. It parses nothing but Python, with the parser
