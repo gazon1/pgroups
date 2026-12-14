@@ -1,6 +1,6 @@
 # The library's own gate: lint, type check, the real-process tests and the
 # wheel and sdist smoke test. The package is stdlib-only, so the matrix is
-# narrow on purpose - Linux and the Python the consumers run.
+# across the Python versions the consumers run.
 #
 # Nothing here needs root or a self-hosted runner. The privileged integration
 # is intentionally not part of this workflow: a runner label cannot prove that
@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.12"]
+        python-version: ["3.12", "3.13", "3.14", "3.15"]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install uv

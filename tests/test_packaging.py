@@ -66,15 +66,16 @@ def test_the_package_does_not_import_a_consumer() -> None:
 def test_the_version_is_pinned_and_immutable() -> None:
     project = _config()["project"]
     assert isinstance(project, dict)
-    assert project["version"] == "0.3.0"
-    assert "0.3.0" in (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert project["version"] == "0.4.0"
+    assert "0.4.0" in (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
 
 
 def test_the_classifiers_match_the_range_the_package_claims() -> None:
     project = _config()["project"]
     assert isinstance(project, dict)
-    assert project["requires-python"] == ">=3.12,<3.13"
-    assert "Programming Language :: Python :: 3.12" in project["classifiers"]
+    assert project["requires-python"] == ">=3.12,<3.16"
+    for minor in (12, 13, 14, 15):
+        assert f"Programming Language :: Python :: 3.{minor}" in project["classifiers"]
     assert "Operating System :: POSIX :: Linux" in project["classifiers"]
 
 

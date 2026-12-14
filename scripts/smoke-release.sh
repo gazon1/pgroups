@@ -1,51 +1,73 @@
 #!/usr/bin/env bash
-# Install the PUBLISHED wheel - the artifact a consumer pins - into a clean
-# environment and run a real child from it.
-#
-# The argument is the release tag: the wheel is taken from the release of
-# that tag, so the check proves the RELEASE and not a build of the checkout.
 set -euo pipefail
 
-tag="${1:?the release tag, e.g. v0.3.0}"
+tag="${1:?the release tag, e.g. v0.4.0}"
+python_version="${2:-3.12}"
 repo="${PROCESS_KIT_REPO:-gazon1/pgroups}"
 version="${tag#v}"
+wheel_name="process_kit-${version}-py3-none-any.whl"
+sdist_name="process_kit-${version}.tar.gz"
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-url="https://github.com/${repo}/releases/download/${tag}/process_kit-${version}-py3-none-any.whl"
+gh release download "$tag" --repo "$repo" -p "$wheel_name" -p "$sdist_name" -p "SHA256SUMS" -D "$work"
 
-uv venv "$work/venv" >/dev/null
-
-# GitHub serves a published asset a moment after the release is published,
-# so the check waits for it instead of racing it.
-for attempt in $(seq 1 30); do
-  if VIRTUAL_ENV="$work/venv" uv pip install --no-deps "$url" >/dev/null 2>&1; then
-    break
-  fi
-  if [ "$attempt" = 30 ]; then
-    echo "error: the published wheel never arrived at $url" >&2
+for artifact in "$wheel_name" "$sdist_name"; do
+  expected="$(awk -v file="$artifact" '$2 == file { print $1 }' "$work/SHA256SUMS")"
+  count="$(printf '%s\n' "$expected" | grep -c . || true)"
+  if [ "$count" -ne 1 ]; then
+    echo "error: $artifact has $count checksum entries" >&2
     exit 1
   fi
-  sleep 10
+  actual="$(sha256sum "$work/$artifact" | awk '{ print $1 }')"
+  if [ "$expected" != "$actual" ]; then
+    echo "error: checksum mismatch for $artifact" >&2
+    exit 1
+  fi
 done
 
-# Outside the checkout: the published package must not need the source tree.
+uv venv "$work/venv" --python "$python_version" >/dev/null
+VIRTUAL_ENV="$work/venv" uv pip install --no-deps "$work/${wheel_name}" >/dev/null
+
 cd "$work"
 "$work/venv/bin/python" - <<'PY'
 import sys
 
-from process_kit import CommandSpec, OwnedProcessGroup, ProcessPolicy, StreamMode, run
+import process_kit
+from process_kit import (
+    CommandSpec,
+    OwnedProcessGroup,
+    ProcessPolicy,
+    StreamMode,
+    TimedOut,
+    run,
+)
 
 result = run(
-    CommandSpec(sys.executable, ("-c", "import sys; sys.stdout.write(sys.argv[1])", "released")),
+    CommandSpec(
+        sys.executable,
+        ("-c", "import sys; sys.stdout.write(sys.argv[1])", "released"),
+    ),
     ProcessPolicy(
         strategy=OwnedProcessGroup(drain_grace=0.5),
         timeout=30.0,
         streams=StreamMode.CAPTURED,
     ),
 )
-assert result.stdout == b"released", result
+assert result.stdout == b"released", result.stdout
 assert result.complete, result
-print("the published wheel installs and runs")
+
+bounded = run(
+    CommandSpec(sys.executable, ("-c", "import time; time.sleep(30)")),
+    ProcessPolicy(
+        strategy=OwnedProcessGroup(drain_grace=0.5),
+        timeout=0.5,
+        streams=StreamMode.CAPTURED,
+    ),
+)
+assert isinstance(bounded.outcome, TimedOut), bounded.outcome
+assert bounded.stopped, bounded
+assert bounded.returncode is None, bounded.returncode
+print("the published wheel installs and runs, and the timeout is verified")
 PY
