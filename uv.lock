@@ -1,6 +1,6 @@
 version = 1
 revision = 5
-requires-python = "==3.12.*"
+requires-python = ">=3.12, <3.16"
 
 [[package]]
 name = "colorama"
@@ -40,7 +40,7 @@ wheels = [
 
 [[package]]
 name = "process-kit"
-version = "0.3.0"
+version = "0.4.0"
 source = { editable = "." }
 
 [package.dev-dependencies]

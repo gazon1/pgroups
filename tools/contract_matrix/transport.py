@@ -136,9 +136,12 @@ def retry_after(error: urllib.error.HTTPError, wall=utcnow) -> float | None:
 
 def classify_http(url: str, error: urllib.error.HTTPError, wall=utcnow) -> ConsumerSourceError:
     """An HTTP answer is either the answer, or an invitation to come back."""
-    if is_transient_status(error.code):
-        return TransientHttpError(url, error.code, retry_after(error, wall))
-    return HttpStatusError(f"{url} answered {error.code}", error.code)
+    try:
+        if is_transient_status(error.code):
+            return TransientHttpError(url, error.code, retry_after(error, wall))
+        return HttpStatusError(f"{url} answered {error.code}", error.code)
+    finally:
+        error.close()
 
 
 def classify_transport(url: str, error: BaseException) -> ConsumerSourceError:
@@ -196,7 +199,10 @@ def attempt(url: str, timeout: float, fetch, wall=utcnow) -> str:
     try:
         return fetch(url, timeout)
     except urllib.error.HTTPError as error:
-        raise classify_http(url, error, wall) from error
+        try:
+            raise classify_http(url, error, wall) from error
+        finally:
+            error.close()
     except OSError as error:
         raise classify_transport(url, error) from error
 

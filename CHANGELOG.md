@@ -240,6 +240,14 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   of `chatgpt-use` #85 and `agent-isolation` #86, and this map is the
   inventory they are built on. Nothing in `src/process_kit` changed.
 
+## [0.4.0] - 2026-12-14
+
+### Changed
+
+- Packaging and release workflow updates: pre-publication verification on
+  Python 3.12, 3.13, 3.14 and 3.15, immutable release assets, and
+  checksum verification of published artifacts.
+
 ## [0.3.0] - 2026-12-11
 
 The lifecycle is split out of the runner, the answer about the group is one
