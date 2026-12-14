@@ -167,11 +167,16 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   hygiene and `no_new_privs` are the mandatory baseline of #14 and are not
   repeated. Nothing in `src/process_kit` changed, and it still knows
   nothing about namespaces. The measurements, the matrix and the limits
-  are in `experiments/namespaces/README.md`. The selected production split
-  is systemd + cgroup v2 for lifecycle, Bubblewrap for the per-launch
-  namespace/filesystem sandbox, and libseccomp only for a per-launch syscall
-  policy that systemd's unit-wide `SystemCallFilter=` cannot express. Direct
-  `unshare` remains research-only.
+  are in `experiments/namespaces/README.md`. The architectural split
+  supported by the evidence is systemd + cgroup v2 for lifecycle, Bubblewrap
+  for the per-launch namespace/filesystem sandbox, and libseccomp only for an
+  additional per-launch syscall policy that systemd's unit-wide
+  `SystemCallFilter=` cannot express. Direct `unshare` remains research-only.
+  This experiment is a measurement base for #8, not completion of #8: the
+  external host PID producer/consumer inventory, the real agent syscall
+  policy, the privileged root-Supervisor integration and the root-Supervisor
+  user-namespace model remain unproven. No production default, consumer
+  behavior or completed production ADR is declared.
 
 - THE CGROUP V2 EXPERIMENT, AND IT IS OUTSIDE THE PACKAGE. The directory
   `experiments/cgroup_v2` measures what a supervisor can do with a cgroup

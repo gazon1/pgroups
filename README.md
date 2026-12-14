@@ -1016,14 +1016,22 @@ itself is held to.
   inside a user namespace, that the PID namespace's local pid is never the
   host pid, that an empty network namespace is not a deny policy unless it
   cannot be left, and that a seccomp profile which cannot be installed
-  fails closed. The production split it supports is systemd + cgroup v2 for
-  lifecycle, Bubblewrap for the per-launch namespace/filesystem sandbox, and
-  libseccomp only for a per-launch syscall policy that the unit-wide
-  `SystemCallFilter=` cannot express; direct `unshare` is research-only.
+  fails closed. The architectural split supported by the evidence is systemd
+  + cgroup v2 for lifecycle, Bubblewrap for the per-launch
+  namespace/filesystem sandbox, and libseccomp only for an additional
+  per-launch syscall policy that the unit-wide `SystemCallFilter=` cannot
+  express; direct `unshare` is research-only.
 
-All three were measured on a real booted host - an Ubuntu 24.04 guest under
-KVM for the first two, and the Fedora host of the third - and each says
-what it does NOT prove. The second one does not claim that a cgroup
+  This directory is a measurement base for #8, not completion of #8. The
+  external host PID producer/consumer inventory, the real agent syscall
+  policy, the privileged root-Supervisor integration and the root-Supervisor
+  user-namespace model remain unproven. No production default, consumer
+  behavior or completed production ADR is declared here.
+
+Their recorded scenarios were measured on real booted hosts - an Ubuntu 24.04
+guest under KVM for the first two, and an unprivileged Fedora host for the
+third. Privileged or policy paths that were not run remain `not-tested`.
+Each experiment says what it does NOT prove. The second one does not claim that a cgroup
 isolates two workloads from one another: it is a membership and a
 termination boundary, and the filesystem, the signals, the network and the
 kernel are outside it. The third does not claim that a namespace is a

@@ -40,9 +40,24 @@ The short answer this experiment gives is measured, not argued:
   under a user namespace transition (AppArmor did on the CI host), and the
   experiment reports the observed label instead of assuming either outcome.
 
-Everything below was MEASURED on the host of the next section.  Every
-MEASUREMENT comes out of a scenario that prints one line of JSON, and every
-scenario is read by a test that says what the measurement means.
+## Completion status
+
+This PR is a measurement base for #8. It does not complete #8 and it is not a
+completed production ADR. These acceptance gaps remain:
+
+- all host PID producers and consumers in `agent-isolation` are not
+  inventoried, so PID-namespace enablement is not established;
+- the real syscall policy for the agent workflow is not defined, so the
+  libseccomp experiment is mechanism evidence only;
+- the real root Supervisor integration remains `not-tested` until it runs on
+  a privileged disposable host;
+- the measurements on an unprivileged Fedora host do not establish whether
+  the root Supervisor needs a user namespace.
+
+No production default, consumer behavior or security policy is changed or
+declared ready here. Statements below marked as measured come from a scenario
+that prints one line of JSON and from a test that says what the measurement
+means. `not-tested` remains `not-tested`.
 
 ## The host it was measured on
 
@@ -209,11 +224,10 @@ Measured, BOTH ways: `unshare(CLONE_NEWNS)`, `CLONE_NEWPID`, `CLONE_NEWNET`,
 tried DIRECTLY, and each SUCCEEDS right after `CLONE_NEWUSER`.  The two
 answers are kept apart in the record (`layers` and `layers_direct`), so a
 host that can create them directly is not described as one that needs a
-user namespace.  This is a fact about an UNPRIVILEGED host.  A root
-Supervisor (the model of #14) does not need a user namespace to create
-them, and this experiment does NOT claim it does: the question of whether
-the selected backend needs one is answered by the backend decision of #6,
-and here the answer is only "on this host, for this privilege model, yes".
+user namespace. This is a fact about an UNPRIVILEGED host. The experiment
+does NOT measure whether a root Supervisor (the model of #14) needs a user
+namespace; that remains for the backend decision of #6 and a privileged host.
+Here the answer is only "on this host, for this privilege model, yes".
 
 ### 3. The PID namespace: two numbers, and the host uses its own
 
@@ -361,6 +375,10 @@ Bubblewrap limitations, beside the independent options:
 
 ## The invariants
 
+The table names evidence paths, not completion status. A missing privileged
+run or an untested policy remains `not-tested`; the presence of a test or
+scenario name is not evidence that it succeeded.
+
 | ID | Contract | Evidence path |
 | --- | --- | --- |
 | I1 | lifecycle belongs to systemd/cgroup v2 | `experiments/host_root`; privileged `integration` membership/cleanup checks |
@@ -382,7 +400,7 @@ Bubblewrap limitations, beside the independent options:
 | I17 | consumer parity is actually checked | pinned CI checkout plus `NAMESPACE_PARITY_REQUIRED=1` |
 | I18 | existing #14 baseline is not weakened | `experiments/host_root`; integration credential/capability/group/NNP/FD checks |
 
-## The architectural conclusion
+## The working architectural split
 
 The question of the PR is which isolation layers can be enabled
 independently, and what a backend imposes.  The measured answer:
@@ -404,7 +422,11 @@ independently, and what a backend imposes.  The measured answer:
   ownership and termination of the whole workload.  They are the baseline and
   not layers here.
 
-### The selected production mechanisms
+### The working split, not a production decision
+
+The split below is the architectural conclusion used to organize the
+evidence. It is not a completed ADR, a production default or a
+production-ready security policy.
 
 | Guarantee | Mechanism | What it guarantees | What it does not guarantee |
 | --- | --- | --- | --- |
@@ -419,8 +441,8 @@ independently, and what a backend imposes.  The measured answer:
 host lists the relevant controls, including `RestrictNamespaces=`,
 `SystemCallFilter=`, `SystemCallArchitectures=`, `PrivateNetwork=`,
 `ProtectHome=`, `ProtectSystem=`, `NoNewPrivileges=` and the capability
-bounding set. The selected architecture is therefore not “systemd instead of
-Bubblewrap”:
+bounding set. The architectural split supported by the evidence is not
+“systemd instead of Bubblewrap”:
 
 - systemd is the outer lifecycle and, when a service-wide policy is wanted,
   the outer policy owner;
@@ -431,29 +453,32 @@ Bubblewrap”:
 - direct `unshare`, namespace handshakes and manual uid/gid mapping remain
   research tools. They are not a production backend.
 
-The minimum custom production code is therefore the integration boundary:
-translate the selected policy into a Supervisor argument, pass the Bubblewrap
-sandbox arguments, install libseccomp only when requested, validate the
-effective result, and keep the workload inside the Supervisor's cgroup. The
-experiment does not add a second namespace manager.
+This experiment does not approve production integration code. It identifies
+the boundary future work would still need to prove: translating policy into a
+Supervisor argument, passing Bubblewrap arguments, installing libseccomp only
+when requested, validating the effective result, and keeping the workload
+inside the Supervisor's cgroup. It does not add a second namespace manager.
 
-### Readiness, per capability
+### Evidence status, per capability
 
-- **PID namespace - conditionally ready.** Host-side identity is sound
+- **PID namespace - mechanism measured; enablement not established.**
+  Host-side identity is measured
   (`NSpid` host-first, `(pid, start time)` as the reuse-safe identity, pidfd
   signalling by the host pid). It is not a default: `agent-isolation`
   deliberately runs WITHOUT `--unshare-pid` because the `heavy` slot holder
-  record names a host pid. This experiment proves the process-identity
-  mechanism, not every PID consumer in every project.
+  record names a host pid. The external PID producer/consumer inventory is
+  still missing.
 - **Network namespace - not a policy yet.** A new connection is refused and
   the host namespace cannot be rejoined, but an INHERITED connection keeps
   working: an empty netns is not a policy about descriptors the workload was
   handed. A real policy needs an fd-hygiene rule above it (I9/I10).
-- **Mount namespace - ready, with a measured limitation.** Parity with the
+- **Mount namespace - backend behavior measured; production policy not
+  decided.** Parity with the
   real `agent-isolation` argv holds for visibility, read-only (`EROFS`), bind
   ordering, symlinks and propagation; the read-only *remount* is refused in a
   user namespace, which a non-root backend must account for (I11).
-- **Seccomp - mechanism ready, PRODUCTION PROFILE NOT READY.** A filter
+- **Seccomp - installation mechanism measured; production profile not
+  defined.** A filter
   installs, blocks a chosen syscall, fails closed when uninstallable, and an
   ordinary workflow (fork/exec/signal/wait/file I/O/exit) runs under an allow
   filter while a `clone` denial breaks it.  But the required syscall set of a
@@ -501,6 +526,10 @@ measurement and not the decision:
 
 ## What this experiment does NOT prove
 
+- **It does not complete issue #8.** The missing acceptance evidence is the
+  external host PID producer/consumer inventory, the real agent syscall policy,
+  the privileged root-Supervisor integration, and the root-Supervisor user
+  namespace model.
 - **It is not a security boundary between two workloads.**  A namespace is
   an isolation of a VIEW, and the kernel is the boundary: a workload that
   finds a kernel bug is not stopped by a namespace.
