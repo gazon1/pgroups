@@ -1,6 +1,11 @@
 # The library's own gate: lint, type check, the real-process tests and the
 # wheel and sdist smoke test. The package is stdlib-only, so the matrix is
 # across the Python versions the consumers run.
+#
+# Nothing here needs root or a self-hosted runner. The privileged integration
+# is intentionally not part of this workflow: a runner label cannot prove that
+# a host is ephemeral. It is run manually only on an externally provisioned
+# disposable host; see experiments/namespaces/README.md.
 name: ci
 
 on:
@@ -38,5 +43,25 @@ jobs:
         run: uv run pytest experiments/cgroup_v2
       - name: The host-root experiment, where the host allows it
         run: uv run pytest experiments/host_root
+      - name: The namespace and security-layer experiment, where the host allows it
+        run: uv run pytest experiments/namespaces
+      - name: Checkout the pinned agent-isolation consumer
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: gazon1/agent-isolation
+          ref: 61773d3fa53cb4159c1016f9064cc9757e1dd7f4
+          path: agent-isolation
+          persist-credentials: false
+      - name: Install Bubblewrap for consumer parity
+        run: sudo apt-get update && sudo apt-get install --yes bubblewrap
+      - name: Consumer parity against the pinned Bubblewrap argv
+        env:
+          AGENT_ISOLATION_REPO: ${{ github.workspace }}/agent-isolation
+          AGENT_ISOLATION_REF: 61773d3fa53cb4159c1016f9064cc9757e1dd7f4
+          NAMESPACE_PARITY_REQUIRED: "1"
+        run: >-
+          uv run pytest
+          experiments/namespaces/test_experiment.py::test_the_sandbox_matches_what_agent_isolation_really_builds
+          -q
       - name: The wheel and the sdist install and run a real child
         run: bash scripts/smoke-wheel.sh

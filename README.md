@@ -987,7 +987,7 @@ consumer's test against this branch.
 
 ## The experiments
 
-Two directories measure things the package deliberately does NOT do. They
+Three directories measure things the package deliberately does NOT do. They
 are not part of `process-kit`, nothing in `src/process_kit` imports them or
 knows they exist, and they are excluded from the lint rules that the package
 itself is held to.
@@ -1007,12 +1007,36 @@ itself is held to.
   observed independently, who cleans up when the supervisor is SIGKILLed
   under `KillMode=control-group`, and that every partial failure fails
   closed.
+- `experiments/namespaces` measures which isolation layers can be enabled
+  INDEPENDENTLY around an owned workload - the six namespaces the issue
+  names (user, mount, PID, network, IPC, UTS) and seccomp beside them -
+  against the baseline of `host_root`: that a profile enters exactly the
+  layers it names and no others (the measurement is the inode of every
+  namespace), that on an unprivileged host the other namespaces exist only
+  inside a user namespace, that the PID namespace's local pid is never the
+  host pid, that an empty network namespace is not a deny policy unless it
+  cannot be left, and that a seccomp profile which cannot be installed
+  fails closed. The architectural split supported by the evidence is systemd
+  + cgroup v2 for lifecycle, Bubblewrap for the per-launch
+  namespace/filesystem sandbox, and libseccomp only for an additional
+  per-launch syscall policy that the unit-wide `SystemCallFilter=` cannot
+  express; direct `unshare` is research-only.
 
-Both were measured on a real booted host - an Ubuntu 24.04 guest under KVM
-- and both say what they do NOT prove. The second one does not claim that a
-cgroup isolates two workloads from one another: it is a membership and a
+  This directory is a measurement base for #8, not completion of #8. The
+  external host PID producer/consumer inventory, the real agent syscall
+  policy, the privileged root-Supervisor integration and the root-Supervisor
+  user-namespace model remain unproven. No production default, consumer
+  behavior or completed production ADR is declared here.
+
+Their recorded scenarios were measured on real booted hosts - an Ubuntu 24.04
+guest under KVM for the first two, and an unprivileged Fedora host for the
+third. Privileged or policy paths that were not run remain `not-tested`.
+Each experiment says what it does NOT prove. The second one does not claim that a cgroup
+isolates two workloads from one another: it is a membership and a
 termination boundary, and the filesystem, the signals, the network and the
-kernel are outside it.
+kernel are outside it. The third does not claim that a namespace is a
+security boundary between two workloads, and it does not answer whether the
+root Supervisor needs a user namespace: that is the backend decision of #6.
 
 ## Development
 
