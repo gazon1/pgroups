@@ -8,6 +8,14 @@ import zipfile
 from email.parser import Parser
 from pathlib import Path
 
+SUPPORTED_PYTHON = ">=3.12,<3.16"
+SUPPORTED_CLASSIFIERS = (
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+)
+
 
 def fail(message: str) -> None:
     raise SystemExit(f"error: {message}")
@@ -20,6 +28,9 @@ def main() -> None:
     wheel = Path(sys.argv[1])
     version = sys.argv[2]
 
+    if not wheel.name.endswith(".whl"):
+        fail(f"{wheel} is not a wheel file")
+
     try:
         with zipfile.ZipFile(wheel) as archive:
             names = archive.namelist()
@@ -28,35 +39,40 @@ def main() -> None:
                 fail(f"{wheel} does not contain exactly one METADATA file")
 
             raw_metadata = archive.read(metadata_names[0]).decode("utf-8")
-    except (OSError, zipfile.BadZipFile) as error:
+    except (OSError, zipfile.BadZipFile, KeyError, UnicodeDecodeError) as error:
         fail(f"cannot read {wheel}: {error}")
 
-    metadata = Parser().parsestr(raw_metadata)
+    try:
+        metadata = Parser().parsestr(raw_metadata)
+    except Exception as error:  # Parser can raise a variety of malformed-input errors.
+        fail(f"cannot parse metadata in {wheel}: {error}")
+
     if metadata.get("Name") != "process-kit":
         fail(f"the wheel name is {metadata.get('Name')!r}, not 'process-kit'")
     if metadata.get("Version") != version:
         fail(f"the wheel version is {metadata.get('Version')!r}, not {version!r}")
 
     requires_python = metadata.get("Requires-Python")
-    if requires_python is None:
-        fail("the wheel metadata has no Requires-Python")
-    if ">=3.12" not in requires_python or "<3.16" not in requires_python:
-        fail(f"Requires-Python does not cover 3.12 through 3.15: {requires_python!r}")
+    if sorted((requires_python or "").split(",")) != ["<3.16", ">=3.12"]:
+        fail(
+            f"Requires-Python is {requires_python!r}, not an exact spelling of {SUPPORTED_PYTHON!r}"
+        )
 
     classifiers = metadata.get_all("Classifier", [])
     if "Operating System :: POSIX :: Linux" not in classifiers:
         fail("the wheel metadata does not declare Linux support")
-    if not any(f"Programming Language :: Python :: 3.{minor}" in classifiers for minor in (12, 13, 14, 15)):
-        fail("the wheel metadata does not declare Python 3.12 through 3.15")
+    for classifier in SUPPORTED_CLASSIFIERS:
+        if classifier not in classifiers:
+            fail(f"the wheel metadata is missing classifier {classifier!r}")
 
     if metadata.get("License-Expression") != "MIT":
         fail(f"License-Expression is {metadata.get('License-Expression')!r}, not 'MIT'")
     license_files = metadata.get_all("License-File", [])
-    if not any(name.endswith("src/process_kit/LICENSE") for name in license_files):
-        fail("the wheel metadata does not point at the package licence file")
+    if "src/process_kit/LICENSE" not in license_files:
+        fail("the wheel metadata does not point at src/process_kit/LICENSE")
 
-    if f"-{version}-" not in wheel.name:
-        fail(f"the wheel filename does not contain version {version!r}")
+    if not wheel.name.startswith(f"process_kit-{version}-"):
+        fail(f"the wheel filename {wheel.name!r} does not match version {version!r}")
 
 
 if __name__ == "__main__":

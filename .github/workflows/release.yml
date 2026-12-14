@@ -25,16 +25,15 @@ permissions:
   contents: read
 
 jobs:
-  publish:
+  build:
     runs-on: ubuntu-latest
     permissions:
-      contents: write # the release and its assets
+      contents: read
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          # A manual run publishes the TAG it names, not whatever main is now.
           ref: ${{ inputs.tag || github.ref }}
           persist-credentials: false
       - name: Reject a dirty tree
@@ -72,7 +71,134 @@ jobs:
             echo "error: no wheel in dist" >&2
             exit 1
           fi
+          if [ "$(find dist -maxdepth 1 -name '*.whl' | wc -l)" -ne 1 ]; then
+            echo "error: expected exactly one wheel" >&2
+            exit 1
+          fi
+          if [ "$(find dist -maxdepth 1 -name '*.tar.gz' | wc -l)" -ne 1 ]; then
+            echo "error: expected exactly one sdist" >&2
+            exit 1
+          fi
           python3 scripts/check-wheel.py "$wheel" "$version"
+      - name: upload the built artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dist
+          path: dist/*
+          if-no-files-found: error
+
+  verify:
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13", "3.14", "3.15"]
+    permissions:
+      contents: read
+    steps:
+      - name: Install uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: download the built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist
+      - name: install and exercise the built wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          wheel="$(find dist -maxdepth 1 -name '*.whl' -print -quit)"
+          if [ -z "$wheel" ]; then
+            echo "error: no wheel in dist" >&2
+            exit 1
+          fi
+          venv="$RUNNER_TEMP/verify-venv"
+          uv venv "$venv" --python "${{ matrix.python-version }}"
+          VIRTUAL_ENV="$venv" uv pip install --no-deps "$wheel"
+          "$venv/bin/python" - <<'PY'
+import sys
+
+from process_kit import (
+    CommandSpec,
+    OwnedProcessGroup,
+    ProcessPolicy,
+    StreamMode,
+    TimedOut,
+    run,
+)
+
+result = run(
+    CommandSpec(
+        sys.executable,
+        ("-c", "import sys; sys.stdout.write(sys.argv[1])", "verified"),
+    ),
+    ProcessPolicy(
+        strategy=OwnedProcessGroup(drain_grace=0.5),
+        timeout=30.0,
+        streams=StreamMode.CAPTURED,
+    ),
+)
+assert result.stdout == b"verified", result
+assert result.complete, result
+
+bounded = run(
+    CommandSpec(sys.executable, ("-c", "import time; time.sleep(30)")),
+    ProcessPolicy(
+        strategy=OwnedProcessGroup(drain_grace=0.5),
+        timeout=0.5,
+        streams=StreamMode.CAPTURED,
+    ),
+)
+assert isinstance(bounded.outcome, TimedOut), bounded.outcome
+assert bounded.stopped, bounded
+assert bounded.returncode is None, bounded.returncode
+print("the built wheel installs and runs on this interpreter")
+PY
+
+  publish:
+    needs: [build, verify]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
+      - name: Reject a dirty tree
+        run: |
+          set -euo pipefail
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "error: the tree is dirty" >&2
+            exit 1
+          fi
+      - name: Install uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          python-version: "3.12"
+      - name: check that the tag is the version of the package
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$'; then
+            echo "error: '$TAG' is not a version tag (vX.Y.Z)" >&2
+            exit 1
+          fi
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          if [ "$version" != "${TAG#v}" ]; then
+            echo "error: tag '$TAG' does not match the package version '$version'" >&2
+            exit 1
+          fi
+      - name: download the built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist
       - name: publish the release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -95,7 +221,11 @@ jobs:
             echo "error: the release needs one wheel and one sdist" >&2
             exit 1
           fi
-          sha256sum "$wheel" "$sdist" > dist/SHA256SUMS
+          if [ "$(find dist -maxdepth 1 -name '*.whl' | wc -l)" -ne 1 ] || [ "$(find dist -maxdepth 1 -name '*.tar.gz' | wc -l)" -ne 1 ]; then
+            echo "error: expected exactly one wheel and one sdist" >&2
+            exit 1
+          fi
+          (cd dist && sha256sum "$(basename "$wheel")" "$(basename "$sdist")" > SHA256SUMS)
           gh release create "$TAG" dist/* \
             --title "process-kit ${version}" \
             --notes "$notes" \
