@@ -28,10 +28,16 @@ consumer's test today.
 
 | What | Which one |
 |---|---|
-| the library | `process-kit` `0.3.0`, the wheel of the `v0.3.0` release, pinned by both consumers with its digest |
-| `chatgpt-use` | commit `e38514acc993bdcc014143e979ce3db2d7ff2785` |
-| `agent-isolation` | commit `61773d3fa53cb4159c1016f9064cc9757e1dd7f4` |
+| the library | `process-kit` `0.4.0`, the wheel of the `v0.4.0` release, with its digest |
+| `chatgpt-use` | commit `e38514acc993bdcc014143e979ce3db2d7ff2785`, the `v0.3.0` release |
+| `agent-isolation` | commit `61773d3fa53cb4159c1016f9064cc9757e1dd7f4`, the `v0.3.0` release |
 | the reasoning | ADR 0010 of `chatgpt-use`, "The synchronous supervisor and no cgroup", and ADR 0007 of the same repository, "The shared process library" |
+
+The pins are written down in ONE place, `compatibility.toml`, and the rows
+above are RENDERED out of it: `python -m release_audit render --check`
+fails when they are stale. The snapshot of the release, the evidence level
+of every suite and the freshness of the consumers are in
+`docs/release-matrix.md`.
 
 A broken consumer test shows up in the CONSUMER's own gate: `chatgpt-use`
 runs its whole suite in `mise run check`, and `agent-isolation` runs
@@ -39,7 +45,7 @@ runs its whole suite in `mise run check`, and `agent-isolation` runs
 matrix says WHICH test of a consumer belongs to WHICH contract, so the red
 test that a change to the library brings has a name and a place - when the
 change is RELEASED and the consumer bumps its pin, which is the work of #85
-and #86. Today both consumers pin the wheel of the release, and the branch
+and #86. Today both consumers pin the `v0.3.0` release, and the branch
 that carries a change is not that wheel.
 
 The pins are commits, and not branches: the answer of a branch is the answer
@@ -369,7 +375,7 @@ be one. The map proves that a promise and its proof are still written down;
 it does not run a consumer's test against this branch, and it does not prove
 that a consumer's test MEANS what the row says. A change made here reaches
 a consumer when it is released and the consumer bumps its pin, and the
-consumers pin the wheel of the release - so the enforcement of the contract
+consumers pin a released wheel - so the enforcement of the contract
 across the repositories is the work of `chatgpt-use` #85 and
 `agent-isolation` #86. Those two are the necessary NEXT steps and not a
 guarantee this map already gives: this map is the inventory they are built

@@ -1,10 +1,13 @@
 """The names, the pins and the shape of the contract matrix.
 
-This module is the ONE place where the names live: the commits the two
-consumers are pinned to, the budget of the network work, the CONVENTION
-of the names of the tests, the contracts of the library and the gaps that
-were measured. The code, the tests and the documents are held against
-this table, and a name that is not in it is not a name.
+This module is the ONE place where the names live: the budget of the
+network work, the CONVENTION of the names of the tests, the contracts of
+the library and the gaps that were measured. The code, the tests and the
+documents are held against this table, and a name that is not in it is
+not a name.
+
+The commits the two consumers are pinned to are NOT here: they come out
+of the compatibility manifest, which owns the snapshot of the release.
 
 NOTHING HERE EXECUTES ANYTHING. The table is data: the checker reads the
 files of a consumer and the names of the map, and it runs no code of a
@@ -16,16 +19,20 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from release_audit.manifest import load
+
 # The repository the check runs in, and the document that holds the map.
 ROOT = Path(__file__).resolve().parents[2]
 MATRIX = ROOT / "docs" / "contract-matrix.md"
 
 # The commits the matrix is written against. A commit and not a branch:
 # the answer of a branch is the answer of today.
-PINS = {
-    "chatgpt-use": "e38514acc993bdcc014143e979ce3db2d7ff2785",
-    "agent-isolation": "61773d3fa53cb4159c1016f9064cc9757e1dd7f4",
-}
+#
+# THEY COME OUT OF THE MANIFEST and not out of this file: the snapshot of
+# the release lives in ONE place, and a commit that is written down twice
+# is a commit that can be one thing in one place and another thing in
+# another.
+PINS = {consumer.name: consumer.commit for consumer in load().consumers}
 
 # The seconds the whole network check may take, the seconds one fetch may
 # take, how many times a TRANSIENT failure is tried again, and the seconds

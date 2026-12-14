@@ -1,0 +1,78 @@
+# The release update: a PROPOSAL of a pin update, and nothing else.
+#
+# The proposal is a patch against the consumer's own dependency snapshot:
+# its pyproject AND its lock file, because a pyproject that names one
+# artifact and a lock file that names another are two snapshots, and the
+# next `uv sync --locked` of that consumer fails on them. The digest of the
+# PUBLISHED artifact is the one in the patch - the bytes that the URL of the
+# release serves - and not the digest of the wheel that was built here, which
+# no consumer could install. The release of the version that is proposed must
+# be published already, and must carry the same code as the candidate.
+#
+# The proposal is printed and uploaded as an artifact, and a human carries it
+# to the consumer's repository: this workflow pushes nothing, opens no pull
+# request and merges nothing, and the checkout of the consumer is not
+# written to.
+#
+# THE NAME OF THE CONSUMER IS NOT LISTED HERE: the manifest holds the names,
+# and the name that is asked for is checked against the manifest. A second
+# list of the consumers is a second source of truth that drifts.
+name: release-update
+
+on:
+  workflow_dispatch:
+    inputs:
+      consumer:
+        description: The consumer to propose a pin update for (a name of the manifest)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  proposal:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+      - name: The candidate wheel
+        run: uv build --wheel --out-dir dist
+      - name: The consumer is one the manifest holds
+        env:
+          # The name comes from the dispatch of the workflow, and it is
+          # never the code of a shell command: it is an environment
+          # variable, and it is checked against the manifest.
+          CONSUMER: ${{ inputs.consumer }}
+        run: |
+          PYTHONPATH=tools python3 -m release_audit list consumers --lines | grep -qx -- "$CONSUMER"
+      - name: The immutable commit of the consumer
+        id: pin
+        env:
+          CONSUMER: ${{ inputs.consumer }}
+        run: |
+          echo "repository=$(PYTHONPATH=tools python3 -m release_audit pin --consumer "$CONSUMER" --field repository)" >> "$GITHUB_OUTPUT"
+          echo "commit=$(PYTHONPATH=tools python3 -m release_audit pin --consumer "$CONSUMER" --field commit)" >> "$GITHUB_OUTPUT"
+      - name: Checkout the consumer at that commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ steps.pin.outputs.repository }}
+          ref: ${{ steps.pin.outputs.commit }}
+          path: consumer
+          persist-credentials: false
+      - name: The proposal
+        env:
+          CONSUMER: ${{ inputs.consumer }}
+        run: |
+          PYTHONPATH=tools python3 -m release_audit propose-updates --consumer "$CONSUMER" --wheel dist/*.whl --checkout consumer | tee proposal.patch
+      - name: The proposal applies to the consumer, and changes nothing
+        run: |
+          git -C consumer apply --check ../proposal.patch
+          test -z "$(git -C consumer status --porcelain)"
+      - name: The proposal, as an artifact
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.0.0
+        with:
+          name: pin-update-${{ inputs.consumer }}
+          path: proposal.patch
+          if-no-files-found: error
