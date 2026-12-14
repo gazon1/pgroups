@@ -75,6 +75,58 @@ def _skip_not_tested(reason: str) -> None:
     pytest.skip(f"not-tested: {reason}")
 
 
+def _finish_harness_run(
+    proc: subprocess.Popen[str], token: str, scratch_base: Path, name: str
+) -> list[str]:
+    """The cleanup of one harness run, and the failures it could not hide.
+
+    Every failure is RETURNED and never raised: a cleanup failure is a fact
+    about the cleanup, and it must not replace the reason of the scenario.
+    The cleanup is only PROVEN by a complete scan that found no survivor.
+    """
+
+    failures: list[str] = []
+    if proc.poll() is None:
+        _cleanup_session(proc.pid, token)
+        with contextlib.suppress(Exception):
+            proc.communicate(timeout=5)
+    scan = _scan_session(proc.pid, token)
+    if not scan["complete"]:
+        failures.append(
+            f"the final process scan of scenario {name!r} was incomplete: {scan['errors']}; "
+            "the absence of leftover processes is not proven"
+        )
+    elif scan["survivors"]:
+        cleanup = _cleanup_session(proc.pid, token)
+        if not cleanup["proven"]:
+            failures.append(
+                f"scenario {name!r} left active processes: {cleanup['after']['survivors']} "
+                f"(the cleanup was not proven: {cleanup['errors']})"
+            )
+    cleanup_error = linux.remove_tree(scratch_base)
+    if cleanup_error:
+        failures.append(cleanup_error)
+    return failures
+
+
+def _report_cleanup_failures(failures: list[str], primary: BaseException | None) -> None:
+    """The failures of a cleanup, beside the error that caused them.
+
+    Both reasons are kept: the original error travels as the exception, and
+    the cleanup failure is a NOTE of it.  Without an original error the
+    cleanup failure is the failure of the run.
+    """
+
+    if not failures:
+        return
+    message = "; ".join(failures)
+    if primary is not None:
+        primary.add_note(message)
+        print(message, file=sys.stderr)
+        return
+    pytest.fail(message)
+
+
 def _run(name: str, *, env: dict[str, str] | None = None) -> dict:
     """Run one scenario and return its record.
 
@@ -108,14 +160,16 @@ def _run(name: str, *, env: dict[str, str] | None = None) -> dict:
             # Bounded cleanup of processes that carry BOTH this harness's PGID
             # and its unique environment token.  Every signal still goes to a
             # verified (pid,starttime) through a pidfd.
-            survivors, leftover = _cleanup_session(proc.pid, run_env["POC_NS_RUN_TOKEN"])
+            cleanup = _cleanup_session(proc.pid, run_env["POC_NS_RUN_TOKEN"])
             with contextlib.suppress(Exception):
                 stdout, stderr = proc.communicate(timeout=5)
             # Best-effort cleanup of harness-owned scratch base after killing.
             linux.remove_tree(scratch_base)
             pytest.fail(
                 f"scenario {name!r} timed out after {TIMEOUT}s and was killed; "
-                f"survivors_before_cleanup={survivors} survivors_after_cleanup={leftover} "
+                f"survivors_before_cleanup={cleanup['before']['survivors']} "
+                f"survivors_after_cleanup={cleanup['after']['survivors']} "
+                f"cleanup_proven={cleanup['proven']} "
                 f"scratch_base={scratch_base}\nstdout:\n{stdout}\nstderr:\n{stderr}"
             )
 
@@ -157,96 +211,186 @@ def _run(name: str, *, env: dict[str, str] | None = None) -> dict:
                 f"scenario {name!r} failed ({proc.returncode}): "
                 f"{record.get('broken') or record}\nstderr:\n{stderr}"
             )
-        survivors = _session_survivors(proc.pid, run_env["POC_NS_RUN_TOKEN"])
-        if survivors:
-            before, leftover = _cleanup_session(proc.pid, run_env["POC_NS_RUN_TOKEN"])
+        scan = _scan_session(proc.pid, run_env["POC_NS_RUN_TOKEN"])
+        if not scan["complete"]:
+            # The scan could not read everything it walked: the absence of a
+            # survivor is NOT proven, and an unproven absence is not a pass.
+            pytest.fail(
+                f"scenario {name!r} left the process scan INCOMPLETE: {scan['errors']}; "
+                "the absence of leftover processes is not proven\n"
+                f"stderr:\n{stderr}"
+            )
+        if scan["survivors"]:
+            cleanup = _cleanup_session(proc.pid, run_env["POC_NS_RUN_TOKEN"])
             pytest.fail(
                 f"scenario {name!r} left active processes after normal completion: "
-                f"before={before} after={leftover}\nstderr:\n{stderr}"
+                f"before={cleanup['before']['survivors']} "
+                f"after={cleanup['after']['survivors']} "
+                f"cleanup_proven={cleanup['proven']}\nstderr:\n{stderr}"
             )
         return record
     finally:
         # The scenario owns its own scratch cleanup; the harness removes the
         # per-run base only after the scenario process is gone.
-        cleanup_errors: list[str] = []
-        primary_error = sys.exc_info()[1] is not None
-        if proc.poll() is None:
-            _cleanup_session(proc.pid, run_env["POC_NS_RUN_TOKEN"])
-            with __import__("contextlib").suppress(Exception):
-                proc.communicate(timeout=5)
-        leftover = _session_survivors(proc.pid, run_env["POC_NS_RUN_TOKEN"])
-        if leftover:
-            _, leftover = _cleanup_session(proc.pid, run_env["POC_NS_RUN_TOKEN"])
-            if leftover:
-                cleanup_errors.append(f"scenario {name!r} left active processes: {leftover}")
-        cleanup_error = linux.remove_tree(scratch_base)
-        if cleanup_error:
-            cleanup_errors.append(cleanup_error)
-        if cleanup_errors:
-            message = "; ".join(cleanup_errors)
-            if primary_error:
-                print(message, file=sys.stderr)
-            else:
-                pytest.fail(message)
+        _report_cleanup_failures(
+            _finish_harness_run(proc, run_env["POC_NS_RUN_TOKEN"], scratch_base, name),
+            sys.exc_info()[1],
+        )
 
 
-def _session_survivors(
-    pgid: int, token: str, *, include_zombies: bool = False
-) -> list[dict[str, object]]:
-    """Processes owned by one harness run, with stable identities."""
+def _read_proc_text(path: Path) -> str:
+    """Read a text file of /proc.  The seam the tests fake."""
 
-    alive: list[dict[str, object]] = []
-    for entry in Path("/proc").iterdir():
+    return path.read_text()
+
+
+def _read_proc_bytes(path: Path) -> bytes:
+    """Read a binary file of /proc.  The seam the tests fake."""
+
+    return path.read_bytes()
+
+
+def _scan_session(
+    pgid: int,
+    token: str,
+    *,
+    root: Path = Path("/proc"),
+    include_zombies: bool = False,
+) -> dict[str, object]:
+    """The processes of one harness session, and how sure the scan is.
+
+    The contract of the scan:
+
+    - the STAT is read and parsed FIRST, and its PGID decides whether the
+      process belongs to the session at all: the ENVIRONMENT of a process of
+      another group is never read, because it is not evidence about us;
+    - a process that ended while the scan walked /proc (ENOENT) is a RACE of
+      the scan and not a survivor;
+    - any other read error, and a stat that cannot be parsed, make the scan
+      INCOMPLETE: an incomplete scan cannot prove the absence of a survivor,
+      and it is never an empty list of survivors;
+    - a survivor carries its stable identity: the pid and the start time.
+    """
+
+    survivors: list[dict[str, object]] = []
+    errors: list[dict[str, object]] = []
+    scanned = 0
+    wanted = token.encode()
+    try:
+        entries = sorted(root.iterdir())
+    except OSError as exc:
+        return {
+            "survivors": [],
+            "complete": False,
+            "errors": [{"what": "proc", "error": str(exc), "errno": exc.errno}],
+            "scanned": 0,
+        }
+    for entry in entries:
         if not entry.name.isdigit():
             continue
         pid = int(entry.name)
         try:
-            stat = (entry / "stat").read_text()
-            environment = (entry / "environ").read_bytes()
-        except OSError:
+            stat = _read_proc_text(entry / "stat")
+        except FileNotFoundError:
+            # The process ended while the scan walked /proc: a race of the
+            # scan, and not a survivor.
+            continue
+        except OSError as exc:
+            errors.append({"pid": pid, "what": "stat", "errno": exc.errno, "error": str(exc)})
             continue
         # format: pid (comm) state ppid pgid ...
         parts = stat.rsplit(")", 1)
-        if len(parts) != 2:
-            continue
-        fields = parts[1].split()
+        fields = parts[1].split() if len(parts) == 2 else []
         if len(fields) < 20:
+            errors.append({"pid": pid, "what": "stat", "error": "the stat is not parsable"})
             continue
         try:
             proc_pgid = int(fields[2])
+            parent = int(fields[1])
         except ValueError:
+            errors.append({"pid": pid, "what": "stat", "error": "the stat has no numeric pgid"})
             continue
-        if proc_pgid == pgid:
-            if token.encode() not in environment:
-                continue
-            state = fields[0]
-            if state == "Z" and not include_zombies:
-                continue
-            alive.append(
-                {
-                    "pid": pid,
-                    "starttime": fields[19],
-                    "state": state,
-                    "ppid": int(fields[1]),
-                }
-            )
-    return alive
+        scanned += 1
+        if proc_pgid != pgid:
+            # The environment of a process of another group is NOT read.
+            continue
+        state = fields[0]
+        if state == "Z" and not include_zombies:
+            # A zombie is a process that TERMINATED: it is not an active
+            # process of the session, and the kernel does not even let its
+            # environment be read any more (EACCES).  Its state is known,
+            # so it is not an unknown and not a survivor.
+            continue
+        try:
+            environment = _read_proc_bytes(entry / "environ")
+        except FileNotFoundError:
+            # The process ended while its environment was read: a race.
+            continue
+        except OSError as exc:
+            errors.append({"pid": pid, "what": "environ", "errno": exc.errno, "error": str(exc)})
+            continue
+        if wanted not in environment:
+            continue
+        survivors.append(
+            {
+                "pid": pid,
+                "starttime": fields[19],
+                "state": state,
+                "ppid": parent,
+            }
+        )
+    return {
+        "survivors": survivors,
+        "complete": not errors,
+        "errors": errors,
+        "scanned": scanned,
+    }
 
 
 def _cleanup_session(
-    pgid: int, token: str
-) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
-    """Stop one harness-owned session and return its before/after evidence."""
+    pgid: int,
+    token: str,
+    *,
+    root: Path = Path("/proc"),
+    deadline_seconds: float = 10.0,
+) -> dict[str, object]:
+    """Stop one harness-owned session and return the evidence of the cleanup.
 
-    before = _session_survivors(pgid, token)
-    for identity in before:
-        process_identity.signal_verified(identity, 9)
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
-        if not _session_survivors(pgid, token):
+    The cleanup is PROVEN only by a COMPLETE scan that finds no survivor.  A
+    signal that could not be sent is not a failure by itself: the scan after
+    it decides whether the process is gone.  A scan that is not complete
+    proves nothing, and it is never read as an empty list of survivors.
+    """
+
+    before = _scan_session(pgid, token, root=root)
+    signals: list[dict[str, object]] = []
+    for identity in before["survivors"]:
+        outcome = process_identity.signal_verified(identity, 9)
+        signals.append(
+            {
+                "pid": identity["pid"],
+                "sent": bool(outcome.get("sent")),
+                "reason": outcome.get("reason"),
+            }
+        )
+    after = before
+    deadline = time.monotonic() + deadline_seconds
+    while True:
+        after = _scan_session(pgid, token, root=root)
+        if after["complete"] and not after["survivors"]:
+            break
+        if time.monotonic() >= deadline:
             break
         time.sleep(0.05)
-    return before, _session_survivors(pgid, token)
+    return {
+        "before": before,
+        "after": after,
+        "signals": signals,
+        "complete": after["complete"],
+        # The cleanup is proven only by a complete scan that found nothing.
+        "proven": bool(after["complete"] and not after["survivors"]),
+        "errors": list(before["errors"]) + list(after["errors"]),
+    }
 
 
 def _host() -> layers.Host:
@@ -1321,9 +1465,14 @@ def test_harness_cleanup_uses_verified_owned_processes() -> None:
         start_new_session=True,
     )
     try:
-        before, after = _cleanup_session(child.pid, token)
-        assert [item["pid"] for item in before] == [child.pid], before
-        assert after == [], after
+        cleanup = _cleanup_session(child.pid, token)
+        before = cleanup["before"]["survivors"]
+        after = cleanup["after"]["survivors"]
+        assert [item["pid"] for item in before] == [child.pid], cleanup
+        assert after == [], cleanup
+        # The cleanup is proven by a complete scan that found nothing.
+        assert cleanup["complete"] is True, cleanup
+        assert cleanup["proven"] is True, cleanup
         assert child.wait(timeout=10) == -9
     finally:
         if child.poll() is None:
@@ -1583,10 +1732,44 @@ def test_the_runner_refuses_to_measure_a_profile_whose_pid_child_never_reports(
     assert not Path(f"/proc/{child_pid}").exists()
 
 
+def _seccomp_preflight(available: bool, reason: str) -> None:
+    """The preflight of the seccomp probe: an absent seccomp is a skip."""
+
+    if not available:
+        pytest.skip(f"seccomp is not available on this host: {reason}")
+
+
+def _require_seccomp_install(payload: dict) -> None:
+    """The filter that does not install is a FAILURE, and not a skip.
+
+    The preflight already said that seccomp works on this host: a filter that
+    does not install after that is a broken measurement, and it must not be
+    turned into a skip that reads like a pass.
+    """
+
+    if "install_failed" in payload:
+        pytest.fail(f"libseccomp could not install the probe profile: {payload}")
+
+
+def _assert_execve_was_refused(payload: dict) -> None:
+    """What the workflow under a filter that refuses execve must show."""
+
+    # The exec was NOT confirmed: the filter refused it, and the refusal
+    # carries the errno of the refusal.
+    assert payload.get("fork") == "ok", payload
+    assert payload["exec"]["ok"] is False, payload
+    assert payload["exec"]["state"] == "refused", payload
+    assert payload["exec"]["errno"] == errno.EPERM, payload
+    # The child was reaped, and it was not signalled: there was no confirmed
+    # exec to signal.
+    assert payload.get("wait") == "REAPED", payload
+    assert "signal" not in payload, payload
+    assert payload.get("error"), payload
+
+
 def test_a_seccomp_filter_that_denies_execve_cannot_pass_the_workflow() -> None:
     answer = layers.seccomp_supported()
-    if not answer.available:
-        pytest.skip(f"seccomp is not available on this host: {answer.reason}")
+    _seccomp_preflight(answer.available, answer.reason)
     script = (
         "import json, sys\n"
         f"sys.path.insert(0, {str(HERE)!r})\n"
@@ -1609,19 +1792,8 @@ def test_a_seccomp_filter_that_denies_execve_cannot_pass_the_workflow() -> None:
     lines = [line for line in done.stdout.splitlines() if line.strip()]
     assert lines, f"the workflow probe printed nothing: {done.stderr}"
     payload = json.loads(lines[-1])
-    if "install_failed" in payload:
-        pytest.skip(f"libseccomp could not install the probe profile: {payload}")
-    # The exec was NOT confirmed: the filter refused it, and the refusal
-    # carries the errno of the refusal.
-    assert payload.get("fork") == "ok", payload
-    assert payload["exec"]["ok"] is False, payload
-    assert payload["exec"]["state"] == "refused", payload
-    assert payload["exec"]["errno"] == errno.EPERM, payload
-    # The child was reaped, and it was not signalled: there was no confirmed
-    # exec to signal.
-    assert payload.get("wait") == "REAPED", payload
-    assert "signal" not in payload, payload
-    assert payload.get("error"), payload
+    _require_seccomp_install(payload)
+    _assert_execve_was_refused(payload)
 
 
 class _FakeProc:
@@ -1833,3 +2005,395 @@ def test_a_cleanup_failure_is_not_hidden_by_a_successful_scenario(
     # The measurement is kept, and so is the reason of the cleanup.
     assert record["evidence"]["measurement"]["measured"] is True, record
     assert "scratch_cleanup_error" in record["reason"], record
+
+
+# --- The scan of the processes, and the cleanup it proves --------------------
+#
+# The scan of the processes is a MEASUREMENT, and it has the same contract
+# as every other measurement here: what it did not read is not an absence,
+# and an unknown state is never an empty list.
+
+
+def _stat_line(
+    pid: int,
+    pgid: int,
+    *,
+    ppid: int = 1,
+    state: str = "S",
+    starttime: str = "424242",
+) -> str:
+    """A /proc/<pid>/stat line, in the kernel's own format."""
+
+    fields = [state, str(ppid), str(pgid)] + ["0"] * 16 + [starttime]
+    return f"{pid} (python3) " + " ".join(fields)
+
+
+class _FakeProcTree:
+    """A fake /proc: one directory per pid, with the files the test needs.
+
+    The files answer with their content or with the ERROR the test needs
+    them to answer with, and every read is recorded, so a test can prove
+    that a file was NOT read.
+    """
+
+    def __init__(self, root: Path, files: dict[tuple[str, str], str | bytes | OSError]):
+        self.root = root
+        self.files = files
+        self.read: list[tuple[str, str]] = []
+
+    def _answer(self, path: Path) -> str | bytes | OSError:
+        key = (path.parent.name, path.name)
+        self.read.append(key)
+        value = self.files.get(key)
+        if value is None:
+            raise FileNotFoundError(errno.ENOENT, f"no such file: {path}")
+        if isinstance(value, OSError):
+            raise value
+        return value
+
+    def text(self, path: Path) -> str:
+        value = self._answer(path)
+        return value.decode() if isinstance(value, bytes) else str(value)
+
+    def binary(self, path: Path) -> bytes:
+        value = self._answer(path)
+        return value if isinstance(value, bytes) else str(value).encode()
+
+
+def _fake_proc(
+    tmp_path: Path, pids: list[str], files: dict[tuple[str, str], str | bytes | OSError]
+) -> tuple[Path, _FakeProcTree]:
+    """A fake /proc tree, and the reader that answers for it."""
+
+    root = tmp_path / "proc"
+    root.mkdir(exist_ok=True)
+    for pid in pids:
+        (root / pid).mkdir(exist_ok=True)
+    return root, _FakeProcTree(root, files)
+
+
+def _install_fake_proc(monkeypatch: pytest.MonkeyPatch, fake: _FakeProcTree) -> None:
+    """The scan reads /proc through these two seams, and the test owns them."""
+
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "_read_proc_text", fake.text)
+    monkeypatch.setattr(module, "_read_proc_bytes", fake.binary)
+
+
+def test_a_process_that_vanished_while_the_scan_walked_proc_is_a_race(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    root, fake = _fake_proc(
+        tmp_path,
+        ["4242"],
+        {("4242", "stat"): FileNotFoundError(errno.ENOENT, "the process ended")},
+    )
+    _install_fake_proc(monkeypatch, fake)
+    scan = _scan_session(4242, "token", root=root)
+    # The race is not a survivor, and it does not make the scan incomplete.
+    assert scan["survivors"] == [], scan
+    assert scan["complete"] is True, scan
+    assert scan["errors"] == [], scan
+
+
+def test_a_stat_that_cannot_be_read_is_not_the_absence_of_a_process(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    root, fake = _fake_proc(
+        tmp_path,
+        ["4242"],
+        {("4242", "stat"): PermissionError(errno.EACCES, "denied")},
+    )
+    _install_fake_proc(monkeypatch, fake)
+    scan = _scan_session(4242, "token", root=root)
+    # The measurement is INCOMPLETE: the absence is not proven.
+    assert scan["survivors"] == [], scan
+    assert scan["complete"] is False, scan
+    assert scan["errors"], scan
+    assert scan["errors"][0]["errno"] == errno.EACCES, scan
+
+
+def test_a_malformed_stat_is_not_the_absence_of_a_process(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    root, fake = _fake_proc(
+        tmp_path,
+        ["4242"],
+        {("4242", "stat"): "4242 (python3) S 1"},
+    )
+    _install_fake_proc(monkeypatch, fake)
+    scan = _scan_session(4242, "token", root=root)
+    assert scan["survivors"] == [], scan
+    assert scan["complete"] is False, scan
+    assert scan["errors"], scan
+
+
+def test_the_environment_of_another_group_is_not_read(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    root, fake = _fake_proc(
+        tmp_path,
+        ["1", "4242"],
+        {
+            ("1", "stat"): _stat_line(1, 999),
+            # The environment of a process of another group would fail here
+            # if it were read at all.
+            ("1", "environ"): PermissionError(errno.EACCES, "denied"),
+            ("4242", "stat"): _stat_line(4242, 4242),
+            ("4242", "environ"): b"OTHER=1\n",
+        },
+    )
+    _install_fake_proc(monkeypatch, fake)
+    scan = _scan_session(4242, "token", root=root)
+    assert scan["complete"] is True, scan
+    assert scan["survivors"] == [], scan
+    # The environment of the process of the other group was never read.
+    assert ("1", "environ") not in fake.read, fake.read
+
+
+def test_an_environment_that_cannot_be_read_makes_the_scan_incomplete(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    root, fake = _fake_proc(
+        tmp_path,
+        ["4242"],
+        {
+            ("4242", "stat"): _stat_line(4242, 4242),
+            ("4242", "environ"): PermissionError(errno.EACCES, "denied"),
+        },
+    )
+    _install_fake_proc(monkeypatch, fake)
+    scan = _scan_session(4242, "token", root=root)
+    assert scan["complete"] is False, scan
+    assert scan["errors"], scan
+    assert scan["errors"][0]["what"] == "environ", scan
+
+
+def test_a_zombie_of_the_session_is_not_an_active_survivor(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    root, fake = _fake_proc(
+        tmp_path,
+        ["4242"],
+        {
+            ("4242", "stat"): _stat_line(4242, 4242, state="Z"),
+            # The kernel refuses the environment of a zombie: the scan does
+            # not read it, and a terminated process is not an unknown one.
+            ("4242", "environ"): PermissionError(errno.EACCES, "denied"),
+        },
+    )
+    _install_fake_proc(monkeypatch, fake)
+    scan = _scan_session(4242, "token", root=root)
+    assert scan["complete"] is True, scan
+    assert scan["survivors"] == [], scan
+    assert ("4242", "environ") not in fake.read, fake.read
+
+
+def test_a_complete_scan_without_session_processes_confirms_the_absence(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    root, fake = _fake_proc(
+        tmp_path,
+        ["4242"],
+        {
+            ("4242", "stat"): _stat_line(4242, 4242),
+            ("4242", "environ"): b"OTHER=1\n",
+        },
+    )
+    _install_fake_proc(monkeypatch, fake)
+    scan = _scan_session(4242, "token", root=root)
+    assert scan["complete"] is True, scan
+    assert scan["errors"] == [], scan
+    assert scan["survivors"] == [], scan
+
+
+def test_a_process_of_the_session_is_a_survivor_with_a_stable_identity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    root, fake = _fake_proc(
+        tmp_path,
+        ["4242"],
+        {
+            ("4242", "stat"): _stat_line(4242, 4242, ppid=7, starttime="987654"),
+            ("4242", "environ"): b"POC_NS_RUN_TOKEN=token\n",
+        },
+    )
+    _install_fake_proc(monkeypatch, fake)
+    scan = _scan_session(4242, "token", root=root)
+    assert scan["complete"] is True, scan
+    assert scan["survivors"] == [{"pid": 4242, "starttime": "987654", "state": "S", "ppid": 7}], (
+        scan
+    )
+
+
+def test_an_incomplete_scan_does_not_prove_a_cleanup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    root, fake = _fake_proc(
+        tmp_path,
+        ["4242"],
+        {("4242", "stat"): PermissionError(errno.EACCES, "denied")},
+    )
+    _install_fake_proc(monkeypatch, fake)
+    cleanup = _cleanup_session(4242, "token", root=root, deadline_seconds=0.1)
+    assert cleanup["complete"] is False, cleanup
+    assert cleanup["proven"] is False, cleanup
+    assert cleanup["errors"], cleanup
+
+
+def test_a_process_that_could_not_be_signalled_is_not_a_survivor_when_it_is_gone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scans: list[int] = []
+
+    def fake_scan(_pgid: int, _token: str, **_kwargs: object) -> dict:
+        scans.append(1)
+        if len(scans) == 1:
+            return {
+                "survivors": [{"pid": 4242, "starttime": "1", "state": "S", "ppid": 1}],
+                "complete": True,
+                "errors": [],
+                "scanned": 1,
+            }
+        return {"survivors": [], "complete": True, "errors": [], "scanned": 1}
+
+    monkeypatch.setattr(sys.modules[__name__], "_scan_session", fake_scan)
+    monkeypatch.setattr(
+        process_identity,
+        "signal_verified",
+        lambda _identity, _signum: {"sent": False, "reason": "no stable host identity"},
+    )
+    cleanup = _cleanup_session(4242, "token", deadline_seconds=1.0)
+    # The signal could not be sent, but the process was gone: it is not a
+    # survivor, and the cleanup is proven by the scan that followed it.
+    assert cleanup["signals"] == [
+        {"pid": 4242, "sent": False, "reason": "no stable host identity"}
+    ], cleanup
+    assert cleanup["after"]["survivors"] == [], cleanup
+    assert cleanup["proven"] is True, cleanup
+
+
+def test_a_remaining_process_does_not_prove_a_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_scan(_pgid: int, _token: str, **_kwargs: object) -> dict:
+        return {
+            "survivors": [{"pid": 4242, "starttime": "1", "state": "S", "ppid": 1}],
+            "complete": True,
+            "errors": [],
+            "scanned": 1,
+        }
+
+    monkeypatch.setattr(sys.modules[__name__], "_scan_session", fake_scan)
+    cleanup = _cleanup_session(4242, "token", deadline_seconds=0.1)
+    assert cleanup["after"]["survivors"], cleanup
+    assert cleanup["proven"] is False, cleanup
+
+
+def test_an_incomplete_rescan_does_not_prove_a_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_scan(_pgid: int, _token: str, **_kwargs: object) -> dict:
+        return {
+            "survivors": [],
+            "complete": False,
+            "errors": [{"what": "stat", "error": "denied"}],
+            "scanned": 0,
+        }
+
+    monkeypatch.setattr(sys.modules[__name__], "_scan_session", fake_scan)
+    cleanup = _cleanup_session(4242, "token", deadline_seconds=0.1)
+    assert cleanup["complete"] is False, cleanup
+    assert cleanup["proven"] is False, cleanup
+
+
+def test_the_original_error_is_not_lost_when_the_cleanup_fails() -> None:
+    original = RuntimeError("the scenario broke")
+    _report_cleanup_failures(["the cleanup was not proven"], original)
+    # The original error is still the error of the run, and the failure of
+    # the cleanup travels beside it.
+    assert str(original) == "the scenario broke"
+    assert any("the cleanup was not proven" in note for note in original.__notes__)
+
+
+def test_a_cleanup_failure_without_an_original_error_fails_the_run() -> None:
+    with pytest.raises(pytest.fail.Exception):
+        _report_cleanup_failures(["the cleanup was not proven"], None)
+
+
+def test_an_incomplete_final_scan_is_a_cleanup_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def fake_scan(_pgid: int, _token: str, **_kwargs: object) -> dict:
+        return {
+            "survivors": [],
+            "complete": False,
+            "errors": [{"what": "stat", "error": "denied"}],
+            "scanned": 0,
+        }
+
+    monkeypatch.setattr(sys.modules[__name__], "_scan_session", fake_scan)
+
+    class _Finished:
+        pid = 4242
+
+        def poll(self) -> int:
+            return 0
+
+    failures = _finish_harness_run(_Finished(), "token", tmp_path / "scratch", "scenario")
+    # The absence of leftover processes was NOT proven: that is a failure of
+    # the run, and it is reported as one.
+    assert failures, failures
+    assert any("not proven" in failure for failure in failures), failures
+
+
+def test_a_cleanup_that_was_not_proven_is_a_cleanup_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    survivor = {"pid": 4242, "starttime": "1", "state": "S", "ppid": 1}
+
+    def fake_scan(_pgid: int, _token: str, **_kwargs: object) -> dict:
+        return {
+            "survivors": [survivor],
+            "complete": True,
+            "errors": [],
+            "scanned": 1,
+        }
+
+    monkeypatch.setattr(sys.modules[__name__], "_scan_session", fake_scan)
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "_cleanup_session",
+        lambda *_args, **_kwargs: {
+            "before": {"survivors": [survivor], "complete": True, "errors": [], "scanned": 1},
+            "after": {"survivors": [survivor], "complete": True, "errors": [], "scanned": 1},
+            "signals": [],
+            "complete": True,
+            "proven": False,
+            "errors": [],
+        },
+    )
+
+    class _Finished:
+        pid = 4242
+
+        def poll(self) -> int:
+            return 0
+
+    failures = _finish_harness_run(_Finished(), "token", tmp_path / "scratch", "scenario")
+    # A process of the session that is still there is a failure of the run.
+    assert failures, failures
+    assert any("left active processes" in failure for failure in failures), failures
+
+
+def test_an_unavailable_seccomp_allows_a_skip() -> None:
+    with pytest.raises(pytest.skip.Exception):
+        _seccomp_preflight(False, "libseccomp is not available")
+
+
+def test_an_available_seccomp_is_not_skipped() -> None:
+    # The preflight said seccomp works on this host: the probe must not skip.
+    _seccomp_preflight(True, "")
+
+
+def test_a_filter_that_does_not_install_after_the_preflight_fails_the_test() -> None:
+    with pytest.raises(pytest.fail.Exception):
+        _require_seccomp_install({"install_failed": "libseccomp refused the profile"})
+    # A filter that installed is not a failure of the test.
+    _require_seccomp_install({"exec": {"ok": False, "state": "refused", "errno": errno.EPERM}})
