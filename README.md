@@ -986,6 +986,29 @@ DECLARATION at the pinned commit. The check runs no code of a consumer, and
 it is not a cross-repository compatibility gate: it does not run a
 consumer's test against this branch.
 
+## The ADRs
+
+The workload Supervisor of the compatibility matrix above is a DECISION
+before it is a program, and the decisions are written down in
+`docs/adr/`:
+
+- `docs/adr/0001-invocation-boundary.md` is the invocation boundary of
+  #15: the threat model of the unprivileged caller, the four candidates
+  and the three that are rejected, and the narrow channel that is chosen -
+  a fixed root-owned systemd unit with a UNIX domain socket, the peer's uid
+  as the identity, a closed set of request fields and a root-owned policy
+  for everything else;
+- `docs/adr/0002-workload-supervisor.md` is the ADR of #18: the
+  architecture and the API of the Supervisor, the evidence it stands on,
+  the lifecycle and its states, the launch protocol and the credential drop
+  that #14 measured, the host matrix, the rejected alternatives and the
+  GO/NO-GO with the conditions that are still missing.
+
+Neither ADR is an implementation, and neither is a promise that the two
+consumers may adopt the Supervisor: the compatibility matrix above says
+that `chatgpt-use` and `agent-isolation` are NO-GO, and the ADR says the
+same in the same words.
+
 ## The experiments
 
 Three directories measure things the package deliberately does NOT do. They
