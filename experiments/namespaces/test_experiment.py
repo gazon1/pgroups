@@ -94,15 +94,21 @@ def _finish_harness_run(
     if not scan["complete"]:
         failures.append(
             f"the final process scan of scenario {name!r} was incomplete: {scan['errors']}; "
-            "the absence of leftover processes is not proven"
+            f"the absence of leftover processes is not proven, and the scratch base "
+            f"{scratch_base} was kept for the inspection"
         )
-    elif scan["survivors"]:
+        return failures
+    if scan["survivors"]:
         cleanup = _cleanup_session(proc.pid, token)
         if not cleanup["proven"]:
             failures.append(
                 f"scenario {name!r} left active processes: {cleanup['after']['survivors']} "
-                f"(the cleanup was not proven: {cleanup['errors']})"
+                f"(the cleanup was not proven: {cleanup['errors']}); the scratch base "
+                f"{scratch_base} was kept for the inspection"
             )
+            return failures
+    # The absence of the processes of the run is PROVEN, and only now the
+    # scratch of the run may go away.
     cleanup_error = linux.remove_tree(scratch_base)
     if cleanup_error:
         failures.append(cleanup_error)
@@ -125,6 +131,32 @@ def _report_cleanup_failures(failures: list[str], primary: BaseException | None)
         print(message, file=sys.stderr)
         return
     pytest.fail(message)
+
+
+def _assert_no_leftovers(
+    name: str, pgid: int, token: str, scan: dict[str, object], stderr: str
+) -> None:
+    """A run that ended normally is clean only when a scan proves it.
+
+    A scan that could not read everything it walked does NOT prove the
+    absence of a survivor, and an unproven absence is not a pass: the run
+    fails instead of returning its record.
+    """
+
+    if not scan["complete"]:
+        pytest.fail(
+            f"scenario {name!r} left the process scan INCOMPLETE: {scan['errors']}; "
+            "the absence of leftover processes is not proven\n"
+            f"stderr:\n{stderr}"
+        )
+    if scan["survivors"]:
+        cleanup = _cleanup_session(pgid, token)
+        pytest.fail(
+            f"scenario {name!r} left active processes after normal completion: "
+            f"before={cleanup['before']['survivors']} "
+            f"after={cleanup['after']['survivors']} "
+            f"cleanup_proven={cleanup['proven']}\nstderr:\n{stderr}"
+        )
 
 
 def _run(name: str, *, env: dict[str, str] | None = None) -> dict:
@@ -163,8 +195,10 @@ def _run(name: str, *, env: dict[str, str] | None = None) -> dict:
             cleanup = _cleanup_session(proc.pid, run_env["POC_NS_RUN_TOKEN"])
             with contextlib.suppress(Exception):
                 stdout, stderr = proc.communicate(timeout=5)
-            # Best-effort cleanup of harness-owned scratch base after killing.
-            linux.remove_tree(scratch_base)
+            # The scratch base of the run goes away only when the absence of
+            # the processes of the run is proven by a complete scan.
+            if cleanup["proven"]:
+                linux.remove_tree(scratch_base)
             pytest.fail(
                 f"scenario {name!r} timed out after {TIMEOUT}s and was killed; "
                 f"survivors_before_cleanup={cleanup['before']['survivors']} "
@@ -212,22 +246,7 @@ def _run(name: str, *, env: dict[str, str] | None = None) -> dict:
                 f"{record.get('broken') or record}\nstderr:\n{stderr}"
             )
         scan = _scan_session(proc.pid, run_env["POC_NS_RUN_TOKEN"])
-        if not scan["complete"]:
-            # The scan could not read everything it walked: the absence of a
-            # survivor is NOT proven, and an unproven absence is not a pass.
-            pytest.fail(
-                f"scenario {name!r} left the process scan INCOMPLETE: {scan['errors']}; "
-                "the absence of leftover processes is not proven\n"
-                f"stderr:\n{stderr}"
-            )
-        if scan["survivors"]:
-            cleanup = _cleanup_session(proc.pid, run_env["POC_NS_RUN_TOKEN"])
-            pytest.fail(
-                f"scenario {name!r} left active processes after normal completion: "
-                f"before={cleanup['before']['survivors']} "
-                f"after={cleanup['after']['survivors']} "
-                f"cleanup_proven={cleanup['proven']}\nstderr:\n{stderr}"
-            )
+        _assert_no_leftovers(name, proc.pid, run_env["POC_NS_RUN_TOKEN"], scan, stderr)
         return record
     finally:
         # The scenario owns its own scratch cleanup; the harness removes the
@@ -359,7 +378,9 @@ def _cleanup_session(
     The cleanup is PROVEN only by a COMPLETE scan that finds no survivor.  A
     signal that could not be sent is not a failure by itself: the scan after
     it decides whether the process is gone.  A scan that is not complete
-    proves nothing, and it is never read as an empty list of survivors.
+    proves nothing, and it is never read as an empty list of survivors: an
+    incomplete scan BEFORE the signals makes the cleanup unproven as well,
+    because the processes it could not read were never even signalled.
     """
 
     before = _scan_session(pgid, token, root=root)
@@ -375,11 +396,13 @@ def _cleanup_session(
         )
     after = before
     deadline = time.monotonic() + deadline_seconds
+    deadline_expired = False
     while True:
         after = _scan_session(pgid, token, root=root)
         if after["complete"] and not after["survivors"]:
             break
         if time.monotonic() >= deadline:
+            deadline_expired = True
             break
         time.sleep(0.05)
     return {
@@ -387,8 +410,11 @@ def _cleanup_session(
         "after": after,
         "signals": signals,
         "complete": after["complete"],
-        # The cleanup is proven only by a complete scan that found nothing.
-        "proven": bool(after["complete"] and not after["survivors"]),
+        # The cleanup is proven only by a complete scan that found nothing:
+        # an INCOMPLETE scan, either before the signals or after them, proves
+        # nothing at all.
+        "proven": bool(before["complete"] and after["complete"] and not after["survivors"]),
+        "deadline_expired": deadline_expired,
         "errors": list(before["errors"]) + list(after["errors"]),
     }
 
@@ -1732,11 +1758,22 @@ def test_the_runner_refuses_to_measure_a_profile_whose_pid_child_never_reports(
     assert not Path(f"/proc/{child_pid}").exists()
 
 
-def _seccomp_preflight(available: bool, reason: str) -> None:
-    """The preflight of the seccomp probe: an absent seccomp is a skip."""
+def _seccomp_preflight(answer: layers.Answer) -> None:
+    """The preflight of the seccomp probe.
 
-    if not available:
-        pytest.skip(f"seccomp is not available on this host: {reason}")
+    A skip is allowed ONLY when the preflight confirmed that this host has
+    no seccomp: an unsupported filter (a confirmed refusal) or a missing
+    libseccomp.  A preflight that FAILED knows nothing about the host, and
+    it is a failure of the test and not a skip.
+    """
+
+    if answer.available:
+        return
+    if answer.state == results.UNSUPPORTED:
+        pytest.skip(f"seccomp is not available on this host: {answer.reason}")
+    if answer.state == results.NOT_TESTED:
+        pytest.skip(f"not-tested: seccomp is not available on this host: {answer.reason}")
+    pytest.fail(f"the seccomp preflight failed, and that is not an absent seccomp: {answer.reason}")
 
 
 def _require_seccomp_install(payload: dict) -> None:
@@ -1769,7 +1806,7 @@ def _assert_execve_was_refused(payload: dict) -> None:
 
 def test_a_seccomp_filter_that_denies_execve_cannot_pass_the_workflow() -> None:
     answer = layers.seccomp_supported()
-    _seccomp_preflight(answer.available, answer.reason)
+    _seccomp_preflight(answer)
     script = (
         "import json, sys\n"
         f"sys.path.insert(0, {str(HERE)!r})\n"
@@ -2384,12 +2421,24 @@ def test_a_cleanup_that_was_not_proven_is_a_cleanup_failure(
 
 def test_an_unavailable_seccomp_allows_a_skip() -> None:
     with pytest.raises(pytest.skip.Exception):
-        _seccomp_preflight(False, "libseccomp is not available")
+        _seccomp_preflight(layers.Answer(False, errno.EPERM, "a seccomp filter was refused"))
+
+
+def test_a_seccomp_without_libseccomp_allows_a_visible_skip() -> None:
+    with pytest.raises(pytest.skip.Exception):
+        _seccomp_preflight(layers.Answer(False, None, "libseccomp is not available", missing=True))
+
+
+def test_a_seccomp_preflight_that_failed_is_not_a_skip() -> None:
+    # The preflight knows nothing about the host: it is a failure, and it is
+    # not a skip that reads like an absent seccomp.
+    with pytest.raises(pytest.fail.Exception):
+        _seccomp_preflight(layers.Answer(False, errno.EIO, "the seccomp probe itself failed"))
 
 
 def test_an_available_seccomp_is_not_skipped() -> None:
     # The preflight said seccomp works on this host: the probe must not skip.
-    _seccomp_preflight(True, "")
+    _seccomp_preflight(layers.Answer(True, None, ""))
 
 
 def test_a_filter_that_does_not_install_after_the_preflight_fails_the_test() -> None:
@@ -2397,3 +2446,183 @@ def test_a_filter_that_does_not_install_after_the_preflight_fails_the_test() -> 
         _require_seccomp_install({"install_failed": "libseccomp refused the profile"})
     # A filter that installed is not a failure of the test.
     _require_seccomp_install({"exec": {"ok": False, "state": "refused", "errno": errno.EPERM}})
+
+
+def test_a_proc_that_cannot_be_walked_is_not_the_absence_of_a_process(tmp_path: Path) -> None:
+    # A /proc that cannot be enumerated at all: the scan walked nothing, and
+    # it proves nothing.
+    broken = tmp_path / "broken-proc"
+    broken.write_text("this is not a directory")
+    scan = _scan_session(4242, "token", root=broken)
+    assert scan["survivors"] == [], scan
+    assert scan["complete"] is False, scan
+    assert scan["errors"], scan
+    assert scan["errors"][0]["what"] == "proc", scan
+
+
+def test_a_stat_with_an_unparsable_pgid_is_not_the_absence_of_a_process(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    fields = ["S", "1", "not-a-pgid"] + ["0"] * 16 + ["424242"]
+    root, fake = _fake_proc(
+        tmp_path,
+        ["4242"],
+        {("4242", "stat"): "4242 (python3) " + " ".join(fields)},
+    )
+    _install_fake_proc(monkeypatch, fake)
+    scan = _scan_session(4242, "token", root=root)
+    # The process may be there, and the scan could not read its group: the
+    # observation is incomplete, and it is not an empty list of survivors.
+    assert scan["survivors"] == [], scan
+    assert scan["complete"] is False, scan
+    assert scan["errors"], scan
+
+
+def test_an_incomplete_scan_before_the_signals_does_not_prove_a_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scans: list[int] = []
+
+    def fake_scan(_pgid: int, _token: str, **_kwargs: object) -> dict:
+        scans.append(1)
+        if len(scans) == 1:
+            # The first walk could not read everything: the processes it did
+            # not read were never even signalled.
+            return {
+                "survivors": [],
+                "complete": False,
+                "errors": [{"what": "stat", "error": "denied"}],
+                "scanned": 0,
+            }
+        return {"survivors": [], "complete": True, "errors": [], "scanned": 1}
+
+    monkeypatch.setattr(sys.modules[__name__], "_scan_session", fake_scan)
+    cleanup = _cleanup_session(4242, "token", deadline_seconds=1.0)
+    assert cleanup["after"]["complete"] is True, cleanup
+    assert cleanup["proven"] is False, cleanup
+
+
+def test_the_deadline_of_the_cleanup_ends_an_unproven_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_scan(_pgid: int, _token: str, **_kwargs: object) -> dict:
+        return {
+            "survivors": [{"pid": 4242, "starttime": "1", "state": "S", "ppid": 1}],
+            "complete": True,
+            "errors": [],
+            "scanned": 1,
+        }
+
+    monkeypatch.setattr(sys.modules[__name__], "_scan_session", fake_scan)
+    cleanup = _cleanup_session(4242, "token", deadline_seconds=0.1)
+    assert cleanup["deadline_expired"] is True, cleanup
+    assert cleanup["proven"] is False, cleanup
+
+
+def test_a_run_that_ended_with_an_incomplete_scan_is_not_a_success() -> None:
+    scan = {
+        "survivors": [],
+        "complete": False,
+        "errors": [{"what": "stat", "error": "denied"}],
+        "scanned": 0,
+    }
+    # The absence of the processes of the run was NOT proven: the run does
+    # not return its record as a success.
+    with pytest.raises(pytest.fail.Exception):
+        _assert_no_leftovers("scenario", 4242, "token", scan, "")
+
+
+def test_a_run_that_ended_with_a_survivor_is_not_a_success() -> None:
+    scan = {
+        "survivors": [{"pid": 4242, "starttime": "1", "state": "S", "ppid": 1}],
+        "complete": True,
+        "errors": [],
+        "scanned": 1,
+    }
+    with pytest.raises(pytest.fail.Exception):
+        _assert_no_leftovers("scenario", 4242, "token", scan, "")
+
+
+def test_the_scratch_base_of_an_unproven_run_is_kept(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def fake_scan(_pgid: int, _token: str, **_kwargs: object) -> dict:
+        return {
+            "survivors": [],
+            "complete": False,
+            "errors": [{"what": "stat", "error": "denied"}],
+            "scanned": 0,
+        }
+
+    monkeypatch.setattr(sys.modules[__name__], "_scan_session", fake_scan)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    (scratch / "evidence").write_text("the evidence of the run")
+
+    class _Finished:
+        pid = 4242
+
+        def poll(self) -> int:
+            return 0
+
+    failures = _finish_harness_run(_Finished(), "token", scratch, "scenario")
+    assert failures, failures
+    # The scratch of the run is kept: the evidence of an unproven run is
+    # not thrown away.
+    assert scratch.exists(), failures
+
+
+def test_the_scratch_base_of_a_proven_run_is_removed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def fake_scan(_pgid: int, _token: str, **_kwargs: object) -> dict:
+        return {"survivors": [], "complete": True, "errors": [], "scanned": 1}
+
+    monkeypatch.setattr(sys.modules[__name__], "_scan_session", fake_scan)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    (scratch / "evidence").write_text("the evidence of the run")
+
+    class _Finished:
+        pid = 4242
+
+        def poll(self) -> int:
+            return 0
+
+    failures = _finish_harness_run(_Finished(), "token", scratch, "scenario")
+    assert failures == [], failures
+    assert not scratch.exists(), failures
+
+
+def test_the_scratch_base_of_a_cleaned_run_is_removed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    scans: list[int] = []
+
+    def fake_scan(_pgid: int, _token: str, **_kwargs: object) -> dict:
+        scans.append(1)
+        if len(scans) == 1:
+            # The final scan still found a survivor of the run.
+            return {
+                "survivors": [{"pid": 4242, "starttime": "1", "state": "S", "ppid": 1}],
+                "complete": True,
+                "errors": [],
+                "scanned": 1,
+            }
+        return {"survivors": [], "complete": True, "errors": [], "scanned": 1}
+
+    monkeypatch.setattr(sys.modules[__name__], "_scan_session", fake_scan)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    class _Finished:
+        pid = 4242
+
+        def poll(self) -> int:
+            return 0
+
+    failures = _finish_harness_run(_Finished(), "token", scratch, "scenario")
+    # The cleanup was proven by a complete scan that found nothing: the run
+    # is clean, and its scratch may go away.
+    assert failures == [], failures
+    assert not scratch.exists(), failures
