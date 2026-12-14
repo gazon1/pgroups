@@ -2626,3 +2626,124 @@ def test_the_scratch_base_of_a_cleaned_run_is_removed(
     # is clean, and its scratch may go away.
     assert failures == [], failures
     assert not scratch.exists(), failures
+
+
+# --- The mount table, and the measurements it carries ------------------------
+#
+# The mount table is a MEASUREMENT: a table that could not be read is NOT an
+# empty table, and only a table that was read may be read as "nothing is
+# mounted here" or "nothing propagates here".
+
+
+_MOUNTINFO_ROW = "36 35 98:0 / /mnt2 rw,noatime master:1 - ext3 /dev/root rw,errors=continue"
+
+
+def _fake_mountinfo(monkeypatch: pytest.MonkeyPatch, answer: str | OSError) -> None:
+    """The mount table of the test: a text, or a failure to read it.
+
+    Every other path is answered by the real one, so that the fake is only
+    about the mount table and about the errno of its failure.
+    """
+
+    original = Path.read_text
+
+    def read_text(self: Path, *args: object, **kwargs: object) -> str:
+        if str(self) == "/proc/self/mountinfo":
+            if isinstance(answer, OSError):
+                raise answer
+            return answer
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+
+
+def test_the_mount_table_that_was_read_returns_its_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_mountinfo(monkeypatch, _MOUNTINFO_ROW + "\n")
+    rows = linux.mountinfo()
+    assert rows == [
+        {
+            "mount_point": "/mnt2",
+            "propagation": ["master:1"],
+            "fstype": "ext3",
+            "options": "rw,noatime",
+        }
+    ], rows
+
+
+def test_an_empty_mount_table_that_was_read_returns_no_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _fake_mountinfo(monkeypatch, "")
+    # The table was read, and it had no row: that is the only empty answer.
+    assert linux.mountinfo() == []
+
+
+@pytest.mark.parametrize(
+    ("failure", "errno_value"),
+    [
+        (PermissionError(errno.EACCES, os.strerror(errno.EACCES)), errno.EACCES),
+        (OSError(errno.EIO, os.strerror(errno.EIO)), errno.EIO),
+    ],
+)
+def test_a_mount_table_that_cannot_be_read_is_not_an_empty_table(
+    monkeypatch: pytest.MonkeyPatch, failure: OSError, errno_value: int
+) -> None:
+    _fake_mountinfo(monkeypatch, failure)
+    # The error travels to the caller, with its errno: an unreadable mount
+    # table is never the empty list of its rows.
+    with pytest.raises(OSError) as raised:
+        linux.mountinfo()
+    assert raised.value.errno == errno_value, raised.value
+
+
+def test_a_mount_point_that_cannot_be_checked_is_not_a_mount_point(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _fake_mountinfo(monkeypatch, PermissionError(errno.EACCES, os.strerror(errno.EACCES)))
+    # `False` here would be a PROOF that nothing is mounted on the path, and
+    # the mount table that would prove it was never read.
+    with pytest.raises(OSError):
+        scenarios._is_a_mount_point(str(tmp_path))
+
+
+def test_the_setup_of_a_private_root_needs_a_mount_table_it_could_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _fake_mountinfo(monkeypatch, PermissionError(errno.EACCES, os.strerror(errno.EACCES)))
+    # The propagation of the root is the measurement of this setup, and an
+    # unreadable mount table does not measure it.
+    with pytest.raises(OSError):
+        runner_module._setup_mount_private()
+
+
+def test_a_runner_that_cannot_read_the_mount_table_refuses_to_measure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _fake_mountinfo(monkeypatch, PermissionError(errno.EACCES, os.strerror(errno.EACCES)))
+    report_path = tmp_path / "report.json"
+    spec_path = tmp_path / "spec.json"
+    spec_path.write_text(json.dumps({"report": str(report_path), "setup": {}}))
+    code = runner_module.main([str(spec_path)])
+    # The runner does not report a measurement it could not make: it refuses
+    # and it keeps the errno of the failure.
+    assert code == 1
+    report = json.loads(report_path.read_text())
+    assert "the mount table could not be read" in report["refused"], report
+    assert report["mountinfo_error"]["errno"] == errno.EACCES, report
+    # The report carries no rows of a mount table that was never read.
+    assert not report.get("mountinfo"), report
+
+
+def test_a_scenario_that_cannot_read_the_mount_table_is_a_failed_measurement(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def broken() -> dict:
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
+
+    monkeypatch.setitem(scenarios.SCENARIOS, "mount", broken)
+    code = scenarios.main(["mount"])
+    # The measurement that could not be made is a failure, and never a
+    # `supported` record that nobody observed.
+    assert code == results.EXIT_FAILED
+    record = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert record["state"] == results.FAILED, record

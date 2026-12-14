@@ -51,13 +51,16 @@ def make_root_private() -> None:
 
 
 def mountinfo() -> list[dict]:
-    """The mount table of this process, parsed enough to read propagation."""
+    """The mount table of this process, parsed enough to read propagation.
+
+    A mount table that cannot be READ is an error of the measurement and
+    not an empty table: the empty list means a table that was read and that
+    had no matching row.  The errno of the failure is kept, so that the
+    caller can tell a host that refuses the read from an empty table.
+    """
 
     rows: list[dict] = []
-    try:
-        lines = Path("/proc/self/mountinfo").read_text().splitlines()
-    except OSError:
-        return rows
+    lines = Path("/proc/self/mountinfo").read_text().splitlines()
     for line in lines:
         left, _, right = line.partition(" - ")
         fields = left.split()

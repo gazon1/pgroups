@@ -139,7 +139,9 @@ def _setup_mount_private() -> dict:
 
     The propagation of the root BEFORE this is the measurement: a shared
     root propagates a mount back to the host, and the issue asks for the
-    minimal propagation to be proven and not assumed.
+    minimal propagation to be proven and not assumed.  A mount table that
+    cannot be read is an ERROR of this measurement: the rows are never
+    empty because nothing was read.
     """
 
     before = [row for row in linux.mountinfo() if row["mount_point"] == "/"]
@@ -149,6 +151,21 @@ def _setup_mount_private() -> dict:
         return {"ok": False, "errno": exc.errno, "error": exc.strerror, "before": before}
     after = [row for row in linux.mountinfo() if row["mount_point"] == "/"]
     return {"ok": True, "before": before, "after": after}
+
+
+def _refused(report: dict, spec: dict, error: OSError) -> int:
+    """Write the report of a run that could not read what it had to measure.
+
+    The reason of the refusal is a record and not a silent gap, and the
+    errno of the failure is kept: a measurement that could not read the
+    mount table is not a measurement, and the run stops instead of
+    reporting an absence that nobody observed.
+    """
+
+    report["refused"] = f"the mount table could not be read: {error}"
+    report["mountinfo_error"] = {"errno": error.errno, "error": error.strerror}
+    layers.write_report(spec["report"], report)
+    return 1
 
 
 def _setup_mount_proc(target: str) -> dict:
@@ -913,11 +930,20 @@ def main(argv: list[str]) -> int:
         "identity": _identity(),
         "hostname": _hostname(),
         "lsm": linux.lsm_label(),
-        "mountinfo": linux.mountinfo(),
         "interfaces": linux.interfaces(),
         "egress": linux.egress_probe(),
         "setup": {},
     }
+    try:
+        # The mount table is a measurement: it is read here, and a table
+        # that could not be read is never reported as an empty one.
+        report["mountinfo"] = linux.mountinfo()
+    except OSError as exc:
+        # FAIL CLOSED: the mount table could not be read, and a mount table
+        # that could not be read is not an empty one - the propagation of
+        # this run is UNKNOWN, and an unknown is not a measurement.  The
+        # reason is a record and not a silent gap.
+        return _refused(report, spec, exc)
 
     # The baseline of #14 is mandatory for EVERY profile and not a layer:
     # `no_new_privs` is set after the layers are entered and BEFORE any child
@@ -941,7 +967,12 @@ def main(argv: list[str]) -> int:
     report["baseline"] = {"no_new_privs": {"required": True, "effective": True}}
 
     if "mount-private" in setup:
-        report["setup"]["mount-private"] = _setup_mount_private()
+        try:
+            report["setup"]["mount-private"] = _setup_mount_private()
+        except OSError as exc:
+            # The propagation of the root is the measurement of this setup,
+            # and it could not be read: the profile is not measured.
+            return _refused(report, spec, exc)
     if "bind" in setup:
         source, target, readonly = setup["bind"]
         report["setup"]["bind"] = _setup_bind(source, target, readonly)
@@ -988,7 +1019,13 @@ def main(argv: list[str]) -> int:
 
     report["ns_after"] = layers.ns_inodes()
     report["status_after"] = _status()
-    report["mountinfo_after_count"] = len(linux.mountinfo())
+    try:
+        report["mountinfo_after_count"] = len(linux.mountinfo())
+    except OSError as exc:
+        # The mount table could not be read at the end of the run either:
+        # the count of the rows after the run is unknown, and the run is not
+        # measured.
+        return _refused(report, spec, exc)
     layers.write_report(spec["report"], report)
     if spec.get("linger") and report["setup"].get("pid-child", {}).get("host_pid"):
         # The host has the report now, and it stops the workload by its HOST

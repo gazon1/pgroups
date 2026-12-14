@@ -484,7 +484,13 @@ def scenario_mount() -> dict:
 
 
 def _is_a_mount_point(path: str) -> bool:
-    """Whether `path` is a mount point of THIS (host) process, by mountinfo."""
+    """Whether `path` is a mount point of THIS (host) process, by mountinfo.
+
+    A mount table that cannot be read is an ERROR of this measurement: the
+    answer is not `False`, because a false answer would be a proof that
+    nothing is mounted there.  The error travels to the caller, and the
+    scenario fails instead of reporting an absence nobody observed.
+    """
 
     resolved = os.path.realpath(path)
     return any(row["mount_point"] == resolved for row in linux.mountinfo())
