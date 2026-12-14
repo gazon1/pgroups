@@ -168,17 +168,37 @@ import errno, json, os
 
 result = {}
 result["fds"] = {}
-for name in os.listdir("/proc/self/fd"):
+result["fd_vanished"] = []
+result["fd_errors"] = {}
+result["fd_skipped"] = 0
+names = sorted(os.listdir("/proc/self/fd"))
+for name in names:
     try:
         target = os.readlink(f"/proc/self/fd/{name}")
     except OSError as exc:
         if exc.errno == errno.ENOENT:
+            # The descriptor was closed between the listing and the read: a
+            # race of the INVENTORY, not a broken contract.
+            result["fd_vanished"].append(name)
             continue
+        result["fd_errors"][name] = {"error": str(exc), "errno": exc.errno}
         result["fds"][name] = {"error": str(exc), "errno": exc.errno}
         continue
     if target.startswith("/proc/") and target.endswith("/fd"):
+        result["fd_skipped"] += 1
         continue
     result["fds"][name] = target
+result["fd_inventory"] = {
+    "listed": len(names),
+    # Every listed descriptor is counted EXACTLY once: a descriptor whose
+    # read failed is in `fds` (it exists) and in `fd_errors` (its target is
+    # unknown), so it is not counted twice here.
+    "classified": (len(result["fds"]) + len(result["fd_vanished"])
+                   + result["fd_skipped"]),
+    "complete": not result["fd_errors"],
+    "errors": result["fd_errors"],
+    "vanished": result["fd_vanished"],
+}
 result["unexpected_fds"] = {
     name: target for name, target in result["fds"].items() if name not in {"0", "1", "2"}
 }
@@ -411,6 +431,31 @@ def _measure_scratch(repo: Path, scratch: Path) -> dict[str, Any]:
             repo=str(repo),
             value=observed,
             consumer_argv=baseline,
+        )
+
+    # An incomplete descriptor inventory cannot prove anything about the
+    # descriptors it did not read: it is a failed measurement and not a
+    # supported one.
+    inventory = observed.get("fd_inventory")
+    if not isinstance(inventory, dict) or not inventory.get("complete"):
+        return _record(
+            "failed",
+            "the descriptor inventory of the sandbox was not read completely",
+            repo=str(repo),
+            consumer_argv=baseline,
+            fd_inventory=inventory,
+        )
+    listed = inventory.get("listed")
+    classified = inventory.get("classified")
+    if not isinstance(listed, int) or not isinstance(classified, int) or listed != classified:
+        # Not every listed descriptor was classified: the inventory is
+        # incomplete, and an incomplete inventory is not a `supported` one.
+        return _record(
+            "failed",
+            f"not every listed descriptor was classified: {listed} listed, {classified} classified",
+            repo=str(repo),
+            consumer_argv=baseline,
+            fd_inventory=inventory,
         )
 
     host_namespaces = {}

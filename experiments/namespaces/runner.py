@@ -17,6 +17,7 @@ The runner is not part of `process-kit` and imports nothing of it.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import errno
 import json
@@ -24,6 +25,7 @@ import os
 import signal
 import socket
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -393,6 +395,115 @@ def _setns_probe(path: str) -> dict:
         os.close(fd)
 
 
+# The readiness of the PID child is BOUNDED in size and in time: a child that
+# writes without end, or never writes at all, is a hang and not a report.
+_PID_CHILD_MAX_MESSAGE = 64 * 1024
+_PID_CHILD_READY_TIMEOUT = 30.0
+_PID_CHILD_REQUIRED = ("nspid", "pid_in_namespace", "state", "proc")
+
+
+def _write_all(fd: int, payload: bytes) -> None:
+    """Write every byte of a message to a pipe."""
+
+    view = memoryview(payload)
+    while view:
+        written = os.write(fd, view)
+        view = view[written:]
+
+
+def _read_child_ready(read_fd: int, timeout: float) -> dict:
+    """Read ONE bounded readiness message from the child, with a deadline.
+
+    The outcomes are kept apart, because they mean different things: a
+    message, an EOF without a message, a message that is not JSON, a
+    message that is not a readiness, a timeout and a read error are six
+    different failures and one success.
+    """
+
+    import select
+
+    deadline = time.monotonic() + timeout
+    buffer = bytearray()
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if buffer:
+                return {
+                    "outcome": "incomplete",
+                    "bytes": len(buffer),
+                    "payload": bytes(buffer),
+                    "detail": f"the child sent {len(buffer)} bytes and no complete readiness",
+                }
+            return {
+                "outcome": "timeout",
+                "bytes": len(buffer),
+                "detail": f"the child sent no readiness within {timeout:.1f}s",
+            }
+        try:
+            ready, _, _ = select.select([read_fd], [], [], remaining)
+        except OSError as exc:
+            return {"outcome": "read_error", "errno": exc.errno, "error": str(exc)}
+        if not ready:
+            continue
+        try:
+            chunk = os.read(read_fd, 4096)
+        except OSError as exc:
+            return {"outcome": "read_error", "errno": exc.errno, "error": str(exc)}
+        if not chunk:
+            # EOF: the child is gone, and what it left behind is what it
+            # wrote - a message that never arrived is not a report.
+            if not buffer:
+                return {
+                    "outcome": "eof",
+                    "detail": "the child closed the pipe without sending a readiness",
+                }
+            return {"outcome": "message", "bytes": len(buffer), "payload": bytes(buffer)}
+        buffer.extend(chunk)
+        if len(buffer) > _PID_CHILD_MAX_MESSAGE:
+            return {
+                "outcome": "too_large",
+                "bytes": len(buffer),
+                "detail": f"the readiness exceeded {_PID_CHILD_MAX_MESSAGE} bytes",
+            }
+
+
+def _decode_child_ready(payload: bytes) -> dict:
+    """Whether the bytes the child sent are a readiness, and what is missing."""
+
+    try:
+        report = json.loads(payload)
+    except ValueError as exc:
+        return {"outcome": "invalid_json", "error": str(exc), "bytes": len(payload)}
+    if not isinstance(report, dict):
+        return {
+            "outcome": "invalid_message",
+            "detail": "the readiness was not a JSON object",
+            "bytes": len(payload),
+        }
+    missing = [name for name in _PID_CHILD_REQUIRED if name not in report]
+    if missing:
+        return {
+            "outcome": "invalid_message",
+            "detail": f"the readiness lacks the fields {missing}",
+            "bytes": len(payload),
+        }
+    return {"outcome": "ok", "report": report}
+
+
+def _stop_owned_child(pid: int) -> dict:
+    """Stop the child THIS launch created, and prove that it is gone.
+
+    Only the pid this call forked is signalled, and only through its
+    verified identity: a pid number alone is not a proof that the process
+    behind it is still the one we started.
+    """
+
+    identity = process_identity.snapshot(pid)
+    outcome = process_identity.signal_verified(identity, signal.SIGKILL)
+    reaped = layers.reap_status(pid, timeout=5.0)
+    return {"identity": identity, "signal": outcome, "reap": reaped}
+
+
 def _pid_child(proc_target: str, linger: bool = False) -> dict:
     """Fork the first process of the PID namespace, and ask it what it sees.
 
@@ -416,26 +527,14 @@ def _pid_child(proc_target: str, linger: bool = False) -> dict:
         raise
     if pid == 0:  # pragma: no cover - the child never returns
         os.close(read_fd)
-        # The pid of THIS process is the one of the namespace, not the host's:
-        # the host pid of the workload is the fork's answer in the PARENT, and
-        # the scenario records it as `child_pid`.  A field named `host_pid`
-        # here would carry the local number under the host's name.
-        report: dict = {}
-        status = _status()
-        report["nspid"] = status.get("NSpid", "")
-        # The workload's OWN no_new_privs, not the runner's: the flag is
-        # inherited at the fork, and a test that only read the runner would
-        # not see a workload that was forked before the flag was set.
-        report["no_new_privs"] = status.get("NoNewPrivs")
-        report["pid_in_namespace"] = os.getpid()
-        report["ppid_in_namespace"] = os.getppid()
-        report["proc"] = _setup_mount_proc(proc_target)
-        with open("/proc/self/stat") as handle:
-            fields = handle.read().rsplit(")", 1)[1].split()
-        report["state"] = fields[0]
-        report["pgrp"] = int(fields[2])
-        report["session"] = int(fields[3])
-        os.write(write_fd, json.dumps(report).encode())
+        try:
+            report = _pid_child_work(proc_target)
+        except BaseException:
+            os._exit(71)
+        try:
+            _write_all(write_fd, json.dumps(report).encode())
+        except OSError:
+            os._exit(72)
         os.close(write_fd)
         if linger:
             # The descriptors of the runner are released: this process is a
@@ -452,21 +551,72 @@ def _pid_child(proc_target: str, linger: bool = False) -> dict:
                 signal.pause()
         os._exit(0)
     os.close(write_fd)
-    chunks = []
-    while True:
-        chunk = os.read(read_fd, 4096)
-        if not chunk:
-            break
-        chunks.append(chunk)
-    os.close(read_fd)
     try:
-        report = json.loads(b"".join(chunks))
-    except ValueError:
-        report = {"error": b"".join(chunks).decode(errors="replace")}
+        outcome = _read_child_ready(read_fd, _PID_CHILD_READY_TIMEOUT)
+    finally:
+        os.close(read_fd)
+    if outcome["outcome"] == "message":
+        outcome = _decode_child_ready(outcome["payload"])
+    if outcome["outcome"] != "ok":
+        # The handshake failed: the child of THIS launch is stopped and
+        # reaped, and the failure is reported together with the evidence of
+        # that cleanup.  A child that is not stopped is a leaked workload.
+        cleanup = _stop_owned_child(pid)
+        # The child is gone when it was REAPED (or was already gone): a reap
+        # that timed out leaves a live child, and that is not proven.
+        proven = cleanup["reap"]["state"] in ("REAPED", "GONE")
+        return {
+            "state": "failed",
+            "ready": False,
+            "handshake": outcome,
+            "cleanup": cleanup,
+            # The cleanup is only PROVEN when the reap was observed; an
+            # unproven cleanup is a workload that may still be running, and
+            # it is reported as such.
+            "cleanup_proven": proven,
+            "error": outcome.get("detail") or outcome.get("error") or outcome["outcome"],
+            "host_pid": pid,
+            "host_identity": cleanup["identity"],
+        }
+    report = outcome["report"]
+    report["ready"] = True
+    report["handshake"] = {"outcome": "ok"}
     # `pid` is the fork return in the RUNNER, so it is a host PID. The
     # child-reported `pid_in_namespace` is never copied into a host field.
     report["host_pid"] = pid
     report["host_identity"] = _host_identity(pid)
+    if not linger:
+        # The child that does not linger exits as soon as it has reported, so
+        # it is reaped HERE: a child that is not reaped is a corpse of the
+        # runner, and the runner leaves no corpse behind.
+        report["reap"] = layers.reap_status(pid, timeout=10.0)
+    return report
+
+
+def _pid_child_work(proc_target: str) -> dict:
+    """What the child of the PID namespace sees.  This runs in the child.
+
+    The pid of THIS process is the one of the namespace, not the host's:
+    the host pid of the workload is the fork's answer in the PARENT, and the
+    scenario records it as `child_pid`.  A field named `host_pid` here would
+    carry the local number under the host's name.
+    """
+
+    report: dict = {}
+    status = _status()
+    report["nspid"] = status.get("NSpid", "")
+    # The workload's OWN no_new_privs, not the runner's: the flag is
+    # inherited at the fork, and a test that only read the runner would
+    # not see a workload that was forked before the flag was set.
+    report["no_new_privs"] = status.get("NoNewPrivs")
+    report["pid_in_namespace"] = os.getpid()
+    report["ppid_in_namespace"] = os.getppid()
+    report["proc"] = _setup_mount_proc(proc_target)
+    with open("/proc/self/stat") as handle:
+        fields = handle.read().rsplit(")", 1)[1].split()
+    report["state"] = fields[0]
+    report["pgrp"] = int(fields[2])
+    report["session"] = int(fields[3])
     return report
 
 
@@ -510,6 +660,115 @@ def _probe_getpgid() -> dict:
     }
 
 
+# The readiness of the workflow child travels on its OWN descriptor, and the
+# program that is exec'd writes to it - so a message can only arrive when the
+# exec really happened.  The refusal travels on a second descriptor, and it
+# carries the errno of the refusal as a STRUCTURED value.
+_WORKFLOW_READY_FD = 3
+_WORKFLOW_REFUSAL_FD = 4
+_WORKFLOW_READY_TIMEOUT = 15.0
+_WORKFLOW_TARGET = ["/bin/sh", "-c", "printf R >&3; exec sleep 30"]
+
+
+def _decode_exec_refusal(payload: bytes) -> dict:
+    """The refusal of the exec, as a structured answer."""
+
+    try:
+        answer = json.loads(payload)
+    except ValueError as exc:
+        return {
+            "ok": False,
+            "state": "invalid_refusal",
+            "error": str(exc),
+            "bytes": len(payload),
+        }
+    if not isinstance(answer, dict):
+        return {
+            "ok": False,
+            "state": "invalid_refusal",
+            "detail": "the refusal was not a JSON object",
+            "bytes": len(payload),
+        }
+    return {
+        "ok": False,
+        "state": "refused",
+        "errno": answer.get("errno"),
+        "error": answer.get("error"),
+    }
+
+
+def _wait_exec_readiness(ready_fd: int, refusal_fd: int, timeout: float) -> dict:
+    """Wait for the exec of the child to be confirmed, or to be refused.
+
+    A confirmation is a byte written by the program that was exec'd, so it
+    cannot arrive before the exec.  A refusal is a structured message with
+    the errno of the refusal.  An EOF on both descriptors means the child
+    ended without either - the exec was NOT confirmed - and a timeout is a
+    timeout and not a confirmation.
+    """
+
+    import select
+
+    deadline = time.monotonic() + timeout
+    ready_data = bytearray()
+    refusal_data = bytearray()
+    ready_open = True
+    refusal_open = True
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return {
+                "ok": False,
+                "state": "timeout",
+                "detail": f"the exec was not confirmed within {timeout:.1f}s",
+            }
+        watch = []
+        if ready_open:
+            watch.append(ready_fd)
+        if refusal_open:
+            watch.append(refusal_fd)
+        if not watch:
+            return {
+                "ok": False,
+                "state": "not_confirmed",
+                "detail": "the child ended without confirming the exec",
+            }
+        try:
+            readable, _, _ = select.select(watch, [], [], remaining)
+        except OSError as exc:
+            return {"ok": False, "state": "read_error", "errno": exc.errno, "error": str(exc)}
+        for fd in readable:
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError as exc:
+                return {
+                    "ok": False,
+                    "state": "read_error",
+                    "errno": exc.errno,
+                    "error": str(exc),
+                }
+            if not chunk:
+                if fd == ready_fd:
+                    ready_open = False
+                else:
+                    refusal_open = False
+                continue
+            if fd == ready_fd:
+                ready_data.extend(chunk)
+            else:
+                refusal_data.extend(chunk)
+        if refusal_data:
+            return _decode_exec_refusal(bytes(refusal_data))
+        if ready_data:
+            if bytes(ready_data)[:1] != b"R":
+                return {
+                    "ok": False,
+                    "state": "invalid_message",
+                    "detail": "the readiness was not the expected byte",
+                }
+            return {"ok": True, "state": "confirmed"}
+
+
 def _workflow() -> dict:
     """A small, agent-like workflow, run under whatever filter is installed.
 
@@ -518,40 +777,85 @@ def _workflow() -> dict:
     it, write and read a file, and exit with the child's code.  Each step is
     recorded with its outcome, so a filter that breaks one of them is read
     as "this step failed" and not as "the filter works".
+
+    The exec is CONFIRMED by the program that was exec'd, not by the child
+    that asked for it: a filter that refuses the exec cannot produce a
+    confirmation, and the refusal carries its errno.
     """
 
     import signal
     import tempfile
 
     steps: dict = {}
+    ready_read, ready_write = os.pipe()
+    refusal_read, refusal_write = os.pipe()
     try:
-        read_fd, write_fd = os.pipe()
+        pid = os.fork()
+    except OSError as exc:
+        # A denied fork is the answer the probe exists to detect.
+        for fd in (ready_read, ready_write, refusal_read, refusal_write):
+            os.close(fd)
+        steps["fork"] = f"refused {exc.errno}: {exc.strerror}"
+        return steps
+    if pid == 0:  # pragma: no cover - the child never returns
+        os.close(ready_read)
+        os.close(refusal_read)
         try:
-            pid = os.fork()
+            os.dup2(ready_write, _WORKFLOW_READY_FD)
+            if ready_write != _WORKFLOW_READY_FD:
+                os.close(ready_write)
+            os.dup2(refusal_write, _WORKFLOW_REFUSAL_FD)
+            if refusal_write != _WORKFLOW_REFUSAL_FD:
+                os.close(refusal_write)
+            # The readiness travels INTO the program that is exec'd; the
+            # refusal descriptor does not, so a successful exec closes it.
+            os.set_inheritable(_WORKFLOW_READY_FD, True)
+            os.set_inheritable(_WORKFLOW_REFUSAL_FD, False)
+        except OSError:
+            os._exit(73)
+        try:
+            os.execv(_WORKFLOW_TARGET[0], _WORKFLOW_TARGET)
         except OSError as exc:
-            # A denied fork is the answer the probe exists to detect.
-            os.close(read_fd)
-            os.close(write_fd)
-            steps["fork"] = f"refused {exc.errno}: {exc.strerror}"
-            return steps
-        if pid == 0:  # pragma: no cover - the child never returns
-            os.close(read_fd)
-            os.write(write_fd, b"child")
-            os.close(write_fd)
-            os.execv("/bin/sh", ["/bin/sh", "-c", "sleep 30"])
-        os.close(write_fd)
-        steps["fork"] = "ok"
-        steps["exec_in_child"] = os.read(read_fd, 16).decode() or "?"
-        os.close(read_fd)
-        child_identity = process_identity.snapshot(pid)
-        signalled = process_identity.signal_verified(child_identity, signal.SIGTERM)
-        steps["signal"] = "ok" if signalled.get("sent") else signalled.get("reason", "refused")
+            # The exec was refused: the errno travels to the parent as a
+            # structured refusal and not as an ambiguous text.
+            with contextlib.suppress(OSError):
+                _write_all(
+                    _WORKFLOW_REFUSAL_FD,
+                    json.dumps(
+                        {"exec": "refused", "errno": exc.errno, "error": exc.strerror}
+                    ).encode(),
+                )
+            os._exit(74)
+        os._exit(75)
+    os.close(ready_write)
+    os.close(refusal_write)
+    steps["fork"] = "ok"
+    try:
+        readiness = _wait_exec_readiness(ready_read, refusal_read, _WORKFLOW_READY_TIMEOUT)
+    finally:
+        os.close(ready_read)
+        os.close(refusal_read)
+    steps["exec"] = readiness
+    if not readiness.get("ok"):
+        # The exec was not confirmed: the child is reaped, and it is NOT
+        # signalled - a signal would be a signal to a process whose state is
+        # not known.
         reaped = layers.reap_status(pid, timeout=5)
         steps["wait"] = reaped["state"]
-        steps["child_exit"] = reaped.get("exit_code", reaped.get("signal"))
-        if reaped["state"] == "TIMED OUT":
-            steps["error"] = "the workflow child did not exit after SIGTERM"
-            return steps
+        steps["error"] = readiness.get("detail") or readiness.get("error") or readiness["state"]
+        return steps
+    # The exec is confirmed, so the signal is measured against a process that
+    # really is the program that was exec'd.
+    child_identity = process_identity.snapshot(pid)
+    signalled = process_identity.signal_verified(child_identity, signal.SIGTERM)
+    steps["signal"] = "ok" if signalled.get("sent") else signalled.get("reason", "refused")
+    reaped = layers.reap_status(pid, timeout=5)
+    steps["wait"] = reaped["state"]
+    steps["child_exit"] = reaped.get("exit_code", reaped.get("signal"))
+    if reaped["state"] == "TIMED OUT":
+        steps["error"] = "the workflow child did not exit after SIGTERM"
+        return steps
+    try:
         with tempfile.NamedTemporaryFile("w+", delete=True) as handle:
             handle.write("data")
             handle.flush()
@@ -661,6 +965,20 @@ def main(argv: list[str]) -> int:
         # can still signal it by its host pid while the report is read.
         child = _pid_child(setup["pid-child"], linger=bool(spec.get("linger")))
         report["setup"]["pid-child"] = child
+        if child.get("ready") is False:
+            # The child of this launch did not report its readiness, and it
+            # was stopped and reaped: the profile is not measured, and the
+            # refusal is a record and not a silent gap.
+            report["refused"] = f"the PID child did not report its readiness: {child.get('error')}"
+            layers.write_report(spec["report"], report)
+            return 1
+        if child.get("reap", {}).get("state") == "TIMED OUT":
+            # The child of this launch was not reaped: it may still be
+            # running, and a workload that outlives its launch is not a
+            # measurement but a leak.  The profile fails closed.
+            report["refused"] = "the PID child was not reaped after its readiness"
+            layers.write_report(spec["report"], report)
+            return 1
     if spec.get("seccomp"):
         report["seccomp"] = _seccomp(spec["seccomp"])
         if not report["seccomp"].get("installed") and not spec.get("measure_seccomp_refusal"):

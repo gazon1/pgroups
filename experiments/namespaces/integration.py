@@ -67,6 +67,67 @@ def _bwrap() -> str | None:
     return shutil.which("bwrap")
 
 
+# The inventory of the descriptors of the workload.  It is kept as SOURCE and
+# not as a function of this module, because the code that runs inside the
+# sandbox is this text and not this module - and the rules it follows are the
+# rules the tests check:
+#
+# - a descriptor that disappeared between the listing and the read is a RACE
+#   of the inventory, and it is skipped: it is not a broken contract;
+# - any other error is a MEASUREMENT error, and it is kept as one;
+# - a descriptor that was listed but not classified is a missing proof, and
+#   an incomplete inventory can never be a `supported` result.
+_FD_INVENTORY = r'''
+def fds():
+    """Every descriptor this process holds, and what each one is."""
+    descriptors = {}
+    vanished = []
+    errors = {}
+    skipped = 0
+    names = sorted(os.listdir("/proc/self/fd"))
+    for name in names:
+        try:
+            target = os.readlink(f"/proc/self/fd/{name}")
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                # The descriptor was closed between the listing and the
+                # read: a race of the INVENTORY, not a broken contract.
+                vanished.append(name)
+                continue
+            errors[name] = {"error": str(exc), "errno": exc.errno}
+            descriptors[name] = {"error": str(exc), "errno": exc.errno}
+            continue
+        if target.startswith("/proc/") and target.endswith("/fd"):
+            # The descriptor of the listing itself: it is not a descriptor
+            # of the workload, and it IS classified as such.
+            skipped += 1
+            continue
+        descriptors[name] = target
+    return {
+        "descriptors": descriptors,
+        "vanished": vanished,
+        "errors": errors,
+        "skipped": skipped,
+        "listed": len(names),
+    }
+
+def fd_inventory(raw):
+    """The inventory of the descriptors, and whether it was read completely."""
+    # Every listed descriptor is counted EXACTLY once: a descriptor whose
+    # read failed is in `descriptors` (it exists) and in `errors` (its
+    # target is unknown), so it is not counted twice here.
+    classified = (len(raw["descriptors"]) + len(raw["vanished"])
+                  + raw["skipped"])
+    return {
+        "listed": raw["listed"],
+        "classified": classified,
+        "complete": not raw["errors"],
+        "errors": raw["errors"],
+        "vanished": raw["vanished"],
+    }
+'''
+
+
 def _baseline_bwrap_argv(scratch: Path) -> list[str]:
     # Minimal sandbox shape. We intentionally do not guess agent-isolation's
     # full argv here; parity.py measures that separately against the real
@@ -122,7 +183,7 @@ def _python_in_sandbox() -> str:
 
 def _probe_script(report_path: str) -> str:
     return r"""
-import json, os, time
+import errno, json, os, time
 from pathlib import Path
 
 def ns():
@@ -134,18 +195,7 @@ def ns():
             out[name] = {"error": str(exc), "errno": exc.errno}
     return out
 
-def fds():
-    out = {}
-    for name in os.listdir("/proc/self/fd"):
-        try:
-            target = os.readlink(f"/proc/self/fd/{name}")
-        except OSError as exc:
-            out[name] = {"error": str(exc), "errno": exc.errno}
-            continue
-        if target.startswith("/proc/") and target.endswith("/fd"):
-            continue
-        out[name] = target
-    return out
+__FD_INVENTORY__
 
 def ids():
     status = {}
@@ -162,10 +212,13 @@ def ids():
         "status": status,
     }
 
+raw = fds()
+inventory = fd_inventory(raw)
 report = {
     "ids": ids(),
     "ns": ns(),
-    "fds": fds(),
+    "fds": raw["descriptors"],
+    "fd_inventory": inventory,
     "cwd": os.getcwd(),
     "cgroup": Path("/proc/self/cgroup").read_text(),
 }
@@ -176,7 +229,73 @@ os.replace(temporary, target)
 print(json.dumps({"ok": True}))
 while True:
     time.sleep(3600)
-""".replace("REPORT", repr(report_path))
+""".replace("REPORT", repr(report_path)).replace("__FD_INVENTORY__", _FD_INVENTORY)
+
+
+def _inherited_socket_server(listener: socket.socket, stop: threading.Event) -> None:
+    """Accept one host connection and read it, with a BOUNDED wait.
+
+    A recv without a deadline is a thread that never ends, and the
+    experiment would leave a thread behind on every run.  The accepted
+    connection is closed whatever happens, and the thread ends when the
+    stop event says so, when the connection ends, or when the listener
+    refuses the accept.
+    """
+
+    while not stop.is_set():
+        try:
+            conn, _ = listener.accept()
+        except TimeoutError:
+            continue
+        except OSError:
+            return
+        try:
+            conn.settimeout(0.2)
+            while not stop.is_set():
+                try:
+                    data = conn.recv(16)
+                except TimeoutError:
+                    continue
+                except OSError:
+                    return
+                if not data:
+                    return
+                # The data arrived: the connection is a real host connection,
+                # and the thread is done with it.
+                return
+        finally:
+            with contextlib.suppress(OSError):
+                conn.close()
+
+
+def _cleanup_probe(
+    client: socket.socket,
+    listener: socket.socket,
+    stop: threading.Event,
+    thread: threading.Thread,
+    scratch: Path,
+    join_timeout: float = 5.0,
+) -> list[str]:
+    """The cleanup of the probe, and the failures it could not hide.
+
+    Every failure is RETURNED and never raised: a cleanup failure is a fact
+    about the cleanup, and it must not mask the reason of the scenario.
+    """
+
+    failures: list[str] = []
+    scratch_error = linux.remove_tree(scratch)
+    if scratch_error:
+        failures.append(scratch_error)
+    for name, closer in (("client", client.close), ("listener", listener.close)):
+        try:
+            closer()
+        except OSError as exc:
+            failures.append(f"the {name} socket was not closed: {exc}")
+    stop.set()
+    thread.join(timeout=join_timeout)
+    if thread.is_alive():
+        failures.append(f"the inherited-socket server thread did not stop within {join_timeout}s")
+    return failures
 
 
 def _start_inherited_socket() -> tuple[
@@ -198,15 +317,7 @@ def _start_inherited_socket() -> tuple[
 
     def accept_one() -> None:
         ready.set()
-        while not stop.is_set():
-            try:
-                conn, _ = listener.accept()
-            except TimeoutError:
-                continue
-            except OSError:
-                return
-            with conn, contextlib.suppress(OSError):
-                conn.recv(16)
+        _inherited_socket_server(listener, stop)
 
     t = threading.Thread(target=accept_one, daemon=True)
     t.start()
@@ -274,16 +385,29 @@ def _identity_matches(report_ids: dict[str, Any], identity: hr_host.WorkloadIden
 def _fd_problems(
     fds: dict[str, Any], allowed_numbers: set[str], inherited_socket_inode: str
 ) -> list[str]:
+    """What is wrong with the descriptors the workload holds.
+
+    A descriptor whose target could not be read is NOT a missing descriptor:
+    it is a descriptor whose measurement failed, and the difference matters -
+    a missing descriptor is a contract that was broken, and a failed
+    measurement is a measurement that was not taken.
+    """
+
     problems: list[str] = []
     missing = allowed_numbers - set(fds)
     if missing:
         problems.append(f"workload is missing contract descriptors: {sorted(missing)}")
     for name, target in fds.items():
+        if not isinstance(target, str):
+            # The descriptor IS there: it is not missing, and its target is
+            # not known.  Both facts are reported, and neither of them is
+            # turned into the other one.
+            problems.append(f"descriptor {name} could not be identified: {target!r}")
+            if name not in allowed_numbers:
+                problems.append(f"unexpected inherited descriptor in workload: {name}")
+            continue
         if name not in allowed_numbers:
             problems.append(f"unexpected inherited descriptor in workload: {name} -> {target!r}")
-        if not isinstance(target, str):
-            problems.append(f"descriptor {name} could not be identified: {target!r}")
-            continue
         if target == inherited_socket_inode:
             problems.append(
                 f"inherited host-connected socket leaked into workload: {name} -> {target}"
@@ -292,6 +416,28 @@ def _fd_problems(
             problems.append(f"unexpected socket fd in workload: {name} -> {target}")
         if "cgroup" in target and "/sys/fs/cgroup" in target:
             problems.append(f"cgroup fd leaked into workload: {name} -> {target}")
+    return problems
+
+
+def _fd_inventory_problems(inventory: dict[str, Any]) -> list[str]:
+    """Whether the inventory of the descriptors was read completely.
+
+    An incomplete inventory cannot prove anything about the descriptors it
+    did not read, so it is never a `supported` result.
+    """
+
+    problems: list[str] = []
+    if not isinstance(inventory, dict):
+        return ["the descriptor inventory was not measured"]
+    errors = inventory.get("errors") or {}
+    if errors:
+        problems.append(f"the descriptor inventory was not read completely: {errors}")
+    listed = inventory.get("listed")
+    classified = inventory.get("classified")
+    if isinstance(listed, int) and isinstance(classified, int) and listed != classified:
+        problems.append(
+            f"not every listed descriptor was classified: {listed} listed, {classified} classified"
+        )
     return problems
 
 
@@ -513,6 +659,7 @@ def run_bwrap_under_supervisor() -> dict[str, Any]:
             )
 
         # FD boundary.
+        problems.extend(_fd_inventory_problems(report.get("fd_inventory")))
         problems.extend(
             _fd_problems(report.get("fds") or {}, {"0", "1", "2"}, inherited_socket_inode)
         )
@@ -543,7 +690,7 @@ def run_bwrap_under_supervisor() -> dict[str, Any]:
         else:
             result["reason"] = "integration contract violated"
         return result
-    except (hr_supervisor.Refused, OSError, RuntimeError) as exc:
+    except Exception as exc:
         result["state"] = "failed"
         result["reason"] = f"integration probe error: {exc}"
         result["error"] = repr(exc)
@@ -554,20 +701,25 @@ def run_bwrap_under_supervisor() -> dict[str, Any]:
             result["cleanup_error"] = repr(cleanup_exc)
         return result
     finally:
-        cleanup_error = linux.remove_tree(scratch)
-        if cleanup_error:
+        # The cleanup of the probe: every failure of it is RECORDED and never
+        # raised, so it cannot mask the reason of the scenario itself.  Both
+        # reasons are kept: the one of the scenario and the one of the
+        # cleanup.
+        cleanup_failures = _cleanup_probe(client, listener, stop, accept_thread, scratch)
+        thread_stopped = not accept_thread.is_alive()
+        result["probe_cleanup"] = {
+            "thread_stopped": thread_stopped,
+            "failures": cleanup_failures,
+        }
+        if cleanup_failures:
             if result.get("state") == "supported":
                 result["state"] = "failed"
                 result["measured"] = False
-                result["reason"] = cleanup_error
+                result["reason"] = "the cleanup of the integration probe failed: " + "; ".join(
+                    cleanup_failures
+                )
             else:
-                result["scratch_cleanup_error"] = cleanup_error
-        with contextlib.suppress(Exception):
-            client.close()
-        stop.set()
-        with contextlib.suppress(Exception):
-            listener.close()
-        accept_thread.join(timeout=1)
+                result["cleanup_errors"] = cleanup_failures
 
 
 def main(argv: list[str]) -> int:

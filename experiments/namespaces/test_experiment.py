@@ -18,9 +18,11 @@ import contextlib
 import errno
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -698,7 +700,10 @@ def test_seccomp_allow_deny_and_an_uninstallable_profile() -> None:
     # still runs.  A filter is only usable if it does not break that.
     allow_flow = allow["workflow"]
     assert allow_flow.get("fork") == "ok", allow_flow
-    assert allow_flow.get("exec_in_child") == "child", allow_flow
+    # The exec is CONFIRMED by the program that was exec'd: the workflow
+    # does not claim an exec it did not observe.
+    assert allow_flow.get("exec", {}).get("ok") is True, allow_flow
+    assert allow_flow.get("exec", {}).get("state") == "confirmed", allow_flow
     assert allow_flow.get("signal") == "ok", allow_flow
     assert allow_flow.get("wait") == "REAPED", allow_flow
     assert allow_flow.get("file_round_trip") == "data", allow_flow
@@ -1359,3 +1364,472 @@ def test_integration_fd_allowlist_rejects_unknown_handles() -> None:
 # with a delegated cgroup subtree; see experiments/namespaces/README.md.
 # Its absence here is `not-tested`, not
 # `supported` and not `unsupported`.
+
+
+# --- The regressions of the measurement contracts ----------------------------
+#
+# These tests are about the EVIDENCE: a process that was not observed to be
+# gone is not gone, an exec that was not confirmed did not happen, and a
+# descriptor that could not be read is a failed measurement and not a broken
+# contract.
+
+
+def _unreadable_proc(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A /proc that cannot be read at all."""
+
+    monkeypatch.setattr(
+        process_identity,
+        "snapshot",
+        lambda _pid: {"pid": 4242, "present": None, "state": "unknown", "error": "denied"},
+    )
+
+
+def test_an_unreadable_proc_is_not_a_process_that_disappeared(monkeypatch) -> None:
+    _unreadable_proc(monkeypatch)
+    answer = process_identity.wait_gone({"pid": 4242, "starttime": "17"}, 0.2)
+    assert answer["gone"] is False, answer
+    assert answer["state"] == "unknown", answer
+    assert answer["samples"] >= 1, answer
+    assert answer["last"], answer
+    assert answer["reason"], answer
+
+
+def test_a_process_that_vanishes_after_an_unreadable_proc_is_gone(monkeypatch) -> None:
+    calls = {"n": 0}
+
+    def snapshot(_pid: int) -> dict:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {"pid": 4242, "present": None, "state": "unknown", "error": "denied"}
+        return {"pid": 4242, "present": False, "state": "gone"}
+
+    monkeypatch.setattr(process_identity, "snapshot", snapshot)
+    answer = process_identity.wait_gone({"pid": 4242, "starttime": "17"}, 2.0)
+    assert answer["gone"] is True, answer
+    assert answer["state"] == "gone", answer
+    assert calls["n"] >= 2, calls
+
+
+def test_a_reused_pid_proves_that_the_original_process_is_gone(monkeypatch) -> None:
+    monkeypatch.setattr(
+        process_identity,
+        "snapshot",
+        lambda _pid: {"pid": 4242, "starttime": "99", "present": True, "state": "S"},
+    )
+    answer = process_identity.wait_gone({"pid": 4242, "starttime": "17"}, 2.0)
+    assert answer["gone"] is True, answer
+    assert answer["state"] == "reused", answer
+
+
+def test_a_process_that_is_still_there_is_not_gone_at_the_deadline(monkeypatch) -> None:
+    monkeypatch.setattr(
+        process_identity,
+        "snapshot",
+        lambda _pid: {"pid": 4242, "starttime": "17", "present": True, "state": "S"},
+    )
+    answer = process_identity.wait_gone({"pid": 4242, "starttime": "17"}, 0.2)
+    assert answer["gone"] is False, answer
+    assert answer["state"] == "alive", answer
+    assert answer["reason"], answer
+
+
+def test_an_identity_without_a_start_time_proves_nothing() -> None:
+    for identity in (
+        {},
+        {"pid": 4242},
+        {"pid": 0, "starttime": "17"},
+        {"pid": "x", "starttime": "17"},
+    ):
+        answer = process_identity.wait_gone(identity, 0.2)
+        assert answer["gone"] is False, (identity, answer)
+        assert answer["state"] == "unknown", (identity, answer)
+        assert answer["reason"], (identity, answer)
+
+
+def test_a_zombie_is_not_a_reaped_process(monkeypatch) -> None:
+    monkeypatch.setattr(
+        process_identity,
+        "snapshot",
+        lambda _pid: {"pid": 4242, "starttime": "17", "present": True, "state": "Z"},
+    )
+    answer = process_identity.wait_gone({"pid": 4242, "starttime": "17"}, 0.2)
+    assert answer["gone"] is False, answer
+    assert answer["state"] == "zombie", answer
+
+
+def _pid_child_report(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A child that reports, without touching the host's mount table."""
+
+    monkeypatch.setattr(
+        runner_module,
+        "_pid_child_work",
+        lambda _target: {
+            "nspid": "1",
+            "pid_in_namespace": 1,
+            "state": "S",
+            "proc": {"ok": True, "entries": ["1"]},
+        },
+    )
+
+
+def test_a_pid_child_that_reports_is_ready_and_is_reaped(monkeypatch) -> None:
+    _pid_child_report(monkeypatch)
+    report = runner_module._pid_child("/tmp/poc-not-used")
+    assert report["ready"] is True, report
+    assert report["handshake"]["outcome"] == "ok", report
+    assert report["host_pid"] > 0, report
+    # The child that does not linger is reaped: the runner leaves no corpse.
+    assert report["reap"]["state"] == "REAPED", report
+    assert not Path(f"/proc/{report['host_pid']}").exists()
+
+
+def test_a_hanging_pid_child_is_stopped_and_reaped(monkeypatch) -> None:
+    monkeypatch.setattr(runner_module, "_PID_CHILD_READY_TIMEOUT", 1.0)
+
+    def hang(_target: str) -> dict:
+        while True:
+            time.sleep(3600)
+
+    monkeypatch.setattr(runner_module, "_pid_child_work", hang)
+    report = runner_module._pid_child("/tmp/poc-not-used")
+    assert report["ready"] is False, report
+    assert report["handshake"]["outcome"] == "timeout", report
+    # The child of THIS launch is stopped and reaped, and it is gone.
+    assert report["cleanup"]["reap"]["state"] in ("REAPED", "GONE"), report
+    assert not Path(f"/proc/{report['host_pid']}").exists()
+
+
+def test_a_pid_child_that_closes_without_a_message_fails(monkeypatch) -> None:
+    monkeypatch.setattr(runner_module, "_PID_CHILD_READY_TIMEOUT", 5.0)
+    _pid_child_report(monkeypatch)
+    monkeypatch.setattr(runner_module, "_write_all", lambda _fd, _payload: None)
+    report = runner_module._pid_child("/tmp/poc-not-used")
+    assert report["ready"] is False, report
+    assert report["handshake"]["outcome"] == "eof", report
+    assert report["cleanup"]["reap"]["state"] in ("REAPED", "GONE"), report
+    assert not Path(f"/proc/{report['host_pid']}").exists()
+
+
+def test_a_pid_child_that_sends_nonsense_fails(monkeypatch) -> None:
+    monkeypatch.setattr(runner_module, "_PID_CHILD_READY_TIMEOUT", 5.0)
+    _pid_child_report(monkeypatch)
+    monkeypatch.setattr(
+        runner_module,
+        "_write_all",
+        lambda fd, _payload: os.write(fd, b"this is not json"),
+    )
+    report = runner_module._pid_child("/tmp/poc-not-used")
+    assert report["ready"] is False, report
+    assert report["handshake"]["outcome"] == "invalid_json", report
+    assert report["cleanup"]["reap"]["state"] in ("REAPED", "GONE"), report
+    assert not Path(f"/proc/{report['host_pid']}").exists()
+
+
+def test_a_pid_child_that_sends_half_a_message_fails(monkeypatch) -> None:
+    monkeypatch.setattr(runner_module, "_PID_CHILD_READY_TIMEOUT", 1.0)
+    _pid_child_report(monkeypatch)
+
+    def half(fd: int, _payload: bytes) -> None:
+        os.write(fd, b'{"nspid": "1"')
+        while True:
+            time.sleep(3600)
+
+    monkeypatch.setattr(runner_module, "_write_all", half)
+    report = runner_module._pid_child("/tmp/poc-not-used")
+    assert report["ready"] is False, report
+    assert report["handshake"]["outcome"] == "incomplete", report
+    assert report["cleanup"]["reap"]["state"] in ("REAPED", "GONE"), report
+    assert not Path(f"/proc/{report['host_pid']}").exists()
+
+
+def test_the_runner_refuses_to_measure_a_profile_whose_pid_child_never_reports(
+    tmp_path: Path,
+) -> None:
+    report_path = tmp_path / "report.json"
+    spec_path = tmp_path / "spec.json"
+    spec_path.write_text(
+        json.dumps(
+            {
+                "report": str(report_path),
+                "setup": {"pid-child": str(tmp_path / "proc")},
+                "profile": {"layers": []},
+            }
+        )
+    )
+    # The runner runs in its own process: it sets no_new_privs for itself,
+    # and the test session is not the thing that is measured.
+    program = (
+        "import sys, time\n"
+        f"sys.path.insert(0, {str(HERE)!r})\n"
+        "import runner\n"
+        "runner._PID_CHILD_READY_TIMEOUT = 1.0\n"
+        "def hang(_target):\n"
+        "    while True:\n"
+        "        time.sleep(3600)\n"
+        "runner._pid_child_work = hang\n"
+        f"raise SystemExit(runner.main([{str(spec_path)!r}]))\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-I", "-c", program], capture_output=True, text=True, timeout=120
+    )
+    # The PUBLIC result of the runner: it refuses to measure and says why.
+    assert done.returncode == 1, done.stderr
+    record = json.loads(report_path.read_text())
+    assert record.get("refused"), record
+    assert record["setup"]["pid-child"]["ready"] is False, record
+    assert record["setup"]["pid-child"]["cleanup_proven"] is True, record
+    # The child of that launch is gone: the runner leaves no workload behind.
+    child_pid = record["setup"]["pid-child"]["host_pid"]
+    assert not Path(f"/proc/{child_pid}").exists()
+
+
+def test_a_seccomp_filter_that_denies_execve_cannot_pass_the_workflow() -> None:
+    answer = layers.seccomp_supported()
+    if not answer.available:
+        pytest.skip(f"seccomp is not available on this host: {answer.reason}")
+    script = (
+        "import json, sys\n"
+        f"sys.path.insert(0, {str(HERE)!r})\n"
+        "import seccomp\n"
+        "seccomp.PROFILES['deny-exec'] = seccomp.Profile(\n"
+        "    'deny-exec', seccomp.SCMP_ACT_ALLOW, ('execve',))\n"
+        "import runner\n"
+        "installed = seccomp.install_or_error('deny-exec')\n"
+        "if not installed.get('installed'):\n"
+        "    print(json.dumps({'install_failed': installed.get('error')}))\n"
+        "    raise SystemExit(3)\n"
+        "print(json.dumps(runner._workflow()))\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-I", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    lines = [line for line in done.stdout.splitlines() if line.strip()]
+    assert lines, f"the workflow probe printed nothing: {done.stderr}"
+    payload = json.loads(lines[-1])
+    if "install_failed" in payload:
+        pytest.skip(f"libseccomp could not install the probe profile: {payload}")
+    # The exec was NOT confirmed: the filter refused it, and the refusal
+    # carries the errno of the refusal.
+    assert payload.get("fork") == "ok", payload
+    assert payload["exec"]["ok"] is False, payload
+    assert payload["exec"]["state"] == "refused", payload
+    assert payload["exec"]["errno"] == errno.EPERM, payload
+    # The child was reaped, and it was not signalled: there was no confirmed
+    # exec to signal.
+    assert payload.get("wait") == "REAPED", payload
+    assert "signal" not in payload, payload
+    assert payload.get("error"), payload
+
+
+class _FakeProc:
+    """A /proc/self/fd that answers the way the test needs it to."""
+
+    def __init__(self, entries: dict[str, str | OSError]) -> None:
+        self.entries = entries
+
+    def listdir(self, _path: str) -> list[str]:
+        return sorted(self.entries)
+
+    def readlink(self, path: str) -> str:
+        answer = self.entries[path.rsplit("/", 1)[-1]]
+        if isinstance(answer, OSError):
+            raise answer
+        return answer
+
+
+def _fd_inventory(fake: _FakeProc) -> tuple[dict, dict]:
+    import integration
+
+    namespace: dict = {"os": fake, "errno": errno}
+    exec(integration._FD_INVENTORY, namespace)  # the sandbox runs this source
+    raw = namespace["fds"]()
+    return namespace["fd_inventory"](raw), raw
+
+
+def test_a_descriptor_that_vanished_between_the_listing_and_the_read_is_a_race() -> None:
+    import integration
+
+    fake = _FakeProc({"3": FileNotFoundError(errno.ENOENT, "gone"), "4": "/dev/null"})
+    inventory, raw = _fd_inventory(fake)
+    # The descriptor that disappeared is skipped: it is a race of the
+    # inventory, and not a broken contract.
+    assert raw["vanished"] == ["3"], raw
+    assert raw["errors"] == {}, raw
+    assert raw["descriptors"] == {"4": "/dev/null"}, raw
+    assert inventory["complete"] is True, inventory
+    assert integration._fd_inventory_problems(inventory) == [], inventory
+
+
+def test_a_descriptor_that_cannot_be_read_is_a_measurement_error() -> None:
+    import integration
+
+    fake = _FakeProc({"3": PermissionError(errno.EACCES, "denied")})
+    inventory, raw = _fd_inventory(fake)
+    assert raw["errors"], raw
+    assert inventory["complete"] is False, inventory
+    assert inventory["listed"] == inventory["classified"], inventory
+    # An incomplete inventory can never be a `supported` result.
+    assert integration._fd_inventory_problems(inventory), inventory
+
+
+def test_a_descriptor_that_was_read_is_classified() -> None:
+    import integration
+
+    fake = _FakeProc({"0": "/dev/null", "1": "/dev/null", "2": "/dev/null", "3": "socket:[99]"})
+    inventory, raw = _fd_inventory(fake)
+    assert raw["descriptors"]["3"] == "socket:[99]", raw
+    assert inventory["complete"] is True, inventory
+    assert inventory["listed"] == inventory["classified"], inventory
+    problems = integration._fd_problems(raw["descriptors"], {"0", "1", "2"}, "socket:[1234]")
+    assert any("unexpected inherited descriptor" in item for item in problems), problems
+    assert any("socket" in item for item in problems), problems
+
+
+def test_an_unidentified_descriptor_is_present_and_not_missing() -> None:
+    import integration
+
+    fake = _FakeProc(
+        {
+            "0": "/dev/null",
+            "1": "/dev/null",
+            "2": "/dev/null",
+            "3": PermissionError(errno.EACCES, "denied"),
+        }
+    )
+    inventory, raw = _fd_inventory(fake)
+    problems = integration._fd_problems(raw["descriptors"], {"0", "1", "2"}, "socket:[1234]")
+    # The descriptor IS there: it is not a missing contract descriptor, and
+    # its target is not known.
+    assert not any("missing contract descriptors" in item for item in problems), problems
+    assert any("could not be identified" in item for item in problems), problems
+    # The descriptor is counted EXACTLY once: it is neither lost nor counted
+    # twice, so the only failure is the failed measurement itself.
+    assert inventory["listed"] == inventory["classified"], inventory
+    inventory_problems = integration._fd_inventory_problems(inventory)
+    assert inventory_problems, inventory
+    assert not any("not every listed descriptor" in item for item in inventory_problems), inventory
+
+
+def test_the_inherited_socket_server_thread_stops_when_the_probe_is_over() -> None:
+    import integration
+
+    listener, client, port, inode, thread, stop = integration._start_inherited_socket()
+    try:
+        assert port > 0
+        assert inode.startswith("socket:")
+        stop.set()
+        thread.join(timeout=5)
+        assert not thread.is_alive(), "the server thread outlived the probe"
+    finally:
+        stop.set()
+        with contextlib.suppress(OSError):
+            client.close()
+        with contextlib.suppress(OSError):
+            listener.close()
+        thread.join(timeout=5)
+
+
+def test_the_inherited_socket_server_thread_ends_when_the_data_arrives() -> None:
+    import integration
+
+    listener, client, _port, _inode, thread, stop = integration._start_inherited_socket()
+    try:
+        client.sendall(b"hello")
+        thread.join(timeout=5)
+        assert not thread.is_alive(), "the server thread outlived the connection"
+    finally:
+        stop.set()
+        with contextlib.suppress(OSError):
+            client.close()
+        with contextlib.suppress(OSError):
+            listener.close()
+        thread.join(timeout=5)
+
+
+def test_an_accept_error_ends_the_inherited_socket_server_thread() -> None:
+    import integration
+
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    listener.settimeout(0.2)
+    listener.close()
+    stop = threading.Event()
+    thread = threading.Thread(
+        target=integration._inherited_socket_server, args=(listener, stop), daemon=True
+    )
+    thread.start()
+    thread.join(timeout=5)
+    assert not thread.is_alive(), "the server thread outlived the refused accept"
+
+
+def test_a_connect_error_leaves_no_thread_behind(monkeypatch) -> None:
+    import integration
+
+    class _Refusing(socket.socket):
+        def connect(self, address):  # type: ignore[override]
+            raise OSError(errno.ECONNREFUSED, "refused")
+
+    monkeypatch.setattr(integration.socket, "socket", _Refusing)
+    before = threading.active_count()
+    with pytest.raises(OSError):
+        integration._start_inherited_socket()
+    assert threading.active_count() == before, "the failed control left a thread behind"
+
+
+def test_the_cleanup_of_the_probe_reports_its_failures_without_raising() -> None:
+    import integration
+
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    listener.settimeout(0.2)
+    client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    stop = threading.Event()
+    stuck = threading.Event()
+
+    def _never_ends() -> None:
+        stuck.wait(30)
+
+    thread = threading.Thread(target=_never_ends, daemon=True)
+    thread.start()
+    scratch = Path(tempfile.mkdtemp(prefix="poc-cleanup-probe-"))
+    try:
+        failures = integration._cleanup_probe(
+            client, listener, stop, thread, scratch, join_timeout=0.1
+        )
+        # The cleanup failure is a fact that is RETURNED, and it never
+        # replaces the reason of the scenario itself.
+        assert failures, failures
+        assert any("thread did not stop" in item for item in failures), failures
+    finally:
+        stuck.set()
+        thread.join(timeout=5)
+        with contextlib.suppress(OSError):
+            client.close()
+        with contextlib.suppress(OSError):
+            listener.close()
+
+
+def test_a_cleanup_failure_is_not_hidden_by_a_successful_scenario(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import scenarios
+
+    # A scenario that measured everything and could not clean up after
+    # itself: the cleanup failure is a fact about the scenario, and it is
+    # not hidden by the measurement.
+    monkeypatch.setitem(
+        scenarios.SCENARIOS,
+        "host",
+        lambda: {"measured": True, "scratch_cleanup_error": "the scratch is still there"},
+    )
+    assert scenarios.main(["host"]) == results.EXIT_FAILED
+    record = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert record["state"] == "failed", record
+    # The measurement is kept, and so is the reason of the cleanup.
+    assert record["evidence"]["measurement"]["measured"] is True, record
+    assert "scratch_cleanup_error" in record["reason"], record

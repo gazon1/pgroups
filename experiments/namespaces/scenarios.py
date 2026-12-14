@@ -1172,9 +1172,9 @@ def _proc_identity(pid: int) -> dict:
 
 
 def _wait_gone(identity: dict | None, *, deadline_seconds: float) -> dict:
-    if not identity or identity.get("starttime") is None:
-        return {"gone": True, "samples": 0, "reason": "no stable host identity"}
-    return process_identity.wait_gone(identity, deadline_seconds)
+    # An identity without a stable start time proves NOTHING: the wait says
+    # "unknown", and it never says "gone".
+    return process_identity.wait_gone(identity or {}, deadline_seconds)
 
 
 def _signal_host_identity(identity: dict, signum: int) -> dict:
@@ -1275,6 +1275,11 @@ def _bwrap_parent_death_once(host: layers.Host, mode: str) -> dict:
         if cleanup_errors:
             message = "; ".join(cleanup_errors)
             if primary_error:
+                # Both reasons are kept: the original error travels as the
+                # exception, and the cleanup failure is a NOTE of it.
+                primary = sys.exc_info()[1]
+                if primary is not None:
+                    primary.add_note(message)
                 print(message, file=sys.stderr)
             else:
                 raise AssertionError(message)
@@ -1572,9 +1577,20 @@ def scenario_pid_paths() -> dict:
         if cleanup_errors:
             message = "; ".join(cleanup_errors)
             if primary_error:
+                # Both reasons are kept: the original error travels as the
+                # exception, and the cleanup failure is a NOTE of it.
+                primary = sys.exc_info()[1]
+                if primary is not None:
+                    primary.add_note(message)
                 print(message, file=sys.stderr)
-            elif result:
-                result["cleanup_errors"] = cleanup_errors
+            else:
+                # A cleanup failure is not hidden by a successful scenario:
+                # a workload of this experiment that was not stopped is a
+                # failure of the contract, and the scenario fails with it.
+                failure = AssertionError(message)
+                # The measurement is kept with the failure: both are facts.
+                failure.add_note(f"the measurement that was not cleaned up: {result}")
+                raise failure
 
 
 def _nspid_of(pid: int) -> str:
@@ -1635,6 +1651,28 @@ SCENARIOS = {
 }
 
 
+def _cleanup_failures(record: dict) -> list[str]:
+    """The failures of the cleanup that a record carries.
+
+    A cleanup failure is a FACT about the cleanup, and it is never hidden by
+    a successful measurement: the scenario that could not clean up after
+    itself did not do what it says it did.
+    """
+
+    failures: list[str] = []
+    for key in ("scratch_cleanup_error", "host_control_cleanup_error"):
+        value = record.get(key)
+        if value:
+            failures.append(f"{key}: {value}")
+    cleanup = record.get("cleanup")
+    if isinstance(cleanup, dict) and cleanup.get("complete") is False:
+        failures.append(f"the cleanup of the scenario was not complete: {cleanup}")
+    probe = record.get("probe_cleanup")
+    if isinstance(probe, dict) and probe.get("failures"):
+        failures.append(f"the cleanup of the integration probe failed: {probe['failures']}")
+    return failures
+
+
 def main(argv: list[str]) -> int:
     if len(argv) != 1 or argv[0] not in SCENARIOS:
         print(f"usage: scenarios.py {{{'|'.join(SCENARIOS)}}}", file=sys.stderr)
@@ -1669,6 +1707,19 @@ def main(argv: list[str]) -> int:
         record["broken"] = repr(exc)
         print(json.dumps(record), flush=True)
         return results_module.exit_code_for(record)
+    cleanup_failures = _cleanup_failures(record) if isinstance(record, dict) else []
+    if cleanup_failures:
+        # BOTH reasons are kept: the measurement (with everything it says)
+        # and the failure of the cleanup.  A successful measurement never
+        # hides a cleanup that did not happen.
+        state = record.get("state")
+        if state in (None, results_module.SUPPORTED):
+            record = results_module.failed(
+                "the cleanup of the scenario failed: " + "; ".join(cleanup_failures),
+                measurement=record,
+            ).record()
+        else:
+            record["cleanup_failures"] = cleanup_failures
     print(json.dumps(record), flush=True)
     # Records that carry a state (parity, integration) map through the one
     # classifier; plain measurement records are `supported` measurements.

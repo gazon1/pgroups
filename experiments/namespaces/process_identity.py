@@ -49,6 +49,43 @@ def matches(expected: dict[str, Any], current: dict[str, Any]) -> bool:
     )
 
 
+# The states a watched process can be observed in.  Every one of them is a
+# FACT about the observation, and only two of them prove that the process we
+# were watching is gone.
+GONE = "gone"
+REUSED = "reused"
+ALIVE = "alive"
+ZOMBIE = "zombie"
+UNKNOWN = "unknown"
+
+
+def classify(expected: dict[str, Any], current: dict[str, Any]) -> str:
+    """What one observation says about the process we are watching.
+
+    `gone` is claimed ONLY when the observation proves it: the pid names no
+    process at all, or the pid now names a process with a different start
+    time (the original process is gone and its number was reused).  An
+    unreadable `/proc` is `unknown` - it is not evidence of anything - and a
+    zombie is `zombie`: the process terminated, but it was not reaped, so
+    the corpse is still there.
+    """
+
+    if expected.get("starttime") is None:
+        return UNKNOWN
+    present = current.get("present")
+    if present is None:
+        return UNKNOWN
+    if present is False:
+        return GONE
+    if not matches(expected, current):
+        # The pid is there, but it is not the process we were watching: the
+        # number was REUSED, so the original process is gone.
+        return REUSED
+    if str(current.get("state") or "") == "Z":
+        return ZOMBIE
+    return ALIVE
+
+
 def signal_verified(identity: dict[str, Any], signum: int) -> dict[str, Any]:
     """Signal only the process whose identity is verified after pidfd_open."""
 
@@ -92,18 +129,69 @@ def signal_verified(identity: dict[str, Any], signum: int) -> dict[str, Any]:
 
 
 def wait_gone(identity: dict[str, Any], timeout: float) -> dict[str, Any]:
-    """Wait, bounded, until the expected identity no longer names a process."""
+    """Wait, bounded, until the expected identity no longer names a process.
+
+    The answer is a PROOF, and the proof is only what the observation
+    supports:
+
+    - the pid is not there: the process is gone;
+    - the pid is there but with another start time: the number was reused and
+      the original process is gone;
+    - the pid is there with the same start time: the process is alive;
+    - `/proc` could not be read: the state is UNKNOWN, and the wait goes on;
+    - the identity carries no stable start time: nothing is proven at all.
+
+    An unknown state is never reported as `gone`, and a timeout is never
+    reported as success.  A zombie is a process that terminated but was not
+    reaped: it is not `gone`, because the contract of a cleanup is a reaped
+    child and not a corpse.
+    """
 
     pid = identity.get("pid")
-    if not isinstance(pid, int) or pid <= 0 or identity.get("starttime") is None:
-        return {"gone": True, "samples": 0, "reason": "no stable host identity"}
+    starttime = identity.get("starttime")
+    if not isinstance(pid, int) or pid <= 0 or starttime is None:
+        return {
+            "gone": False,
+            "state": UNKNOWN,
+            "samples": 0,
+            "reason": "no stable host identity: the disappearance of the process is not proven",
+        }
     deadline = time.monotonic() + timeout
     samples = 0
     current: dict[str, Any] = {}
-    while time.monotonic() < deadline:
+    state = UNKNOWN
+    while True:
         samples += 1
         current = snapshot(pid)
-        if not matches(identity, current):
-            return {"gone": True, "samples": samples, "last": current}
+        state = classify(identity, current)
+        if state == GONE:
+            return {
+                "gone": True,
+                "state": GONE,
+                "samples": samples,
+                "last": current,
+                "reason": "the pid names no process",
+            }
+        if state == REUSED:
+            return {
+                "gone": True,
+                "state": REUSED,
+                "samples": samples,
+                "last": current,
+                "reason": "the pid was reused: the original process is gone",
+            }
+        if time.monotonic() >= deadline:
+            break
         time.sleep(0.05)
-    return {"gone": False, "samples": samples, "last": current}
+    reason = {
+        ALIVE: "the process was still running when the deadline passed",
+        ZOMBIE: "the process terminated but was not reaped",
+        UNKNOWN: "the state of the process could not be read",
+    }.get(state, "the process was not proven gone")
+    return {
+        "gone": False,
+        "state": state,
+        "samples": samples,
+        "last": current,
+        "reason": reason,
+    }

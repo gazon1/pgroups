@@ -284,6 +284,12 @@ normal launch of the runner fails closed instead of continuing with a
 weaker filter.  The libseccomp context is released on every success and
 error path.
 
+The workflow probe confirms its exec with the program that was exec'd: the
+readiness travels on its own descriptor and is written by the program AFTER
+the exec, so a filter that refuses `execve` cannot produce a confirmation.
+The refusal travels on a second descriptor and carries the errno of the
+refusal, and the child is signalled only after a confirmed readiness.
+
 ### 7. The LSM label is recorded, not assumed
 
 The host label and the label inside every measured profile are read
@@ -343,6 +349,34 @@ Systemd service death, delegated cgroup v2 ownership, whole-workload
 synthetic parent-death scenario is never used as evidence for those cgroup
 properties.
 
+### 11. An unobserved state is not a proof
+
+The measurement contracts of this experiment are about EVIDENCE, and the
+rules are the same everywhere:
+
+- **A process that was not observed to be gone is not gone.**  The
+  disappearance of a process is read from `/proc`: a pid that names no
+  process, or a pid that was reused, is a proof; an unreadable `/proc` is an
+  UNKNOWN state and the bounded wait goes on; an identity without a stable
+  start time proves nothing at all.  A zombie is a process that terminated
+  but was not reaped, and it is not a reaped child.
+- **A handshake is bounded.**  The PID child of a profile reports its
+  readiness through a pipe with a deadline and a bounded message size; a
+  child that hangs, closes the pipe without a message, or sends nonsense is
+  a failure, and the child of THAT launch is stopped through its verified
+  identity and reaped, or the failure carries the evidence that it was not.
+- **An exec is confirmed by the program that was exec'd.**  The workflow
+  probe passes a readiness descriptor INTO the exec'd program and reads the
+  confirmation from it; a filter that refuses `execve` cannot produce a
+  confirmation, and the refusal travels with its errno.
+- **A descriptor that could not be read is a failed measurement.**  The
+  inventory of the descriptors separates the race of the inventory (a
+  descriptor that disappeared between the listing and the read) from a real
+  error, and an incomplete inventory is never a `supported` result.
+- **A cleanup failure is not hidden by a successful measurement.**  Both
+  reasons are kept: the reason of the scenario and the reason of the
+  cleanup, and a scenario that could not clean up after itself is `failed`.
+
 ## Per capability: what was checked, how, and what it gave
 
 Every row of the next table is a MEASUREMENT of the `host` and the layer
@@ -399,6 +433,9 @@ scenario name is not evidence that it succeeded.
 | I16 | four result states stay distinct | `results.py`, serialized-state test and profile states |
 | I17 | consumer parity is actually checked | pinned CI checkout plus `NAMESPACE_PARITY_REQUIRED=1` |
 | I18 | existing #14 baseline is not weakened | `experiments/host_root`; integration credential/capability/group/NNP/FD checks |
+| I19 | an unobserved state is not a proof | `process_identity.wait_gone` classification; the unreadable/reused/zombie regressions |
+| I20 | a bounded handshake leaves no owned process behind | `runner._pid_child` readiness deadline, owned-child stop and reap |
+| I21 | an incomplete measurement is never a success | the FD inventory rules of `integration` and `parity`; the `fd_inventory` record |
 
 ## The working architectural split
 
