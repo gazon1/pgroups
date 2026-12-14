@@ -70,6 +70,19 @@ def test_the_version_is_pinned_and_immutable() -> None:
     assert "0.4.0" in (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
 
 
+def test_the_readme_matches_the_current_release() -> None:
+    """The package description is metadata too: it may not drift from the release."""
+    project = _config()["project"]
+    assert isinstance(project, dict)
+    version = project["version"]
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert f"**Version:** `{version}`" in readme
+    supported = "Python 3.12\u20133.15 on Linux"
+    assert f"**Supported range:** {supported}" in readme
+    assert f"releases/download/v{version}/" in readme
+    assert f"smoke-release.sh v{version}" in readme
+
+
 def test_the_classifiers_match_the_range_the_package_claims() -> None:
     project = _config()["project"]
     assert isinstance(project, dict)

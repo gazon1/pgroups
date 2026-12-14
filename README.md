@@ -10,9 +10,9 @@ output, how to stop it, and how to report the result. It knows nothing about
 shells, permission modes, sandboxes, browsers or the applications that use it.
 
 - **Runtime dependencies:** none. The standard library and nothing else.
-- **Supported range:** Python 3.12 on Linux - the intersection of what both
-  consumers actually need and what this package's own CI tests.
-- **Version:** `0.3.0`. The version is immutable: a consumer pins a released
+- **Supported range:** Python 3.12–3.15 on Linux - the intersection of what
+  both consumers actually need and what this package's own CI tests.
+- **Version:** `0.4.0`. The version is immutable: a consumer pins a released
   version, and a release never depends on a moving branch.
 
 ## Where this package lives
@@ -21,9 +21,10 @@ This package is a project of its own: its own `pyproject.toml`, its own
 wheel and sdist, its own contract suite and its own CI, and it imports
 nothing of the repository that hosts it. It is not a RUNTIME dependency of
 `chatgpt-use` - the application does not use it yet, and the wiring of its
-call sites is chatgpt-use#85. The consumers pin the release as a DEV
-dependency, so the parity between the library and the code that is here
-now is checked on real child processes before the old mechanics go.
+call sites is chatgpt-use#85. `chatgpt-use` pins the release as a DEV
+dependency, while `agent-isolation` pins it as a runtime dependency. The
+parity between the library and the code that is here now is checked on real
+child processes before the old mechanics go.
 
 Its HOME is this repository, `gazon1/pgroups`, and it came here by the MOVE
 that repository's issue #4 asked for - "Move the existing process-kit
@@ -47,7 +48,7 @@ A consumer pins the exact version, never a branch and never a checkout:
 
 ```toml
 dependencies = [
-    "process-kit @ https://github.com/gazon1/pgroups/releases/download/v0.3.0/process_kit-0.3.0-py3-none-any.whl",
+    "process-kit @ https://github.com/gazon1/pgroups/releases/download/v0.4.0/process_kit-0.4.0-py3-none-any.whl",
 ]
 ```
 
@@ -58,7 +59,7 @@ consumer pins.
 The release is built and proved by `.github/workflows/release.yml`: it
 builds from the tag, publishes the assets, and then installs the PUBLISHED
 wheel into a clean environment and runs a real child from it. The same
-check runs anywhere with `bash scripts/smoke-release.sh v0.3.0`.
+check runs anywhere with `bash scripts/smoke-release.sh v0.4.0`.
 
 ## Quickstart
 
