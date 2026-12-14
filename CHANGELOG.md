@@ -16,6 +16,34 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- THE ADR OF THE WORKLOAD SUPERVISOR, AND THE ADR OF ITS INVOCATION
+  BOUNDARY.  `docs/adr/0002-workload-supervisor.md` is the decision of
+  #18: a root Supervisor in a systemd system service with `Delegate=yes`,
+  written in Python 3.12 with the standard library only, talking the
+  cgroup v2 filesystem interface directly, owning one root-owned cgroup per
+  workload below the delegation boundary, launching every workload through
+  the fork + private gate + attach + independent verification protocol that
+  #14 measured, running it under one fixed unprivileged uid/gid with the
+  measured credential drop, and reporting a closed set of states in which an
+  unknown is never read as a stop.  It records the evidence it stands on
+  (#7, #8, #14, #16, #17) and what that evidence does NOT establish, the
+  host matrix, the rejected alternatives, the consumer-by-consumer GO/NO-GO
+  and the conditions that are still missing.  `docs/adr/0001-invocation-
+  boundary.md` is the decision of #15: the threat model of the unprivileged
+  and potentially malicious caller, the four candidates, the three that are
+  rejected (transient systemd units with polkit, sudoers, a setuid
+  launcher), and the channel that is chosen - a fixed root-owned unit with a
+  UNIX domain socket, the peer's uid from `SO_PEERCRED` as the identity, a
+  closed set of request fields, a root-owned policy file for everything
+  else, in-memory state and no restart policy - and the connection and the
+  invocation are two lifecycles, so a disconnect does not destroy the
+  record that resolves an ambiguous submit.  Neither ADR is an
+  implementation: there is no daemon, no endpoint, no polkit rule, no
+  sudoers edit and no setuid helper in this repository, and the two
+  consumers are NO-GO in both of them.
+
 ### Changed
 
 - THE CHECKER OF THE CONTRACT MATRIX IS A STATIC INVENTORY, AND NOT A

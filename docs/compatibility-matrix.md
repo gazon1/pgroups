@@ -268,6 +268,9 @@ sudo python3 -m pytest experiments/host_root -v
 
 ## What this feeds into the ADR of #18
 
+The ADR is `docs/adr/0002-workload-supervisor.md`, and the invocation
+boundary it names is `docs/adr/0001-invocation-boundary.md`.
+
 The ADR has to decide these, and this file is the evidence for each of
 them:
 
