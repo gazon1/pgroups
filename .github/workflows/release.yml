@@ -32,6 +32,14 @@ jobs:
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
     steps:
+      - name: restrict manual dispatch to main
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "error: workflow_dispatch is allowed only from main" >&2
+            exit 1
+          fi
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.tag || github.ref }}
@@ -79,7 +87,7 @@ jobs:
             echo "error: expected exactly one sdist" >&2
             exit 1
           fi
-          python3 scripts/check-wheel.py "$wheel" "$version"
+          uv run python scripts/check-wheel.py "$wheel" "$version"
       - name: upload the built artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -158,8 +166,72 @@ assert bounded.returncode is None, bounded.returncode
 print("the built wheel installs and runs on this interpreter")
 PY
 
+  verify-sdist:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Install uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          python-version: "3.12"
+      - name: download the built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist
+      - name: install and exercise the built sdist
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdist="$(find dist -maxdepth 1 -name '*.tar.gz' -print -quit)"
+          if [ -z "$sdist" ]; then
+            echo "error: no sdist in dist" >&2
+            exit 1
+          fi
+          venv="$RUNNER_TEMP/verify-sdist-venv"
+          uv venv "$venv" --python "3.12"
+          VIRTUAL_ENV="$venv" uv pip install --no-deps "$sdist"
+          cd "$RUNNER_TEMP"
+          "$venv/bin/python" - <<'PY'
+import sys
+
+from process_kit import (
+    CommandSpec,
+    OwnedProcessGroup,
+    ProcessPolicy,
+    StreamMode,
+    run,
+    run_command,
+)
+
+result = run(
+    CommandSpec(
+        sys.executable,
+        ("-c", "import sys; sys.stdout.write(sys.argv[1])", "sdist"),
+    ),
+    ProcessPolicy(
+        strategy=OwnedProcessGroup(drain_grace=0.5),
+        timeout=30.0,
+        streams=StreamMode.CAPTURED,
+    ),
+)
+assert result.stdout == b"sdist", result
+assert result.complete, result
+
+convenience = run_command(
+    [sys.executable, "-c", "import sys; sys.stdout.write('convenience')"],
+    strategy=OwnedProcessGroup(drain_grace=0.5),
+    timeout=30.0,
+)
+assert convenience.stdout == b"convenience", convenience
+assert convenience.complete, convenience
+print("the built sdist installs and runs on this interpreter")
+PY
+
   publish:
-    needs: [build, verify]
+    needs: [build, verify, verify-sdist]
     runs-on: ubuntu-latest
     permissions:
       contents: write

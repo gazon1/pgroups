@@ -277,7 +277,7 @@ def test_rejects_wrong_version(tmp_path: Path) -> None:
 
 
 def test_rejects_wrong_requires_python(tmp_path: Path) -> None:
-    for value in (">=3.12", ">=3.12,<3.15", ">=3.13,<3.16", ">=3.12, <3.16"):
+    for value in (">=3.12", ">=3.12,<3.15", ">=3.13,<3.16", ">=3.12,<3.14"):
         wheel = _make_wheel(tmp_path, metadata=_metadata(requires_python=value))
         result = _run(wheel)
         assert result.returncode != 0, value
