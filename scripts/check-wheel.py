@@ -35,8 +35,7 @@ def main() -> None:
     try:
         with zipfile.ZipFile(wheel) as archive:
             metadata_names = [
-                name for name in archive.namelist()
-                if name.endswith(".dist-info/METADATA")
+                name for name in archive.namelist() if name.endswith(".dist-info/METADATA")
             ]
             if len(metadata_names) != 1:
                 fail(f"{wheel} does not contain exactly one METADATA file")
