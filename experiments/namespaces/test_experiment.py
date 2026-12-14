@@ -25,6 +25,7 @@ import sys
 import tempfile
 import threading
 import time
+import typing
 from pathlib import Path
 
 import pytest
@@ -2765,10 +2766,24 @@ class _SpawnProbe:
     the test watches the spawn, it never fakes a process.
     """
 
+    # The role of every descriptor of a spawn: the pair of the pipe and the
+    # side of it.  A test can name a descriptor without knowing its number.
+    _ROLES: typing.ClassVar[dict[str, tuple[int, int]]] = {
+        "up_read": (0, 0),
+        "up_write": (0, 1),
+        "go_read": (1, 0),
+        "go_write": (1, 1),
+    }
+
     def __init__(self) -> None:
         self.pipes: list[tuple[int, int]] = []
         self.pids: list[int] = []
         self.closed: list[int] = []
+        self.parent_closed: list[int] = []
+        self.refuse: set[str] = set()
+        self.refused: list[int] = []
+        self.parent_pid = os.getpid()
+        self._real_close = os.close
 
     def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
         real_pipe = os.pipe
@@ -2787,11 +2802,26 @@ class _SpawnProbe:
 
         def close(fd: int) -> None:
             self.closed.append(fd)
+            if os.getpid() == self.parent_pid:
+                self.parent_closed.append(fd)
+                if self.role_of(fd) in self.refuse:
+                    # The close of the parent fails: the descriptor stays
+                    # ambiguous and the child is not affected.
+                    self.refused.append(fd)
+                    raise OSError(errno.EIO, f"the descriptor {fd} was not closed")
             real_close(fd)
 
         monkeypatch.setattr(os, "pipe", pipe)
         monkeypatch.setattr(os, "fork", fork)
         monkeypatch.setattr(os, "close", close)
+
+    def role_of(self, fd: int) -> str | None:
+        """The name of a descriptor of the spawn, if it is one of ours."""
+
+        for name, (pair, side) in self._ROLES.items():
+            if len(self.pipes) > pair and self.pipes[pair][side] == fd:
+                return name
+        return None
 
     def parent_fds(self) -> list[int]:
         """Every descriptor the parent of the spawn owned."""
@@ -2814,13 +2844,18 @@ class _SpawnProbe:
                 os.kill(pid, 9)
             with contextlib.suppress(OSError):
                 os.waitpid(pid, 0)
+        # A close that failed leaves the descriptor open in the test process.
+        for fd in self.refused:
+            with contextlib.suppress(OSError):
+                self._real_close(fd)
 
 
 def _assert_every_descriptor_of_the_parent_is_closed(probe: _SpawnProbe) -> None:
-    # Every descriptor the parent owned is closed: the handshake pipe of the
-    # parent does not survive the failure of the handshake.
+    # Every descriptor the parent owned is closed by the parent: the
+    # handshake pipe of the parent does not survive the failure of the
+    # handshake.
     for fd in probe.parent_fds():
-        assert fd in probe.closed, (fd, probe.closed)
+        assert fd in probe.parent_closed, (fd, probe.parent_closed)
 
 
 def _assert_the_child_is_gone(probe: _SpawnProbe) -> None:
@@ -2991,5 +3026,163 @@ def test_a_spawn_that_completes_the_handshake_hands_the_pid_to_the_caller(
         assert pid > 0, pid
         answer = layers.reap_status(pid, timeout=10.0)
         assert answer["state"] in ("REAPED", "GONE"), answer
+    finally:
+        probe.leftovers()
+
+
+# --- The closes of the descriptors, and the errors of the closes ------------
+#
+# A close that fails is not a reason of a failure: it must not stop the
+# closing of the other descriptors, it must not skip the cleanup of the
+# child, and it must not replace the reason of the failure.
+
+
+def test_a_descriptor_that_cannot_be_closed_does_not_leave_a_child(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _needs("user")
+    probe = _SpawnProbe()
+    probe.install(monkeypatch)
+    probe.refuse.add("up_write")
+    try:
+        with pytest.raises(OSError) as failure:
+            _spawn_a_child(("user",), tmp_path)
+        # The error of the close is the error of the run.
+        assert failure.value.errno == errno.EIO, failure.value
+        # The child is still OURS: it is stopped and reaped, and it is not
+        # left behind for a caller that never got the pid.
+        _assert_the_child_is_gone(probe)
+        # The other descriptors were closed anyway.
+        _assert_every_descriptor_of_the_parent_is_closed(probe)
+        # The error of the close is the error of the run.
+        assert "was not closed" in str(failure.value), failure.value
+    finally:
+        probe.leftovers()
+
+
+def test_a_close_that_fails_during_the_cleanup_does_not_skip_the_child(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _needs("user")
+    probe = _SpawnProbe()
+    probe.install(monkeypatch)
+    probe.refuse.add("go_write")
+
+    def failing_map(_pid: int, _mode: str) -> str:
+        raise OSError(errno.EACCES, "the uid map was refused")
+
+    monkeypatch.setattr(layers, "_map_user_namespace", failing_map)
+    try:
+        with pytest.raises(OSError) as failure:
+            _spawn_a_child(("user",), tmp_path)
+        # The failure of the handshake is the failure of the run: the close
+        # that did not work is a NOTE of it and never its replacement.
+        assert failure.value.errno == errno.EACCES, failure.value
+        # The failure of the close did not skip the cleanup of the child.
+        _assert_the_child_is_gone(probe)
+        notes = getattr(failure.value, "__notes__", [])
+        assert any("was not closed" in note for note in notes), notes
+    finally:
+        probe.leftovers()
+
+
+def test_several_close_errors_do_not_stop_the_other_closes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _needs("user")
+    probe = _SpawnProbe()
+    probe.install(monkeypatch)
+    probe.refuse.update({"up_write", "up_read"})
+
+    def failing_map(_pid: int, _mode: str) -> str:
+        raise OSError(errno.EACCES, "the uid map was refused")
+
+    monkeypatch.setattr(layers, "_map_user_namespace", failing_map)
+    try:
+        with pytest.raises(OSError) as failure:
+            _spawn_a_child(("user",), tmp_path)
+        assert failure.value.errno == errno.EACCES, failure.value
+        _assert_the_child_is_gone(probe)
+        # Every descriptor of the parent was closed, and the two that failed
+        # did not stop the others.
+        _assert_every_descriptor_of_the_parent_is_closed(probe)
+        notes = getattr(failure.value, "__notes__", [])
+        assert sum("was not closed" in note for note in notes) == 2, notes
+        # A descriptor that failed to close is not closed a second time: its
+        # number may be reused by somebody else already.
+        for fd in probe.refused:
+            assert probe.parent_closed.count(fd) == 1, probe.parent_closed
+    finally:
+        probe.leftovers()
+
+
+def test_the_original_interruption_survives_a_failure_of_a_close(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _needs("user")
+    probe = _SpawnProbe()
+    probe.install(monkeypatch)
+    probe.refuse.add("up_write")
+
+    def interrupting_map(_pid: int, _mode: str) -> str:
+        raise KeyboardInterrupt("the parent was interrupted")
+
+    monkeypatch.setattr(layers, "_map_user_namespace", interrupting_map)
+    try:
+        with pytest.raises(KeyboardInterrupt) as failure:
+            _spawn_a_child(("user",), tmp_path)
+        # The interruption is the reason of the failure, and not the close
+        # that did not work and not the cleanup.
+        assert str(failure.value) == "the parent was interrupted", failure.value
+        _assert_the_child_is_gone(probe)
+        notes = getattr(failure.value, "__notes__", [])
+        assert any("was not closed" in note for note in notes), notes
+    finally:
+        probe.leftovers()
+
+
+def test_a_close_that_fails_in_the_final_cleanup_does_not_replace_the_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _needs("user")
+    probe = _SpawnProbe()
+    probe.install(monkeypatch)
+    probe.refuse.add("up_read")
+    real_select = select.select
+
+    def failing_select(read_fds: object = (), *_args: object, **_kwargs: object) -> object:
+        if any(fd in probe.parent_fds() for fd in (read_fds or ())):  # type: ignore[union-attr]
+            raise OSError(errno.ENODEV, "the handshake could not be watched")
+        return real_select(*read_fds)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(select, "select", failing_select)
+    try:
+        with pytest.raises(OSError) as failure:
+            _spawn_a_child(("user",), tmp_path)
+        # The reason of the failure survives the failure of the close that
+        # happened in the final cleanup.
+        assert failure.value.errno == errno.ENODEV, failure.value
+        _assert_the_child_is_gone(probe)
+        notes = getattr(failure.value, "__notes__", [])
+        assert any("was not closed" in note for note in notes), notes
+    finally:
+        probe.leftovers()
+
+
+def test_a_successful_handshake_does_not_hand_the_pid_over_when_a_close_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _needs("user")
+    probe = _SpawnProbe()
+    probe.install(monkeypatch)
+    probe.refuse.add("up_read")
+    try:
+        with pytest.raises(OSError) as failure:
+            _spawn_a_child(("user",), tmp_path)
+        # The handshake was fine, but a descriptor of the parent was not
+        # closed: the pid does NOT travel to the caller, the child is
+        # cleaned up and the error of the close is reported.
+        assert failure.value.errno == errno.EIO, failure.value
+        _assert_the_child_is_gone(probe)
     finally:
         probe.leftovers()

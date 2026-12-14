@@ -341,20 +341,37 @@ def spawn(profile: Profile, spec: dict, scratch: Path, argv: list[str] | None = 
     # returns the pid.  Every descriptor the parent holds is closed on every
     # way out of this block, and a child that never got the release is
     # stopped and reaped instead of being left behind.
-    open_fds = {up_read, go_write}
+    open_fds = {up_read, up_write, go_read, go_write}
+    close_errors: list[tuple[int, OSError]] = []
+    failure: BaseException | None = None
 
     def close_fd(fd: int) -> None:
-        if fd in open_fds:
-            # A descriptor is closed ONCE: a second close of a closed
-            # descriptor would raise and hide the reason of the failure.
-            open_fds.discard(fd)
+        """Close one descriptor, once, and remember a failure of the close.
+
+        The close of a descriptor is not a reason of a failure: a close that
+        failed leaves an AMBIGUOUS state - the number may be closed already,
+        or it may be open and reused by somebody else - so it is never
+        closed a second time, and the error is kept for the diagnostics
+        instead of travelling as an exception.  A failure of one close never
+        stops the closing of the others.
+        """
+
+        if fd not in open_fds:
+            return
+        open_fds.discard(fd)
+        try:
             os.close(fd)
+        except OSError as exc:
+            close_errors.append((fd, exc))
+
+    def close_notes() -> list[str]:
+        """What went wrong with the closes, as diagnostics."""
+
+        return [f"the descriptor {fd} was not closed: {exc}" for fd, exc in close_errors]
 
     try:
-        os.close(up_write)
-        open_fds.discard(up_write)
-        os.close(go_read)
-        open_fds.discard(go_read)
+        close_fd(up_write)
+        close_fd(go_read)
         if "user" in profile.layers:
             # Bounded handshake: a child that never signals would block this
             # read forever, leaking the child (and its pipes) past every
@@ -385,23 +402,44 @@ def spawn(profile: Profile, spec: dict, scratch: Path, argv: list[str] | None = 
                 raise LayerBroken(f"the profile was not released to the child: {exc}") from exc
         else:
             close_fd(up_read)
-        close_fd(go_write)
     except BaseException as exc:
-        # The child is OURS: the ownership was not handed over.  The
-        # handshake pipe is closed FIRST, so that a child blocked on the
-        # release cannot go on to the workload, and only then the child is
-        # stopped and reaped - bounded, because a blocking waitpid after the
-        # kill would be a wait without a deadline.  A cleanup that did not
-        # finish is a NOTE of the failure and never its replacement.
+        # The child is OURS: the ownership was not handed over.  The reason
+        # of the failure is kept as it is - it is not replaced by a failure of
+        # the cleanup, and the cleanup itself is done in the `finally` below,
+        # where a failure of a close cannot stop it.
+        failure = exc
+    finally:
+        # Every descriptor of the parent is closed on every way out of this
+        # block, and the handshake pipe goes FIRST: a child that is blocked
+        # on the release must not go on to the workload.
         close_fd(go_write)
         close_fd(up_read)
-        note = _cleanup_child(pid, str(exc))
+        close_fd(up_write)
+        close_fd(go_read)
+
+    if failure is not None:
+        # The child is stopped and reaped - bounded, because a blocking
+        # `waitpid` after the kill would be a wait without a deadline.  A
+        # cleanup that did not finish is a NOTE of the failure and never its
+        # replacement: the original exception travels.
+        note = _cleanup_child(pid, str(failure))
         if note:
-            exc.add_note(note)
-        raise
-    finally:
-        for fd in sorted(open_fds):
-            close_fd(fd)
+            failure.add_note(note)
+        for message in close_notes():
+            failure.add_note(message)
+        raise failure
+
+    if close_errors:
+        # A descriptor of the parent was not closed: the ownership of the
+        # child does NOT travel to the caller.  The child is stopped and
+        # reaped, and the error of the close is the error of the run.
+        fd, error = close_errors[0]
+        for message in close_notes()[1:]:
+            error.add_note(message)
+        note = _cleanup_child(pid, f"the descriptor {fd} was not closed: {error}")
+        if note:
+            error.add_note(note)
+        raise error
     return pid
 
 
