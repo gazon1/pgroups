@@ -18,6 +18,7 @@ import contextlib
 import errno
 import json
 import os
+import select
 import socket
 import subprocess
 import sys
@@ -2747,3 +2748,248 @@ def test_a_scenario_that_cannot_read_the_mount_table_is_a_failed_measurement(
     assert code == results.EXIT_FAILED
     record = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert record["state"] == results.FAILED, record
+
+
+# --- The handshake of the spawn, and the ownership of the child ---------------
+#
+# The parent owns the child from the fork until it hands the pid over.  A
+# failure of the handshake - and an interruption of the parent as well - must
+# not leave a child behind and must not leave a descriptor of the parent open.
+
+
+class _SpawnProbe:
+    """The pipes and the child of one spawn, so that a test can see them.
+
+    The pipes are recorded as they are made, the child as it is forked and
+    the descriptors as they are closed.  Everything else is the real kernel:
+    the test watches the spawn, it never fakes a process.
+    """
+
+    def __init__(self) -> None:
+        self.pipes: list[tuple[int, int]] = []
+        self.pids: list[int] = []
+        self.closed: list[int] = []
+
+    def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        real_pipe = os.pipe
+        real_fork = os.fork
+        real_close = os.close
+
+        def pipe() -> tuple[int, int]:
+            pair = real_pipe()
+            self.pipes.append(pair)
+            return pair
+
+        def fork() -> int:
+            pid = real_fork()
+            self.pids.append(pid)
+            return pid
+
+        def close(fd: int) -> None:
+            self.closed.append(fd)
+            real_close(fd)
+
+        monkeypatch.setattr(os, "pipe", pipe)
+        monkeypatch.setattr(os, "fork", fork)
+        monkeypatch.setattr(os, "close", close)
+
+    def parent_fds(self) -> list[int]:
+        """Every descriptor the parent of the spawn owned."""
+
+        return [fd for pair in self.pipes for fd in pair]
+
+    def child_pid(self) -> int:
+        for pid in self.pids:
+            if pid > 0:
+                return pid
+        raise AssertionError("the spawn forked no child")
+
+    def leftovers(self) -> None:
+        """The test reaps what the run left, so that a test leaves no corpse."""
+
+        for pid in self.pids:
+            if pid <= 0:
+                continue
+            with contextlib.suppress(OSError):
+                os.kill(pid, 9)
+            with contextlib.suppress(OSError):
+                os.waitpid(pid, 0)
+
+
+def _assert_every_descriptor_of_the_parent_is_closed(probe: _SpawnProbe) -> None:
+    # Every descriptor the parent owned is closed: the handshake pipe of the
+    # parent does not survive the failure of the handshake.
+    for fd in probe.parent_fds():
+        assert fd in probe.closed, (fd, probe.closed)
+
+
+def _assert_the_child_is_gone(probe: _SpawnProbe) -> None:
+    # The child was stopped and reaped by the cleanup of the spawn: the pid
+    # names no process of this parent any more.
+    with pytest.raises(ChildProcessError):
+        os.waitpid(probe.child_pid(), os.WNOHANG)
+
+
+def _spawn_a_child(layers_of_the_profile: tuple[str, ...], scratch: Path) -> int:
+    return layers.spawn(
+        layers.Profile(layers=layers_of_the_profile),
+        {"setup": {}},
+        scratch,
+        argv=[sys.executable, "-c", "pass"],
+    )
+
+
+def test_an_exception_during_the_handshake_leaves_no_child_and_no_descriptor(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    probe = _SpawnProbe()
+    probe.install(monkeypatch)
+    real_select = select.select
+
+    def failing_select(read_fds: object = (), *_args: object, **_kwargs: object) -> object:
+        if any(fd in probe.parent_fds() for fd in (read_fds or ())):  # type: ignore[union-attr]
+            raise OSError(errno.EIO, "the handshake could not be watched")
+        return real_select(*read_fds)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(select, "select", failing_select)
+    try:
+        with pytest.raises(OSError) as failure:
+            _spawn_a_child(("user",), tmp_path)
+        # The error of the observation is the error of the run.
+        assert failure.value.errno == errno.EIO, failure.value
+        _assert_every_descriptor_of_the_parent_is_closed(probe)
+        _assert_the_child_is_gone(probe)
+    finally:
+        probe.leftovers()
+
+
+def test_a_child_that_never_signals_is_not_left_behind(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    probe = _SpawnProbe()
+    probe.install(monkeypatch)
+    real_select = select.select
+
+    def empty_select(read_fds: object = (), *_args: object, **_kwargs: object) -> object:
+        if any(fd in probe.parent_fds() for fd in (read_fds or ())):  # type: ignore[union-attr]
+            return ([], [], [])
+        return real_select(*read_fds)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(select, "select", empty_select)
+    try:
+        with pytest.raises(layers.LayerBroken) as failure:
+            _spawn_a_child(("user",), tmp_path)
+        assert "never signalled" in str(failure.value), failure.value
+        _assert_every_descriptor_of_the_parent_is_closed(probe)
+        _assert_the_child_is_gone(probe)
+    finally:
+        probe.leftovers()
+
+
+def test_a_mapping_that_fails_leaves_no_child_and_no_descriptor(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _needs("user")
+    probe = _SpawnProbe()
+    probe.install(monkeypatch)
+
+    def failing_map(_pid: int, _mode: str) -> str:
+        raise OSError(errno.EACCES, "the uid map was refused")
+
+    monkeypatch.setattr(layers, "_map_user_namespace", failing_map)
+    try:
+        with pytest.raises(OSError) as failure:
+            _spawn_a_child(("user",), tmp_path)
+        assert failure.value.errno == errno.EACCES, failure.value
+        _assert_every_descriptor_of_the_parent_is_closed(probe)
+        _assert_the_child_is_gone(probe)
+    finally:
+        probe.leftovers()
+
+
+def test_a_release_that_cannot_be_written_leaves_no_child_and_no_descriptor(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _needs("user")
+    probe = _SpawnProbe()
+    probe.install(monkeypatch)
+    real_write = os.write
+
+    def failing_write(fd: int, data: bytes) -> int:
+        if data == b"G":
+            raise OSError(errno.EPIPE, "the child is gone")
+        return real_write(fd, data)
+
+    monkeypatch.setattr(os, "write", failing_write)
+    try:
+        with pytest.raises(layers.LayerBroken) as failure:
+            _spawn_a_child(("user",), tmp_path)
+        assert "was not released to the child" in str(failure.value), failure.value
+        _assert_every_descriptor_of_the_parent_is_closed(probe)
+        _assert_the_child_is_gone(probe)
+    finally:
+        probe.leftovers()
+
+
+def test_a_keyboard_interrupt_during_the_mapping_leaves_no_child(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _needs("user")
+    probe = _SpawnProbe()
+    probe.install(monkeypatch)
+
+    def interrupting_map(_pid: int, _mode: str) -> str:
+        raise KeyboardInterrupt("the parent was interrupted")
+
+    monkeypatch.setattr(layers, "_map_user_namespace", interrupting_map)
+    try:
+        with pytest.raises(KeyboardInterrupt) as failure:
+            _spawn_a_child(("user",), tmp_path)
+        # The interruption is the reason of the failure, and not the cleanup.
+        assert str(failure.value) == "the parent was interrupted", failure.value
+        _assert_every_descriptor_of_the_parent_is_closed(probe)
+        _assert_the_child_is_gone(probe)
+    finally:
+        probe.leftovers()
+
+
+def test_a_cleanup_that_could_not_reap_the_child_does_not_hide_the_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _needs("user")
+    probe = _SpawnProbe()
+    probe.install(monkeypatch)
+
+    def failing_map(_pid: int, _mode: str) -> str:
+        raise OSError(errno.EACCES, "the uid map was refused")
+
+    monkeypatch.setattr(layers, "_map_user_namespace", failing_map)
+    # The cleanup of the child does not finish: the answer is TIMED OUT and
+    # never a successful reap.
+    monkeypatch.setattr(layers, "reap", lambda _pid: "TIMED OUT")
+    try:
+        with pytest.raises(OSError) as failure:
+            _spawn_a_child(("user",), tmp_path)
+        # The original failure is the failure of the run: the cleanup that did
+        # not finish is a NOTE of it and never its replacement.
+        assert failure.value.errno == errno.EACCES, failure.value
+        notes = getattr(failure.value, "__notes__", [])
+        assert any("cleanup could not stop and reap" in note for note in notes), notes
+    finally:
+        probe.leftovers()
+
+
+def test_a_spawn_that_completes_the_handshake_hands_the_pid_to_the_caller(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _needs("user")
+    probe = _SpawnProbe()
+    probe.install(monkeypatch)
+    try:
+        pid = _spawn_a_child(("user",), tmp_path)
+        # The ownership of the child travels to the caller with the pid.
+        assert pid > 0, pid
+        answer = layers.reap_status(pid, timeout=10.0)
+        assert answer["state"] in ("REAPED", "GONE"), answer
+    finally:
+        probe.leftovers()

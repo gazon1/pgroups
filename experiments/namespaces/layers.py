@@ -263,12 +263,25 @@ def write_report(path: str, report: dict) -> None:
             temporary.unlink()
 
 
-def _require_reaped(pid: int, primary: str) -> None:
-    """Fail with cleanup evidence instead of claiming a child was cleaned."""
+def _cleanup_child(pid: int, primary: str) -> str:
+    """Stop and reap the child, bounded, and say what the cleanup did.
 
-    answer = reap(pid)
+    A child that is not reaped is a corpse of this process, and the wait is
+    BOUNDED: a blocking `waitpid` after the kill would be a wait without a
+    deadline on a child a signal may not end.  The answer is a DIAGNOSTIC
+    and never an exception: the cleanup of a failed run must not replace the
+    reason of the failure.
+    """
+
+    try:
+        answer = reap(pid)
+    except BaseException as exc:
+        # The cleanup itself was interrupted.  It is recorded and it does not
+        # travel as an exception: the reason of the failure is the reason.
+        return f"{primary}; the cleanup of child {pid} did not finish: {exc!r}"
     if answer == "TIMED OUT":
-        raise LayerBroken(f"{primary}; cleanup could not stop and reap child {pid}")
+        return f"{primary}; cleanup could not stop and reap child {pid}"
+    return ""
 
 
 def spawn(profile: Profile, spec: dict, scratch: Path, argv: list[str] | None = None) -> int:
@@ -323,54 +336,72 @@ def spawn(profile: Profile, spec: dict, scratch: Path, argv: list[str] | None = 
             os.close(up_write)
             os.close(go_read)
         os.execv(command[0], command)
-    os.close(up_write)
-    os.close(go_read)
-    if "user" in profile.layers:
-        # Bounded handshake: a child that never signals would block this
-        # read forever, leaking the child (and its pipes) past every
-        # caller's timeout budget.
-        import select as _select
+    # The parent's side of the handshake.  From here on the parent OWNS the
+    # child: the ownership travels to the caller only when this function
+    # returns the pid.  Every descriptor the parent holds is closed on every
+    # way out of this block, and a child that never got the release is
+    # stopped and reaped instead of being left behind.
+    open_fds = {up_read, go_write}
 
-        ready, _, _ = _select.select([up_read], [], [], 10.0)
-        if not ready:
-            os.close(up_read)
-            os.close(go_write)
-            message = "the child never signalled its user namespace within 10s"
-            _require_reaped(pid, message)
-            raise LayerBroken(message)
-        signal = os.read(up_read, 1)
-        os.close(up_read)
-        if signal != b"U":
-            os.close(go_write)
-            message = f"the child signalled {signal!r} instead of entering its user namespace"
-            _require_reaped(pid, message)
-            raise LayerBroken(message)
-        try:
-            _map_user_namespace(pid, profile.uid_map)
-        except (LayerUnavailable, LayerBroken, OSError, subprocess.TimeoutExpired) as exc:
-            os.write(2, f"the map was not written: {exc}\n".encode())
-            # The child is blocked on the handshake: the pipe is closed so it
-            # may leave, and it is stopped and REAPED whatever it does - a
-            # child that stays is a corpse of this process and a leaked pipe.
-            # The wait is BOUNDED: a blocking waitpid after the kill would be a
-            # wait without a deadline on a child a signal may not end.
-            os.close(go_write)
-            _require_reaped(pid, f"the user namespace map was not written: {exc}")
-            raise
-        try:
-            os.write(go_write, b"G")
-        except OSError as exc:
-            # The child left between the handshake and the release: there is
-            # nobody to wait for the release, and the child is still OURS - a
-            # child that is not reaped is a corpse of this process.  So it is
-            # reaped (bounded) before the error travels, and the descriptors
-            # are closed whatever happens.
-            os.close(go_write)
-            _require_reaped(pid, f"the profile was not released to the child: {exc}")
-            raise LayerBroken(f"the profile was not released to the child: {exc}") from exc
-    else:
-        os.close(up_read)
-    os.close(go_write)
+    def close_fd(fd: int) -> None:
+        if fd in open_fds:
+            # A descriptor is closed ONCE: a second close of a closed
+            # descriptor would raise and hide the reason of the failure.
+            open_fds.discard(fd)
+            os.close(fd)
+
+    try:
+        os.close(up_write)
+        open_fds.discard(up_write)
+        os.close(go_read)
+        open_fds.discard(go_read)
+        if "user" in profile.layers:
+            # Bounded handshake: a child that never signals would block this
+            # read forever, leaking the child (and its pipes) past every
+            # caller's timeout budget.
+            import select as _select
+
+            ready, _, _ = _select.select([up_read], [], [], 10.0)
+            if not ready:
+                raise LayerBroken("the child never signalled its user namespace within 10s")
+            signal = os.read(up_read, 1)
+            close_fd(up_read)
+            if signal != b"U":
+                raise LayerBroken(
+                    f"the child signalled {signal!r} instead of entering its user namespace"
+                )
+            try:
+                _map_user_namespace(pid, profile.uid_map)
+            except (LayerUnavailable, LayerBroken, OSError, subprocess.TimeoutExpired) as exc:
+                os.write(2, f"the map was not written: {exc}\n".encode())
+                raise
+            try:
+                os.write(go_write, b"G")
+            except OSError as exc:
+                # The child left between the handshake and the release: there
+                # is nobody to wait for the release, and the child is still
+                # OURS - a child that is not reaped is a corpse of this
+                # process.
+                raise LayerBroken(f"the profile was not released to the child: {exc}") from exc
+        else:
+            close_fd(up_read)
+        close_fd(go_write)
+    except BaseException as exc:
+        # The child is OURS: the ownership was not handed over.  The
+        # handshake pipe is closed FIRST, so that a child blocked on the
+        # release cannot go on to the workload, and only then the child is
+        # stopped and reaped - bounded, because a blocking waitpid after the
+        # kill would be a wait without a deadline.  A cleanup that did not
+        # finish is a NOTE of the failure and never its replacement.
+        close_fd(go_write)
+        close_fd(up_read)
+        note = _cleanup_child(pid, str(exc))
+        if note:
+            exc.add_note(note)
+        raise
+    finally:
+        for fd in sorted(open_fds):
+            close_fd(fd)
     return pid
 
 
