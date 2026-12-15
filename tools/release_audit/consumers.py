@@ -327,8 +327,12 @@ def _pin_from_lock(raw: dict[str, object], package: str, root: Path) -> Pin | No
             raise ConsumerError(
                 f"the lock file of {root} holds a wheel of {package} that is not a table"
             )
-        if wheel.get("url") != url:
-            continue
+        wheel_url = wheel.get("url")
+        if wheel_url != url:
+            raise ConsumerError(
+                f"the lock file of {root} holds a wheel of {package} whose url "
+                f"does not match the source url: {wheel_url!r} != {url!r}"
+            )
         digest = wheel.get("hash")
         if not isinstance(digest, str) or not digest.startswith("sha256:"):
             raise ConsumerError(

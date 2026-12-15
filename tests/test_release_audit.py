@@ -1781,8 +1781,7 @@ def test_a_lock_file_whose_source_url_is_not_the_url_of_its_wheel_is_reported(
     tmp_path: Path,
 ) -> None:
     """The source of a block and the wheels of that block are one
-    artifact: a source that is not the url of any of the wheels is a
-    broken block."""
+    artifact: a wheel entry that names another url is contradictory."""
     checkout = _consumer_with_lock(tmp_path)
     (checkout / "uv.lock").write_text(
         chr(10).join(
@@ -1799,7 +1798,7 @@ def test_a_lock_file_whose_source_url_is_not_the_url_of_its_wheel_is_reported(
         ),
         encoding="utf-8",
     )
-    with pytest.raises(consumers.ConsumerError, match="not the url of any of its wheels"):
+    with pytest.raises(consumers.ConsumerError, match="does not match the source url"):
         consumers.derive_pin(checkout, "process-kit")
 
 
@@ -1845,6 +1844,30 @@ def test_a_lock_file_with_two_digests_for_one_url_is_reported(tmp_path: Path) ->
         encoding="utf-8",
     )
     with pytest.raises(consumers.ConsumerError, match="different digests"):
+        consumers.derive_pin(checkout, "process-kit")
+
+
+def test_a_lock_file_with_a_contradictory_wheel_url_is_reported(tmp_path: Path) -> None:
+    """A wheel entry that points at another URL makes the snapshot contradictory."""
+    checkout = _consumer_with_lock(tmp_path)
+    other_url = "https://another.example.com/process_kit-0.4.0-py3-none-any.whl"
+    (checkout / "uv.lock").write_text(
+        chr(10).join(
+            [
+                "[[package]]",
+                'name = "process-kit"',
+                'version = "0.4.0"',
+                f'source = {{ url = "{OLD_URL}" }}',
+                "wheels = [",
+                f'    {{ url = "{OLD_URL}", hash = "sha256:{OLD_DIGEST}" }},',
+                f'    {{ url = "{other_url}", hash = "sha256:{"a" * 64}" }},',
+                "]",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(consumers.ConsumerError, match="does not match the source url"):
         consumers.derive_pin(checkout, "process-kit")
 
 
