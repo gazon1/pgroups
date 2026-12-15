@@ -1073,6 +1073,27 @@ def test_a_damaged_member_of_the_code_is_an_artifact_error(tmp_path: Path) -> No
         artifact.code(path.read_bytes(), str(path))
 
 
+def test_a_truncated_member_is_a_controlled_artifact_error(tmp_path: Path, monkeypatch) -> None:
+    """A member whose compressed data is cut short is a damaged artifact."""
+    wheel = _wheel(tmp_path)
+    data = wheel.read_bytes()
+
+    real = zipfile.ZipFile
+
+    class TruncatedZip(real):
+        def read(self, name: str | zipfile.ZipInfo, pwd: bytes | None = None) -> bytes:
+            member = name.filename if isinstance(name, zipfile.ZipInfo) else name
+            if member.endswith(".dist-info/METADATA"):
+                raise EOFError("unexpected end of data")
+            return super().read(name, pwd)
+
+    monkeypatch.setattr(zipfile, "ZipFile", TruncatedZip)
+    with pytest.raises(artifact.ArtifactError, match="truncated"):
+        artifact.describe(wheel)
+    with pytest.raises(artifact.ArtifactError, match="truncated"):
+        artifact.code(data, str(wheel))
+
+
 @pytest.mark.parametrize(
     "damage",
     ["zip", "compression", "encryption", "data", "metadata"],

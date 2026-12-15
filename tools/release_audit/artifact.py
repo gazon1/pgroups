@@ -59,6 +59,8 @@ def _archive(data: bytes, label: str) -> Generator[zipfile.ZipFile, None, None]:
         raise ArtifactError(f"{label} holds a member that cannot be read: {error}") from error
     except zlib.error as error:
         raise ArtifactError(f"{label} holds a member whose data is damaged: {error}") from error
+    except EOFError as error:
+        raise ArtifactError(f"{label} holds a member whose data is truncated: {error}") from error
     except (KeyError, OSError) as error:
         raise ArtifactError(f"{label} holds a member that cannot be read: {error}") from error
 
