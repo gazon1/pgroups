@@ -106,7 +106,15 @@ def requirement(manifest: Manifest, version: str, url: str, digest: str) -> str:
     return f"{manifest.package} @ {url}#sha256={digest}"
 
 
-def _literals(text: str) -> list[tuple[int, int, str]]:
+def _skip_literal(text: str, index: int) -> int:
+    """The index after the string literal that starts at *index*."""
+    quote = text[index : index + 3]
+    if quote not in ('"""', "'''"):
+        quote = text[index]
+    return _end_of_literal(text, index + len(quote), quote)
+
+
+def _literals(text: str, start: int = 0, end: int | None = None) -> list[tuple[int, int, str]]:
     """Every string literal of that TOML text, and where it stands.
 
     THE COMMENT IS NOT A STRING: a dependency that is named in a
@@ -114,21 +122,21 @@ def _literals(text: str) -> list[tuple[int, int, str]]:
     words of a person.
     """
     found: list[tuple[int, int, str]] = []
-    index = 0
-    length = len(text)
-    while index < length:
+    index = start
+    limit = len(text) if end is None else end
+    while index < limit:
         char = text[index]
         if char == "#":
             newline = text.find("\n", index)
-            index = length if newline < 0 else newline
+            index = limit if newline < 0 or newline >= limit else newline
             continue
         if char in "\"'":
             quote = text[index : index + 3]
             if quote not in ('"""', "'''"):
                 quote = char
-            end = _end_of_literal(text, index + len(quote), quote)
-            found.append((index, end, quote))
-            index = end
+            literal_end = _end_of_literal(text, index + len(quote), quote)
+            found.append((index, literal_end, quote))
+            index = literal_end
             continue
         index += 1
     return found
@@ -159,6 +167,427 @@ def _value_of(literal: str) -> str | None:
     return value if isinstance(value, str) else None
 
 
+def _table_name(line: str) -> str | None:
+    """The name of a TOML table header, and nothing when the line is not one."""
+    stripped = line.strip()
+    if not stripped.startswith("["):
+        return None
+    # Array-of-table headers ([[name]]) are not declaration tables, but they do
+    # change the current table context and must not inherit the previous one.
+    if stripped.startswith("[["):
+        index = 2
+        while index < len(stripped):
+            char = stripped[index]
+            if char in "\"'":
+                quote = stripped[index : index + 3]
+                if quote not in ('"""', "'''"):
+                    quote = char
+                index = _end_of_literal(stripped, index + len(quote), quote)
+                continue
+            if stripped.startswith("]]", index):
+                return stripped[2:index].strip()
+            index += 1
+        return None
+    # The header ends at the matching ']' on the same line, outside comments.
+    index = 1
+    while index < len(stripped):
+        char = stripped[index]
+        if char in "\"'":
+            quote = stripped[index : index + 3]
+            if quote not in ('"""', "'''"):
+                quote = char
+            index = _end_of_literal(stripped, index + len(quote), quote)
+            continue
+        if char == "]":
+            return stripped[1:index].strip()
+        index += 1
+    return None
+
+
+def _bare_name(name: str) -> str:
+    """The name of a key without its quotes."""
+    name = name.strip()
+    if len(name) >= 2 and name[0] == name[-1] and name[0] in "\"'":
+        return name[1:-1]
+    return name
+
+
+def _segments(name: str) -> list[str]:
+    """The bare segments of a dotted TOML key."""
+    out: list[str] = []
+    index = 0
+    length = len(name)
+    current: list[str] = []
+    while index < length:
+        char = name[index]
+        if char in "\"'":
+            quote = name[index : index + 3]
+            triple_double = chr(34) * 3
+            triple_single = chr(39) * 3
+            if quote not in (triple_double, triple_single):
+                quote = char
+            end = _end_of_literal(name, index + len(quote), quote)
+            value = _value_of(name[index:end])
+            current.append(
+                value if value is not None else name[index + len(quote) : end - len(quote)]
+            )
+            index = end
+            continue
+        if char == ".":
+            out.append("".join(current).strip())
+            current = []
+            index += 1
+            continue
+        current.append(char)
+        index += 1
+    out.append("".join(current).strip())
+    return out
+
+
+def _normalized_name(name: str) -> str:
+    """A dotted key normalized for declaration-place matching."""
+    return ".".join(_segments(name))
+
+
+def _is_declaration_key(table: str | None, key: str) -> bool:
+    """Whether that key in that table holds dependency declarations.
+
+    THE DECLARATION PLACES ARE THE PLACES THE CHECKER READS: the
+    dependencies of the project, the optional dependencies of the
+    project and the dependency groups. A string that names the package
+    in any other place is not a declaration of a dependency.
+    """
+    name = _normalized_name(key)
+    if table == "project":
+        return name == "dependencies" or name.startswith("optional-dependencies.")
+    if table == "project.optional-dependencies":
+        return True
+    if table == "dependency-groups":
+        return True
+    # Dotted key forms at the top level or inside the matching table.
+    if table is None:
+        if name == "project.dependencies":
+            return True
+        if name.startswith("project.optional-dependencies."):
+            return True
+        if name.startswith("dependency-groups."):
+            return name.count(".") == 1
+    return False
+
+
+def _is_declaration_container(table: str | None, key: str) -> bool:
+    """Whether that key holds a container of dependency declaration arrays.
+
+    Optional dependencies and dependency groups may be written as an
+    inline table (`dependency-groups = {dev = [...]}`); the arrays inside
+    such a container are declaration areas too.
+    """
+    name = _normalized_name(key)
+    if table == "project":
+        return name == "optional-dependencies"
+    if table is None:
+        return name in {"project.optional-dependencies", "dependency-groups"}
+    return False
+
+
+def _array_span(text: str, start: int) -> int | None:
+    """The end of the TOML array that starts at *start*, and nothing when it is not an array."""
+    return _bracketed_span(text, start, "[")
+
+
+def _bracketed_span(text: str, start: int, opener: str) -> int | None:
+    """The end of the bracketed TOML value that starts at *start* with *opener*."""
+    closer = "]" if opener == "[" else "}"
+    index = start
+    length = len(text)
+    while index < length and text[index] in " \t\r\n":
+        index += 1
+    if index >= length or text[index] != opener:
+        return None
+    depth = 0
+    while index < length:
+        char = text[index]
+        if char == "#":
+            newline = text.find("\n", index)
+            index = length if newline < 0 else newline
+            continue
+        if char in "\"'":
+            index = _skip_literal(text, index)
+            continue
+        if char == opener:
+            depth += 1
+        elif char == closer:
+            depth -= 1
+            if depth == 0:
+                return index + 1
+        index += 1
+    return None
+
+
+def _container_array_spans(text: str, start: int, end: int) -> list[tuple[int, int]]:
+    """Declaration arrays inside an inline dependency container.
+
+    This covers `dependency-groups = {dev = ["pkg"]}` and the equivalent
+    inline form of optional dependencies. Only array values are returned;
+    other values (like include-group strings) are not declaration arrays.
+    """
+    spans: list[tuple[int, int]] = []
+    index = start
+    # Move to the opening '{'.
+    while index < end and text[index] in " \t\r\n":
+        index += 1
+    if index >= end or text[index] != "{":
+        return spans
+    index += 1
+    while index < end:
+        char = text[index]
+        if char in " \t\r\n,":
+            index += 1
+            continue
+        if char == "#":
+            newline = text.find("\n", index)
+            index = end if newline < 0 else newline + 1
+            continue
+        if char == "}":
+            return spans
+        # Parse a key.
+        if char in "\"'":
+            index = _skip_literal(text, index)
+        else:
+            while index < end and text[index] not in " \t\r\n=":
+                index += 1
+        # Skip to '='.
+        while index < end and text[index] in " \t\r\n":
+            index += 1
+        if index >= end or text[index] != "=":
+            index += 1
+            continue
+        index += 1
+        while index < end and text[index] in " \t\r\n":
+            index += 1
+        if index < end and text[index] == "[":
+            span_end = _array_span(text, index)
+            if span_end is not None:
+                spans.append((index, span_end))
+                index = span_end
+                continue
+        # Skip a non-array value.
+        if index < end and text[index] in "\"'":
+            index = _skip_literal(text, index)
+            continue
+        if index < end and text[index] == "{":
+            inner = _bracketed_span(text, index, "{")
+            index = end if inner is None else inner
+            continue
+        while index < end and text[index] not in ",}#\n":
+            index += 1
+    return spans
+
+
+def _inline_table_declaration_spans(
+    text: str, start: int, end: int, table: str
+) -> list[tuple[int, int]]:
+    """Declaration arrays inside an inline project table.
+
+    This covers `project = { dependencies = ["pkg"] }` and optional
+    dependencies nested inside the same inline table.
+    """
+    spans: list[tuple[int, int]] = []
+    index = start
+    while index < end and text[index] in " \t\r\n":
+        index += 1
+    if index >= end or text[index] != "{":
+        return spans
+    index += 1
+    while index < end:
+        char = text[index]
+        if char in " \t\r\n,":
+            index += 1
+            continue
+        if char == "#":
+            newline = text.find("\n", index)
+            index = end if newline < 0 else newline + 1
+            continue
+        if char == "}":
+            return spans
+        key_start = index
+        if char in "\"'":
+            index = _skip_literal(text, index)
+        else:
+            while index < end and text[index] not in " \t\r\n=":
+                index += 1
+        key = text[key_start:index].strip()
+        while index < end and text[index] in " \t\r\n":
+            index += 1
+        if index >= end or text[index] != "=":
+            index += 1
+            continue
+        index += 1
+        while index < end and text[index] in " \t\r\n":
+            index += 1
+        if _is_declaration_key(table, key):
+            span_end = _array_span(text, index)
+            if span_end is not None:
+                spans.append((index, span_end))
+                index = span_end
+                continue
+        if _bare_name(key) == "optional-dependencies":
+            container_end = _bracketed_span(text, index, "{")
+            if container_end is not None:
+                spans.extend(_container_array_spans(text, index, container_end))
+                index = container_end
+                continue
+        # Skip non-declaration value.
+        if index < end and text[index] in "\"'":
+            index = _skip_literal(text, index)
+            continue
+        if index < end and text[index] == "[":
+            inner = _array_span(text, index)
+            index = end if inner is None else inner
+            continue
+        if index < end and text[index] == "{":
+            inner = _bracketed_span(text, index, "{")
+            index = end if inner is None else inner
+            continue
+        while index < end and text[index] not in ",}#\n":
+            index += 1
+    return spans
+
+
+def _declaration_spans(text: str) -> list[tuple[int, int]]:
+    """The spans of every dependency-declaration array in that TOML text.
+
+    Only the arrays that `consumers._requirements()` reads are returned:
+    `project.dependencies`, every list under `project.optional-dependencies`
+    and every list under `dependency-groups`. The rest of the file is not a
+    declaration area and is never rewritten.
+    """
+    spans: list[tuple[int, int]] = []
+    table: str | None = None
+    index = 0
+    length = len(text)
+    while index < length:
+        # Start of a line: recognize table headers.
+        line_start = index
+        line_end = text.find("\n", index)
+        if line_end < 0:
+            line_end = length
+        line = text[line_start:line_end]
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            index = line_end + 1
+            continue
+        name = _table_name(line)
+        if name is not None:
+            table = name
+            index = line_end + 1
+            continue
+
+        # Key assignment: `key = value` (possibly dotted / quoted key).
+        # Find '=' outside strings.
+        equals = None
+        cursor = index
+        while cursor < line_end:
+            char = text[cursor]
+            if char == "#":
+                break
+            if char in "\"'":
+                cursor = _skip_literal(text, cursor)
+                continue
+            if char == "=":
+                equals = cursor
+                break
+            cursor += 1
+        if equals is None:
+            # Not an assignment on this line (could be a continuation) - skip line.
+            index = line_end + 1
+            continue
+
+        key = text[index:equals].strip()
+        if _is_declaration_key(table, key):
+            span_end = _array_span(text, equals + 1)
+            if span_end is not None:
+                spans.append((equals + 1, span_end))
+                next_newline = text.find("\n", span_end)
+                index = length if next_newline < 0 else next_newline + 1
+                continue
+        if _is_declaration_container(table, key):
+            container_end = _bracketed_span(text, equals + 1, "{")
+            if container_end is not None:
+                spans.extend(_container_array_spans(text, equals + 1, container_end))
+                next_newline = text.find("\n", container_end)
+                index = length if next_newline < 0 else next_newline + 1
+                continue
+        # Inline `project = { ... }` table: scan inside for dependency keys.
+        if table is None and _bare_name(key) == "project":
+            inline_end = _bracketed_span(text, equals + 1, "{")
+            if inline_end is not None:
+                spans.extend(
+                    _inline_table_declaration_spans(text, equals + 1, inline_end, "project")
+                )
+                next_newline = text.find("\n", inline_end)
+                index = length if next_newline < 0 else next_newline + 1
+                continue
+
+        # Not a declaration array: advance past the value, respecting strings.
+        cursor = equals + 1
+        while cursor < length:
+            char = text[cursor]
+            if char == "#":
+                newline = text.find("\n", cursor)
+                cursor = length if newline < 0 else newline
+                continue
+            if char in "\"'":
+                cursor = _skip_literal(text, cursor)
+                continue
+            if char == "\n":
+                # End of a simple value line; arrays/inline tables may span lines,
+                # but we only need to skip them enough to not misread a header.
+                # For non-declaration arrays/inline tables, walk brackets.
+                break
+            if char in "[{":
+                # Skip a non-declaration bracketed value so its contents are not
+                # mistaken for table headers or assignments.
+                cursor = _skip_bracketed(text, cursor)
+                # Move to end of line containing the closing bracket.
+                next_newline = text.find("\n", cursor)
+                cursor = length if next_newline < 0 else next_newline
+                break
+            cursor += 1
+        index = cursor + 1 if cursor < length else length
+    return spans
+
+
+def _skip_bracketed(text: str, start: int) -> int:
+    """The index after the bracketed TOML value that starts at *start*."""
+    length = len(text)
+    stack: list[str] = []
+    index = start
+    while index < length:
+        char = text[index]
+        if char == "#":
+            newline = text.find("\n", index)
+            index = length if newline < 0 else newline
+            continue
+        if char in "\"'":
+            index = _skip_literal(text, index)
+            continue
+        if char in "[{":
+            stack.append("]" if char == "[" else "}")
+            index += 1
+            continue
+        if char in "]}":
+            if not stack:
+                return index + 1
+            stack.pop()
+            index += 1
+            if not stack:
+                return index
+            continue
+        index += 1
+    return length
+
+
 def _rewritten(text: str, requirement_text: str, package: str) -> str | None:
     """The pyproject with every pin of that package replaced by that
     requirement, or nothing when the pyproject holds no pin of it.
@@ -167,21 +596,30 @@ def _rewritten(text: str, requirement_text: str, package: str) -> str | None:
     single quotes is written in single quotes after the rewrite, and
     the rest of the file - the comments, the other dependencies, the
     shape of the file - is not touched at all.
+
+    ONLY A DECLARATION IS REWRITTEN: the string values of the dependency
+    declarations that the checker reads are the only strings that move.
+    A string that names the package anywhere else - a tool setting, a
+    description, a script - is not a declaration and is not touched.
     """
+    spans = _declaration_spans(text)
+    if not spans:
+        return None
     pieces: list[str] = []
     last = 0
     replaced = 0
-    for start, end, quote in _literals(text):
-        value = _value_of(text[start:end])
-        if value is None:
-            continue
-        match = REQUIREMENT.match(value.strip())
-        if match is None or identity(match.group("package")) != identity(package):
-            continue
-        pieces.append(text[last:start])
-        pieces.append(f"{quote}{requirement_text}{quote}")
-        last = end
-        replaced += 1
+    for span_start, span_end in spans:
+        for start, end, quote in _literals(text, span_start, span_end):
+            value = _value_of(text[start:end])
+            if value is None:
+                continue
+            match = REQUIREMENT.match(value.strip())
+            if match is None or identity(match.group("package")) != identity(package):
+                continue
+            pieces.append(text[last:start])
+            pieces.append(f"{quote}{requirement_text}{quote}")
+            last = end
+            replaced += 1
     if not replaced:
         return None
     pieces.append(text[last:])

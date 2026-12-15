@@ -2398,6 +2398,72 @@ def test_the_rest_of_the_pyproject_is_not_touched(tmp_path: Path) -> None:
     assert '"click>=8",  # the click of the project' in text
 
 
+def test_a_proposal_moves_only_dependency_declarations(tmp_path: Path) -> None:
+    """A string that names the package is not a dependency declaration.
+
+    The proposal rewrites the pins of the package in the dependency
+    declarations, and it leaves every other place where the same text
+    happens to stand: a tool setting, a comment and a dependency of
+    another package.
+    """
+    body = chr(10).join(
+        [
+            "# " + OLD_PIN,
+            "[project]",
+            'name = "consumer"',
+            "dependencies = [",
+            '    "click>=8",',
+            f'    "{OLD_PIN}",',
+            "]",
+            "",
+            "[dependency-groups]",
+            "dev = [",
+            f"    '{OLD_PIN}',",
+            "]",
+            "",
+            "[tool.example]",
+            f'description = "{OLD_PIN}"',
+            'command = "echo process-kit"',
+            "",
+        ]
+    )
+    checkout, patch = _proposal_of(tmp_path, body)
+    applied = _applied(tmp_path, checkout, patch)
+    text = (applied / "pyproject.toml").read_text(encoding="utf-8")
+    stated = tomllib.loads(text)
+
+    # All real dependency declarations of the package are updated.
+    assert stated["project"]["dependencies"][0] == "click>=8"
+    assert "process_kit-0.4.0-py3-none-any.whl" in stated["project"]["dependencies"][1]
+    assert "process_kit-0.4.0-py3-none-any.whl" in stated["dependency-groups"]["dev"][0]
+
+    # The tool setting, the comment and the other dependency are untouched.
+    assert stated["tool"]["example"]["description"] == OLD_PIN
+    assert stated["tool"]["example"]["command"] == "echo process-kit"
+    assert "# " + OLD_PIN in text
+
+    # The pin the audit reads is the proposed one.
+    pin = consumers.derive_pin(applied, "process-kit")
+    assert pin is not None
+    assert pin.version == "0.4.0"
+
+    # Only the two dependency declarations moved.
+    assert patch.count("process_kit-0.4.0-py3-none-any.whl") == 2
+    assert patch.count("process_kit-0.3.0-py3-none-any.whl") == 2
+    assert 'description = "' + OLD_PIN + '"' not in patch
+    assert "# " + OLD_PIN not in patch
+
+    # Repeating the proposal on the already-updated checkout changes nothing.
+    repeat = tmp_path / "repeat"
+    repeat.mkdir()
+    published_again = _published(repeat)
+    manifest_again = load_text(
+        _release_manifest(repeat, "0.4.0", artifact.describe(published_again).sha256)
+    )
+    repeated = propose.propose(manifest_again, "chatgpt-use", _wheel(repeat), applied)
+    assert repeated == ""
+
+
 def test_the_written_pyproject_states_the_proposed_pin(tmp_path: Path) -> None:
     """The file that the patch carries states the pin that is proposed."""
     body = chr(10).join(
