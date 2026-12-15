@@ -17,6 +17,11 @@
 # THE NAME OF THE CONSUMER IS NOT LISTED HERE: the manifest holds the names,
 # and the name that is asked for is checked against the manifest. A second
 # list of the consumers is a second source of truth that drifts.
+#
+# THE CANDIDATE IS CHECKED BEFORE IT IS PROPOSED: the parity suite of the
+# consumer is run against the exact candidate wheel, at the immutable commit
+# the manifest names. A candidate that did not pass that check is not a
+# candidate that may be proposed.
 name: release-update
 
 on:
@@ -37,8 +42,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install uv
         uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
-      - name: The candidate wheel
-        run: uv build --wheel --out-dir dist
+        with:
+          # The consumers run 3.12, and the lock of a consumer is resolved
+          # for the version its own metadata asks for.
+          python-version: "3.12"
       - name: The consumer is one the manifest holds
         env:
           # The name comes from the dispatch of the workflow, and it is
@@ -54,6 +61,13 @@ jobs:
         run: |
           echo "repository=$(PYTHONPATH=tools python3 -m release_audit pin --consumer "$CONSUMER" --field repository)" >> "$GITHUB_OUTPUT"
           echo "commit=$(PYTHONPATH=tools python3 -m release_audit pin --consumer "$CONSUMER" --field commit)" >> "$GITHUB_OUTPUT"
+      - name: The candidate wheel
+        id: candidate
+        run: |
+          uv build --wheel --out-dir dist
+          set -- dist/*.whl
+          test "$#" -eq 1
+          printf 'wheel=%s\n' "$PWD/$1" >> "$GITHUB_OUTPUT"
       - name: Checkout the consumer at that commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -61,11 +75,27 @@ jobs:
           ref: ${{ steps.pin.outputs.commit }}
           path: consumer
           persist-credentials: false
+      - name: The environment of the consumer, with the candidate wheel in it
+        env:
+          CANDIDATE_WHEEL: ${{ steps.candidate.outputs.wheel }}
+        run: |
+          cd consumer
+          uv sync --frozen
+          uv pip install --python .venv/bin/python --reinstall "$CANDIDATE_WHEEL"
+      - name: The parity suite against the exact candidate wheel
+        env:
+          CONSUMER: ${{ inputs.consumer }}
+          CANDIDATE_WHEEL: ${{ steps.candidate.outputs.wheel }}
+        run: |
+          export PATH="$GITHUB_WORKSPACE/consumer/.venv/bin:$PATH"
+          PYTHONPATH="$GITHUB_WORKSPACE/tools" python3 -m release_audit check --artifact "$CANDIDATE_WHEEL" --consumer "$CONSUMER=$GITHUB_WORKSPACE/consumer" --suite "${CONSUMER}-parity" --run-suites
       - name: The proposal
         env:
           CONSUMER: ${{ inputs.consumer }}
+          CANDIDATE_WHEEL: ${{ steps.candidate.outputs.wheel }}
         run: |
-          PYTHONPATH=tools python3 -m release_audit propose-updates --consumer "$CONSUMER" --wheel dist/*.whl --checkout consumer | tee proposal.patch
+          set -o pipefail
+          PYTHONPATH=tools python3 -m release_audit propose-updates --consumer "$CONSUMER" --wheel "$CANDIDATE_WHEEL" --checkout consumer | tee proposal.patch
       - name: The proposal applies to the consumer, and changes nothing
         run: |
           git -C consumer apply --check ../proposal.patch

@@ -1878,6 +1878,105 @@ def test_the_plain_check_without_the_checkouts_of_the_consumers_is_green(capsys)
     assert code == 0, said
 
 
+def test_the_release_update_gate_fails_when_the_parity_suite_fails(tmp_path: Path, capsys) -> None:
+    """The workflow-shaped parity gate is fail-closed on a red suite.
+
+    The release-update workflow runs the consumer parity suite against the
+    exact candidate wheel before proposing a pin update. A failing suite
+    must fail that command, so the workflow cannot continue to proposal.
+    """
+    checkout = tmp_path / "consumer"
+    (checkout / "tests").mkdir(parents=True)
+    (checkout / "tests" / "test_process_kit.py").write_text(
+        chr(10).join(["def test_it_fails():", "    assert False", ""]), encoding="utf-8"
+    )
+    manifest_text = _manifest_text().replace(
+        chr(10).join(
+            [
+                "paths = [",
+                '    "tests/python/test_process_kit.py",',
+                '    "tests/python/test_process_lifecycle.py",',
+                '    "tests/python/test_process_output.py",',
+                "]",
+            ]
+        ),
+        'paths = ["tests/test_process_kit.py"]',
+    )
+    with tempfile.TemporaryDirectory() as directory:
+        manifest = Path(directory) / "compatibility.toml"
+        manifest.write_text(manifest_text, encoding="utf-8")
+        code = main(
+            [
+                "--manifest",
+                str(manifest),
+                "check",
+                "--artifact",
+                str(_wheel(tmp_path)),
+                "--consumer",
+                f"chatgpt-use={checkout}",
+                "--suite",
+                "chatgpt-use-parity",
+                "--run-suites",
+            ]
+        )
+    said = capsys.readouterr().out
+    assert code == 1
+    assert _line_of(said, "chatgpt-use-parity").startswith("FAIL")
+
+
+def test_the_release_update_gate_fails_when_the_parity_suite_is_unavailable(
+    tmp_path: Path, capsys
+) -> None:
+    """The workflow-shaped parity gate is fail-closed when the suite is missing."""
+    checkout = tmp_path / "consumer"
+    checkout.mkdir()
+    code = main(
+        [
+            "--manifest",
+            str(MANIFEST),
+            "check",
+            "--artifact",
+            str(_wheel(tmp_path)),
+            "--consumer",
+            f"chatgpt-use={checkout}",
+            "--suite",
+            "chatgpt-use-parity",
+            "--run-suites",
+        ]
+    )
+    said = capsys.readouterr().out
+    assert code == 1
+    assert _line_of(said, "chatgpt-use-parity").startswith("UNAVAILABLE")
+
+
+def test_the_release_update_gate_fails_when_the_parity_suite_did_not_run(
+    tmp_path: Path, capsys
+) -> None:
+    """The workflow-shaped parity gate is fail-closed when the suite was not run."""
+    checkout = _consumer_of_the_snapshot(tmp_path)
+    (checkout / "tests").mkdir()
+    (checkout / "tests" / "test_process_kit.py").write_text(
+        chr(10).join(["def test_it_passes():", "    assert True", ""]), encoding="utf-8"
+    )
+    manifest = _manifest_with(tmp_path)
+    code = main(
+        [
+            "--manifest",
+            str(manifest),
+            "check",
+            "--artifact",
+            str(_wheel(tmp_path)),
+            "--consumer",
+            f"chatgpt-use={checkout}",
+            "--suite",
+            "chatgpt-use-parity",
+        ]
+    )
+    said = capsys.readouterr().out
+    assert code == 1
+    assert _line_of(said, "chatgpt-use-parity").startswith("SKIPPED")
+
+
 # THE ARTIFACT: the package of the wheel, its version and its digest. A
 # wheel of another package is not an artifact of this package, and a
 # damaged wheel is a failure and not a traceback.

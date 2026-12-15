@@ -248,3 +248,76 @@ def test_the_freshness_says_what_it_found() -> None:
     jobs = _jobs(COMPATIBILITY.read_text(encoding="utf-8"))
     said = chr(10).join(_scripts(jobs["freshness"]))
     assert "check --freshness" in said
+
+
+def test_the_release_update_checks_the_parity_suite_before_proposing() -> None:
+    """A pin update is proposed only after the candidate passed the
+    parity suite of the consumer it is proposed for.
+
+    The proposal is a patch, and a patch for a candidate that was not
+    checked is a guess: the suite of the consumer is run against the
+    exact candidate wheel before the proposal is made.
+    """
+    text = RELEASE_UPDATE.read_text(encoding="utf-8")
+    assert "release_audit check" in text
+    assert text.index("release_audit check") < text.index("release_audit propose-updates")
+    said = chr(10).join(_scripts(text))
+    assert "--run-suites" in said
+    assert '--suite "${CONSUMER}-parity"' in said
+
+
+def test_the_release_update_checks_the_same_candidate_wheel_it_proposes() -> None:
+    """The wheel that is checked is the wheel that is proposed.
+
+    A parity run against one wheel and a proposal for another wheel is
+    a proof about something else.
+    """
+    scripts = chr(10).join(_scripts(RELEASE_UPDATE.read_text(encoding="utf-8")))
+    assert scripts.count("uv build --wheel") == 1
+    assert "CANDIDATE_WHEEL" in scripts
+    assert '--artifact "$CANDIDATE_WHEEL"' in scripts
+    assert '--wheel "$CANDIDATE_WHEEL"' in scripts
+
+
+def test_the_release_update_installs_the_candidate_before_the_parity_gate() -> None:
+    """The candidate wheel is installed into the consumer environment
+    before the parity suite runs, and the proposal comes after that gate."""
+    text = RELEASE_UPDATE.read_text(encoding="utf-8")
+    install = "uv pip install --python .venv/bin/python --reinstall"
+    check = "release_audit check"
+    proposal = "release_audit propose-updates"
+    assert install in text
+    assert check in text
+    assert proposal in text
+    assert text.index(install) < text.index(check) < text.index(proposal)
+
+
+def test_the_release_update_checks_out_the_consumer_at_the_manifest_commit() -> None:
+    """The proposal is made against the immutable commit the manifest names."""
+    jobs = _jobs(RELEASE_UPDATE.read_text(encoding="utf-8"))
+    said = jobs["proposal"]
+    assert "release_audit pin --consumer" in said
+    assert "--field commit" in said
+    assert "ref: ${{ steps.pin.outputs.commit }}" in said
+
+
+def test_the_release_update_does_not_push_or_open_a_pr() -> None:
+    """The workflow proposes a patch; it does not change any repository."""
+    scripts = chr(10).join(_scripts(RELEASE_UPDATE.read_text(encoding="utf-8")))
+    assert "git push" not in scripts
+    assert "gh pr create" not in scripts
+    assert "gh api" not in scripts
+    assert "gh release" not in scripts
+
+
+def test_the_release_update_keeps_the_apply_and_clean_checkout_guards() -> None:
+    """The patch is still checked for applicability and the checkout stays clean."""
+    scripts = chr(10).join(_scripts(RELEASE_UPDATE.read_text(encoding="utf-8")))
+    assert "git -C consumer apply --check ../proposal.patch" in scripts
+    assert 'test -z "$(git -C consumer status --porcelain)"' in scripts
+
+
+def test_the_release_update_has_no_continue_on_error() -> None:
+    """A failed parity gate must fail the workflow, not be reported away."""
+    text = RELEASE_UPDATE.read_text(encoding="utf-8")
+    assert "continue-on-error" not in text
