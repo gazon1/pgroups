@@ -13,9 +13,11 @@ import contextlib
 import io
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import urllib.error
 import urllib.request
@@ -2073,6 +2075,41 @@ def test_the_release_update_gate_fails_when_the_parity_suite_did_not_run(
     assert _line_of(said, "chatgpt-use-parity").startswith("SKIPPED")
 
 
+def _process_running(pid: int) -> bool:
+    """True when the process exists and is not a zombie."""
+    try:
+        data = Path(f"/proc/{pid}/stat").read_bytes()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+    rparen = data.rfind(b") ")
+    if rparen < 0:
+        return True
+    return data[rparen + 2 : rparen + 3] != b"Z"
+
+
+def _wait_until_gone(pid: int, *, seconds: float) -> bool:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if not _process_running(pid):
+            return True
+        # A small poll interval; the condition above is the synchronization.
+        time.sleep(0.05)
+    return not _process_running(pid)
+
+
+def _kill_leftover(pid: int | None) -> None:
+    if pid is None:
+        return
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, signal.SIGKILL)
+
+
 def test_a_timed_out_suite_stops_its_whole_process_group(tmp_path: Path) -> None:
     """A timeout that leaves a grandchild behind is a leak, not a timeout.
 
@@ -2080,29 +2117,27 @@ def test_a_timed_out_suite_stops_its_whole_process_group(tmp_path: Path) -> None
     past the limit. After the timeout the whole process group must be
     gone: the direct child and the grandchild it started.
     """
-    import os
-    import signal
+    import threading
     import time
 
     from release_audit import cli
 
     pid_file = tmp_path / "grandchild.pid"
+    ready_file = tmp_path / "grandchild.ready"
     script = tmp_path / "hang.py"
     script.write_text(
-        chr(10).join(
+        "\n".join(
             [
                 "import os, subprocess, sys, time",
-                "pid_file = sys.argv[1]",
+                f"pid_file = {str(pid_file)!r}",
+                f"ready_file = {str(ready_file)!r}",
                 "grandchild = (",
-                '    "import os, sys, time\\n"',
-                "    \"open(sys.argv[1], 'w').write(str(os.getpid()))\\n\"",
-                "    \"open(sys.argv[1] + '_ready', 'w').write('1')\\n\"",
-                '    "time.sleep(300)\\n"',
+                "    'import os, sys, time\\n'",
+                "    'open(sys.argv[1], \"w\").write(str(os.getpid()))\\n'",
+                '    \'open(sys.argv[2], "w").write("ready")\\n\'',
+                "    'time.sleep(300)\\n'",
                 ")",
-                "child = subprocess.Popen([sys.executable, '-c', grandchild, pid_file])",
-                "ready = pid_file + '_ready'",
-                "while not os.path.exists(ready):",
-                "    time.sleep(0.02)",
+                "subprocess.Popen([sys.executable, '-c', grandchild, pid_file, ready_file])",
                 "time.sleep(300)",
                 "",
             ]
@@ -2110,75 +2145,111 @@ def test_a_timed_out_suite_stops_its_whole_process_group(tmp_path: Path) -> None
         encoding="utf-8",
     )
 
-    code, output = cli._run((sys.executable, str(script), str(pid_file)), tmp_path, 0.2)
+    grandchild: int | None = None
+    result: dict[str, tuple[int, str]] = {}
 
-    assert code == 124
-    assert "did not finish in 0.2 seconds" in output
+    def run_it() -> None:
+        result["value"] = cli._run((sys.executable, str(script), str(pid_file)), tmp_path, 5.0)
 
-    grandchild = int(pid_file.read_text(encoding="utf-8").strip())
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        try:
-            os.kill(grandchild, 0)
-        except ProcessLookupError:
-            break
-        time.sleep(0.05)
-    else:
-        # Clean up so the test does not leak even on failure.
-        with contextlib.suppress(ProcessLookupError):
-            os.kill(grandchild, signal.SIGKILL)
-        raise AssertionError(f"the grandchild {grandchild} is still running after timeout")
+    try:
+        runner = threading.Thread(target=run_it)
+        runner.start()
+
+        deadline = time.monotonic() + 30
+        while not ready_file.exists() or not pid_file.exists():
+            if not runner.is_alive() and "value" in result:
+                break
+            if time.monotonic() > deadline:
+                break
+            time.sleep(0.05)
+
+        runner.join(timeout=30)
+        assert not runner.is_alive(), "the timed-out run did not return"
+
+        assert ready_file.exists(), "the grandchild did not become ready"
+        assert pid_file.exists(), "the grandchild pid was not recorded"
+        grandchild = int(pid_file.read_text(encoding="utf-8").strip())
+
+        code, output = result["value"]
+        assert code == 124
+        assert "did not finish in 5.0 seconds" in output
+        assert _wait_until_gone(grandchild, seconds=5), (
+            f"the grandchild {grandchild} is still running after timeout"
+        )
+    finally:
+        if grandchild is None and pid_file.exists():
+            with contextlib.suppress(Exception):
+                grandchild = int(pid_file.read_text(encoding="utf-8").strip())
+        _kill_leftover(grandchild)
 
 
 def test_a_timed_out_resolver_stops_its_whole_process_group(tmp_path: Path, monkeypatch) -> None:
     """The lock resolver uses the same bounded run and leaves no orphan."""
-    import os
-    import signal
     import stat
+    import threading
     import time
 
     from release_audit import propose
 
     pid_file = tmp_path / "grandchild.pid"
+    ready_file = tmp_path / "grandchild.ready"
     resolver = tmp_path / "uv"
     resolver.write_text(
         "#!/usr/bin/env python3\n"
         "import os, subprocess, sys, time\n"
         f"pid_file = {str(pid_file)!r}\n"
+        f"ready_file = {str(ready_file)!r}\n"
         "grandchild = (\n"
-        '    "import os, sys, time\\n"\n'
-        "    \"open(sys.argv[1], 'w').write(str(os.getpid()))\\n\"\n"
-        "    \"open(sys.argv[1] + '_ready', 'w').write('1')\\n\"\n"
-        '    "time.sleep(300)\\n"\n'
+        "    'import os, sys, time\\n'"
+        "    'open(sys.argv[1], \"w\").write(str(os.getpid()))\\n'"
+        '    \'open(sys.argv[2], "w").write("ready")\\n\''
+        "    'time.sleep(300)\\n'"
         ")\n"
-        "child = subprocess.Popen([sys.executable, '-c', grandchild, pid_file])\n"
-        "while not os.path.exists(pid_file + '_ready'):\n"
-        "    time.sleep(0.02)\n"
+        "subprocess.Popen([sys.executable, '-c', grandchild, pid_file, ready_file])\n"
         "time.sleep(300)\n",
         encoding="utf-8",
     )
     resolver.chmod(resolver.stat().st_mode | stat.S_IXUSR)
 
     monkeypatch.setattr(propose, "UV", str(resolver))
-    monkeypatch.setattr(propose, "LOCK_TIMEOUT", 0.2)
+    monkeypatch.setattr(propose, "LOCK_TIMEOUT", 5.0)
 
-    code, output = propose._uv(["lock"], tmp_path)
+    grandchild: int | None = None
+    result: dict[str, tuple[int, str]] = {}
 
-    assert code == 124
-    assert "did not finish in 0.2 seconds" in output
+    def run_it() -> None:
+        result["value"] = propose._uv(["lock"], tmp_path)
 
-    grandchild = int(pid_file.read_text(encoding="utf-8").strip())
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        try:
-            os.kill(grandchild, 0)
-        except ProcessLookupError:
-            break
-        time.sleep(0.05)
-    else:
-        with contextlib.suppress(ProcessLookupError):
-            os.kill(grandchild, signal.SIGKILL)
-        raise AssertionError(f"the grandchild {grandchild} is still running after timeout")
+    try:
+        runner = threading.Thread(target=run_it)
+        runner.start()
+
+        deadline = time.monotonic() + 30
+        while not ready_file.exists() or not pid_file.exists():
+            if not runner.is_alive() and "value" in result:
+                break
+            if time.monotonic() > deadline:
+                break
+            time.sleep(0.05)
+
+        runner.join(timeout=30)
+        assert not runner.is_alive(), "the timed-out run did not return"
+
+        assert ready_file.exists(), "the grandchild did not become ready"
+        assert pid_file.exists(), "the grandchild pid was not recorded"
+        grandchild = int(pid_file.read_text(encoding="utf-8").strip())
+
+        code, output = result["value"]
+        assert code == 124
+        assert "did not finish in 5.0 seconds" in output
+        assert _wait_until_gone(grandchild, seconds=5), (
+            f"the grandchild {grandchild} is still running after timeout"
+        )
+    finally:
+        if grandchild is None and pid_file.exists():
+            with contextlib.suppress(Exception):
+                grandchild = int(pid_file.read_text(encoding="utf-8").strip())
+        _kill_leftover(grandchild)
 
 
 def test_a_missing_command_is_reported_not_raised(tmp_path: Path) -> None:
@@ -2315,6 +2386,72 @@ def test_a_large_output_does_not_grow_process_memory(tmp_path: Path) -> None:
     assert len(output.encode("utf-8")) <= 256
     # The command produced ~20 MB of output; the runner must not retain it.
     assert peak < 8 * 1024 * 1024
+
+
+def test_a_successful_command_does_not_leave_its_process_group_running(
+    tmp_path: Path,
+) -> None:
+    """A command that exits 0 must not leave descendants behind.
+
+    The direct child spawns a grandchild in the same process group, closes
+    inherited stdio for that grandchild, and exits successfully. The runner
+    must reap the direct child, stop the leftover group, and still return the
+    direct child's exit code and output.
+    """
+    from release_audit import process
+
+    pid_file = tmp_path / "grandchild.pid"
+    ready_file = tmp_path / "grandchild.ready"
+    script = "\n".join(
+        [
+            "import os, subprocess, sys, time",
+            f"pid_file = {str(pid_file)!r}",
+            f"ready_file = {str(ready_file)!r}",
+            "grandchild = (",
+            "    'import os, sys, time\\n'",
+            "    'open(sys.argv[1], \"w\").write(str(os.getpid()))\\n'",
+            '    \'open(sys.argv[2], "w").write("ready")\\n\'',
+            "    'time.sleep(300)\\n'",
+            ")",
+            "subprocess.Popen(",
+            "    [sys.executable, '-c', grandchild, pid_file, ready_file],",
+            "    stdout=subprocess.DEVNULL,",
+            "    stderr=subprocess.DEVNULL,",
+            ")",
+            "deadline = time.monotonic() + 30",
+            "while not os.path.exists(ready_file):",
+            "    if time.monotonic() > deadline:",
+            "        raise SystemExit('grandchild did not become ready')",
+            "    time.sleep(0.02)",
+            "print('direct-ok')",
+            "sys.stdout.flush()",
+            "os._exit(0)",
+            "",
+        ]
+    )
+
+    grandchild: int | None = None
+    try:
+        code, output = process.run(
+            (sys.executable, "-c", script),
+            cwd=tmp_path,
+            timeout=30.0,
+            limit=4000,
+        )
+
+        assert ready_file.exists(), "the grandchild did not become ready"
+        assert pid_file.exists(), "the grandchild pid was not recorded"
+        grandchild = int(pid_file.read_text(encoding="utf-8").strip())
+        assert code == 0
+        assert "direct-ok" in output
+        assert _wait_until_gone(grandchild, seconds=5), (
+            f"the grandchild {grandchild} is still running after a successful command"
+        )
+    finally:
+        if grandchild is None and pid_file.exists():
+            with contextlib.suppress(Exception):
+                grandchild = int(pid_file.read_text(encoding="utf-8").strip())
+        _kill_leftover(grandchild)
 
 
 # THE ARTIFACT: the package of the wheel, its version and its digest. A

@@ -69,16 +69,27 @@ def _child_exited(pid: int) -> bool:
     The child stays a zombie until it is reaped, so its pid (and the
     process group id that equals it) is not reused while this returns True.
     """
-    if not hasattr(os, "waitid"):
-        return False
+    if hasattr(os, "waitid"):
+        try:
+            result = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError:
+            # Already reaped.
+            return True
+        except OSError:
+            return False
+        return result is not None
+    # Fallback: /proc state (zombie means exited, not reaped).
     try:
-        result = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-    except ChildProcessError:
-        # Already reaped.
+        data = Path(f"/proc/{pid}/stat").read_bytes()
+    except FileNotFoundError:
         return True
     except OSError:
         return False
-    return result is not None
+    rparen = data.rfind(b") ")
+    if rparen < 0:
+        return False
+    rest = data[rparen + 2 :].split()
+    return bool(rest) and rest[0] == b"Z"
 
 
 def _reap(process: subprocess.Popen[bytes], timeout: float) -> bool:
@@ -144,6 +155,39 @@ def _drain(
     register(process.stdout)
     register(process.stderr)
 
+    def read_ready(events: list[tuple[selectors.SelectorKey, int]]) -> None:
+        for key, _ in events:
+            pipe = key.fileobj
+            if isinstance(pipe, int) or pipe not in pipes:
+                continue
+            stream = cast(IO[bytes], pipe)
+            try:
+                chunk = os.read(stream.fileno(), CHUNK)
+            except BlockingIOError:
+                continue
+            except InterruptedError:
+                continue
+            except OSError:
+                chunk = b""
+            if chunk:
+                # Decode incrementally so a multi-byte character split
+                # across reads does not break the kept tail.
+                text = decoders[stream].decode(chunk)
+                if text:
+                    _append_tail(
+                        tails[stream],
+                        text.encode("utf-8", "replace"),
+                        limit,
+                    )
+                continue
+            # EOF: flush any pending decoder bytes and stop watching it.
+            tail = decoders[stream].decode(b"", final=True)
+            if tail:
+                _append_tail(tails[stream], tail.encode("utf-8", "replace"), limit)
+            with contextlib.suppress(Exception):
+                selector.unregister(stream)
+            pipes.discard(stream)
+
     timed_out = False
     try:
         while pipes:
@@ -151,46 +195,36 @@ def _drain(
             if remaining <= 0:
                 # Deadline passed: do one last non-blocking drain so data that
                 # is already buffered (or EOF) is not mistaken for a timeout.
-                events = selector.select(timeout=0)
-                if not events:
+                while pipes:
+                    events = list(selector.select(timeout=0))
+                    if not events:
+                        break
+                    read_ready(events)
+                if pipes:
                     timed_out = True
-                    break
-            else:
-                wait = min(remaining, 0.2)
-                events = selector.select(timeout=wait)
-                if not events:
-                    continue
-            for key, _ in events:
-                pipe = key.fileobj
-                if isinstance(pipe, int) or pipe not in pipes:
-                    continue
-                stream = cast(IO[bytes], pipe)
-                try:
-                    chunk = os.read(stream.fileno(), CHUNK)
-                except BlockingIOError:
-                    continue
-                except InterruptedError:
-                    continue
-                except OSError:
-                    chunk = b""
-                if chunk:
-                    # Decode incrementally so a multi-byte character split
-                    # across reads does not break the kept tail.
-                    text = decoders[stream].decode(chunk)
-                    if text:
-                        _append_tail(
-                            tails[stream],
-                            text.encode("utf-8", "replace"),
-                            limit,
-                        )
-                    continue
-                # EOF: flush any pending decoder bytes and stop watching it.
-                tail = decoders[stream].decode(b"", final=True)
-                if tail:
-                    _append_tail(tails[stream], tail.encode("utf-8", "replace"), limit)
-                with contextlib.suppress(Exception):
-                    selector.unregister(stream)
-                pipes.discard(stream)
+                break
+
+            if _child_exited(process.pid):
+                # The direct child has exited but a descendant may still hold a
+                # pipe open. Drain buffered bytes/EOF without waiting forever;
+                # the process group is cleaned up after return.
+                post_exit_deadline = time.monotonic() + min(GRACE, 0.5)
+                while pipes and time.monotonic() < post_exit_deadline:
+                    events = list(selector.select(timeout=0))
+                    if not events:
+                        # No buffered data now; give a brief moment for EOF/data
+                        # already in flight from the exited child, but do not
+                        # block on a silent descendant-held pipe.
+                        time.sleep(0.01)
+                        events = list(selector.select(timeout=0))
+                        if not events:
+                            break
+                    read_ready(events)
+                break
+
+            events = selector.select(timeout=min(remaining, 0.2))
+            if events:
+                read_ready(list(events))
     finally:
         with contextlib.suppress(Exception):
             selector.close()
@@ -264,6 +298,96 @@ def _wait_exit(pid: int, pidfd: int | None, deadline: float) -> bool:
         if _child_exited(pid):
             return True
     return _child_exited(pid)
+
+
+def _group_has_live_members(pgid: int, direct_pid: int) -> bool | None:
+    """Whether the process group still has a live member besides the direct child.
+
+    The direct child may be a zombie (exited but not reaped); zombies are not
+    live members. Returns True/False when known, or None when /proc is not
+    available and liveness cannot be determined (the group may still exist).
+    """
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        try:
+            os.killpg(pgid, 0)
+        except OSError:
+            return False
+        return None
+    for name in names:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == direct_pid:
+            continue
+        try:
+            data = Path(f"/proc/{name}/stat").read_bytes()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            # Cannot inspect this pid: be conservative.
+            return True
+        rparen = data.rfind(b") ")
+        if rparen < 0:
+            continue
+        rest = data[rparen + 2 :].split()
+        # rest: state(0) ppid(1) pgrp(2) ...
+        if len(rest) < 3:
+            continue
+        try:
+            pgrp = int(rest[2])
+        except ValueError:
+            continue
+        if pgrp != pgid:
+            continue
+        if rest[0] != b"Z":
+            return True
+    return False
+
+
+def _finish_group(
+    process: subprocess.Popen[bytes],
+    pgid: int,
+) -> None:
+    """Clean up the process group after the direct child has exited.
+
+    The direct child has already exited (but is not reaped), so its pid and
+    the process group id that equals it are still owned by this group. If
+    live members remain, the group is signaled (TERM, bounded grace, KILL)
+    before the direct child is reaped. Reaping happens only after the final
+    escalation so the pgid cannot be reused while we may still signal it.
+
+    Idempotent: a missing group is a normal outcome. Cleanup errors do not
+    replace the command's own result.
+    """
+    try:
+        live = _group_has_live_members(pgid, process.pid)
+        if live is False:
+            pass
+        else:
+            _signal_group(pgid, signal.SIGTERM)
+            grace_end = time.monotonic() + GRACE
+            while time.monotonic() < grace_end:
+                if _group_has_live_members(pgid, process.pid) is False:
+                    break
+                time.sleep(min(0.05, max(0.0, grace_end - time.monotonic())))
+            # Escalate even if members appear gone / unknown: a descendant may
+            # have ignored SIGTERM and would otherwise leak.
+            _signal_group(pgid, signal.SIGKILL)
+    except Exception:
+        # Cleanup is best-effort; never mask the command result. Still try to
+        # stop the group and reap the direct child below.
+        with contextlib.suppress(Exception):
+            _signal_group(pgid, signal.SIGKILL)
+    finally:
+        # Always reap the direct child (bounded), even if inspection failed.
+        if not _reap(process, GRACE):
+            _reap(process, GRACE)
+        _close_pipes(process)
+        if process.returncode is None:
+            _reap(process, GRACE)
+            _close_pipes(process)
 
 
 def _timeout(
@@ -357,8 +481,10 @@ def run(
     # The streams are drained (EOF). The process may have exited already or
     # may still be running after closing its pipes; the deadline still applies.
     remaining = deadline - time.monotonic()
-    reaped = _reap(process, remaining) if remaining > 0 else _reap(process, 0)
-    if not reaped:
+    exited = (
+        _child_exited(process.pid) if remaining <= 0 else _wait_exit(process.pid, pidfd, deadline)
+    )
+    if not exited:
         pgid = process.pid
         try:
             _timeout(process, pgid, pidfd)
@@ -368,7 +494,9 @@ def run(
                     os.close(pidfd)
         raise RunTimeout(str(command[0]))
 
-    _close_pipes(process)
+    pgid = process.pid
+    _finish_group(process, pgid)
+
     if pidfd is not None:
         with contextlib.suppress(OSError):
             os.close(pidfd)
