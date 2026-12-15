@@ -38,7 +38,6 @@ import difflib
 import hashlib
 import os
 import shutil
-import subprocess
 import tempfile
 import tomllib
 import urllib.error
@@ -47,6 +46,7 @@ from pathlib import Path
 
 from release_audit import artifact as artifact_module
 from release_audit import consumers as consumer_module
+from release_audit import process as process_module
 from release_audit.consumers import REQUIREMENT, identity
 from release_audit.manifest import Manifest
 
@@ -652,20 +652,18 @@ def _uv(arguments: list[str], cwd: Path) -> tuple[int, str]:
     trusted = environment.get("MISE_TRUSTED_CONFIG_PATHS")
     environment["MISE_TRUSTED_CONFIG_PATHS"] = f"{cwd}:{trusted}" if trusted else str(cwd)
     try:
-        finished = subprocess.run(
+        code, output = process_module.run(
             [UV, *arguments],
             cwd=cwd,
             env=environment,
-            capture_output=True,
-            text=True,
             timeout=LOCK_TIMEOUT,
-            check=False,
+            limit=2000,
         )
-    except FileNotFoundError:
-        return 127, f"{UV} is not there"
-    except subprocess.TimeoutExpired:
+    except process_module.RunError as error:
+        return 127, str(error)
+    except process_module.RunTimeout:
         return 124, f"{UV} did not finish in {LOCK_TIMEOUT} seconds"
-    return finished.returncode, (finished.stdout + finished.stderr)[-2000:]
+    return code, output
 
 
 def _lock_updated(

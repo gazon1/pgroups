@@ -10,12 +10,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import subprocess
 import sys
 from pathlib import Path
 
 from release_audit import artifact as artifact_module
 from release_audit import consumers as consumer_module
+from release_audit import process as process_module
 from release_audit import propose as propose_module
 from release_audit import render as render_module
 from release_audit import report as report_module
@@ -48,19 +48,12 @@ def _name(path: Path) -> str:
 def _run(command: tuple[str, ...], cwd: Path, timeout: float) -> tuple[int, str]:
     """The suite, run in the environment it belongs to."""
     try:
-        finished = subprocess.run(
-            list(command),
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-    except FileNotFoundError:
-        return 127, f"{command[0]} is not there"
-    except subprocess.TimeoutExpired:
+        code, output = process_module.run(list(command), cwd=cwd, timeout=timeout, limit=4000)
+    except process_module.RunError as error:
+        return 127, str(error)
+    except process_module.RunTimeout:
         return 124, f"the suite did not finish in {timeout} seconds"
-    return finished.returncode, (finished.stdout + finished.stderr)[-4000:]
+    return code, output
 
 
 def _suite_result(

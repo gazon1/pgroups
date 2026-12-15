@@ -253,14 +253,34 @@ def _suite(raw: object, consumers: dict[str, Consumer]) -> Suite:
     )
 
 
+def _table_array(raw: dict[str, object], key: str, place: str) -> list[object]:
+    """The top-level array of tables, or a controlled refusal.
+
+    A damaged top-level value is a broken manifest, not a reason to
+    iterate over something that is not a table and fall over inside it.
+    """
+    value = raw.get(key)
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(entry, dict) for entry in value):
+        raise ManifestError(f"{place} is not an array of tables")
+    return value
+
+
 def load(path: Path | None = None) -> Manifest:
     """The manifest of that file, read with the parser of the standard
     library and held against the rules of this module."""
     source = Path(path) if path is not None else MANIFEST
     try:
-        raw = tomllib.loads(source.read_text(encoding="utf-8"))
+        text = source.read_text(encoding="utf-8")
     except FileNotFoundError as error:
         raise ManifestError(f"there is no manifest at {source}") from error
+    except UnicodeDecodeError as error:
+        raise ManifestError(f"the manifest at {source} is not UTF-8: {error}") from error
+    except OSError as error:
+        raise ManifestError(f"the manifest at {source} could not be read: {error}") from error
+    try:
+        raw = tomllib.loads(text)
     except tomllib.TOMLDecodeError as error:
         raise ManifestError(f"the manifest at {source} is not TOML: {error}") from error
     package = raw.get("package")
@@ -269,7 +289,7 @@ def load(path: Path | None = None) -> Manifest:
     name = _text(package, "name", "[package]")
     if not NAME.fullmatch(name):
         raise ManifestError(f"[package]: the name is not a name: {name}")
-    releases = tuple(_release(entry, name) for entry in raw.get("release", []))
+    releases = tuple(_release(entry, name) for entry in _table_array(raw, "release", "[[release]]"))
     if not releases:
         raise ManifestError("the manifest names no release")
     versions = [release.version for release in releases]
@@ -278,7 +298,7 @@ def load(path: Path | None = None) -> Manifest:
     places = {base_of(release.url) for release in releases}
     if len(places) != 1:
         raise ManifestError("the releases do not live in one place")
-    consumers = tuple(_consumer(entry) for entry in raw.get("consumer", []))
+    consumers = tuple(_consumer(entry) for entry in _table_array(raw, "consumer", "[[consumer]]"))
     if not consumers:
         raise ManifestError("the manifest names no consumer")
     names = [consumer.name for consumer in consumers]
@@ -286,7 +306,7 @@ def load(path: Path | None = None) -> Manifest:
         raise ManifestError("a consumer is named twice")
     suites = tuple(
         _suite(entry, {consumer.name: consumer for consumer in consumers})
-        for entry in raw.get("suite", [])
+        for entry in _table_array(raw, "suite", "[[suite]]")
     )
     if not suites:
         raise ManifestError("the manifest names no suite")

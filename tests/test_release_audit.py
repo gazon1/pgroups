@@ -9,6 +9,7 @@ check is given its answer.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import subprocess
@@ -233,6 +234,99 @@ def _consumer_of_the_snapshot(tmp_path: Path) -> Path:
     )
     (checkout / "uv.lock").write_text(block, encoding="utf-8")
     return checkout
+
+
+def test_a_manifest_with_a_non_utf8_encoding_is_refused(tmp_path: Path) -> None:
+    """A manifest that is not UTF-8 is a broken manifest, not a crash."""
+    path = tmp_path / "compatibility.toml"
+    path.write_bytes(b"\xff\xfe\x00")
+    with pytest.raises(ManifestError, match="not UTF-8") as error:
+        load(path)
+    assert isinstance(error.value.__cause__, UnicodeDecodeError)
+
+
+def test_a_manifest_that_cannot_be_read_is_refused(tmp_path: Path) -> None:
+    """A manifest that cannot be read is a controlled failure."""
+    path = tmp_path / "compatibility.toml"
+    path.mkdir()
+    with pytest.raises(ManifestError, match="could not be read") as error:
+        load(path)
+    assert isinstance(error.value.__cause__, OSError)
+
+
+def _bad_manifest(key: str, value: str) -> str:
+    """A manifest whose one top-level collection is broken."""
+    release = chr(10).join(
+        [
+            "[[release]]",
+            'version = "0.3.0"',
+            'url = "https://github.com/gazon1/pgroups/releases/download/v0.3.0/'
+            'process_kit-0.3.0-py3-none-any.whl"',
+            'sha256 = "' + "b" * 64 + '"',
+            "",
+        ]
+    )
+    consumer = chr(10).join(
+        [
+            "[[consumer]]",
+            'name = "chatgpt-use"',
+            'repository = "gazon1/chatgpt-use"',
+            'commit = "' + "e" * 40 + '"',
+            'default_branch = "main"',
+            'release = "0.3.0"',
+            "",
+        ]
+    )
+    suite = chr(10).join(
+        [
+            "[[suite]]",
+            'name = "library"',
+            'evidence = "library"',
+            'paths = ["tests"]',
+            "",
+        ]
+    )
+    parts = {"release": release, "consumer": consumer, "suite": suite}
+    parts[key] = f"{key} = {value}\n"
+    # The broken value is top-level (before any table header).
+    return chr(10).join(
+        [
+            f"{key} = {value}",
+            "",
+            "[package]",
+            'name = "process-kit"',
+            "",
+            parts["release"] if key != "release" else "",
+            parts["consumer"] if key != "consumer" else "",
+            parts["suite"] if key != "suite" else "",
+        ]
+    )
+
+
+@pytest.mark.parametrize("key", ["release", "consumer", "suite"])
+def test_a_top_level_collection_that_is_not_a_table_array_is_refused(key: str) -> None:
+    """A top-level collection of the wrong type is refused, not crashed on."""
+    with pytest.raises(ManifestError, match="not an array of tables"):
+        load_text(_bad_manifest(key, "123"))
+
+
+@pytest.mark.parametrize("key", ["release", "consumer", "suite"])
+def test_a_top_level_collection_with_a_non_table_entry_is_refused(key: str) -> None:
+    """A broken entry inside a top-level collection is a manifest error."""
+    with pytest.raises(ManifestError, match="not an array of tables"):
+        load_text(_bad_manifest(key, "[123]"))
+
+
+def test_a_broken_top_level_collection_is_a_controlled_cli_failure(tmp_path: Path, capsys) -> None:
+    """A malformed manifest is reported as FAIL, not as a traceback."""
+    path = tmp_path / "compatibility.toml"
+    path.write_text(_bad_manifest("release", "123"), encoding="utf-8")
+    code = main(["--manifest", str(path), "check"])
+    said = capsys.readouterr().out
+    assert code == 1
+    assert "FAIL  manifest" in said
+    assert "not an array of tables" in said
+    assert "Traceback" not in said
 
 
 def test_the_manifest_is_read_and_held_against_its_rules() -> None:
@@ -1975,6 +2069,136 @@ def test_the_release_update_gate_fails_when_the_parity_suite_did_not_run(
     said = capsys.readouterr().out
     assert code == 1
     assert _line_of(said, "chatgpt-use-parity").startswith("SKIPPED")
+
+
+def test_a_timed_out_suite_stops_its_whole_process_group(tmp_path: Path) -> None:
+    """A timeout that leaves a grandchild behind is a leak, not a timeout.
+
+    The suite is a process that starts another process and then sleeps
+    past the limit. After the timeout the whole process group must be
+    gone: the direct child and the grandchild it started.
+    """
+    import os
+    import signal
+    import time
+
+    from release_audit import cli
+
+    pid_file = tmp_path / "grandchild.pid"
+    script = tmp_path / "hang.py"
+    script.write_text(
+        chr(10).join(
+            [
+                "import os, subprocess, sys, time",
+                "pid_file = sys.argv[1]",
+                "grandchild = (",
+                '    "import os, sys, time\\n"',
+                "    \"open(sys.argv[1], 'w').write(str(os.getpid()))\\n\"",
+                "    \"open(sys.argv[1] + '_ready', 'w').write('1')\\n\"",
+                '    "time.sleep(300)\\n"',
+                ")",
+                "child = subprocess.Popen([sys.executable, '-c', grandchild, pid_file])",
+                "ready = pid_file + '_ready'",
+                "while not os.path.exists(ready):",
+                "    time.sleep(0.02)",
+                "time.sleep(300)",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    code, output = cli._run((sys.executable, str(script), str(pid_file)), tmp_path, 0.2)
+
+    assert code == 124
+    assert "did not finish in 0.2 seconds" in output
+
+    grandchild = int(pid_file.read_text(encoding="utf-8").strip())
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            os.kill(grandchild, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    else:
+        # Clean up so the test does not leak even on failure.
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(grandchild, signal.SIGKILL)
+        raise AssertionError(f"the grandchild {grandchild} is still running after timeout")
+
+
+def test_a_timed_out_resolver_stops_its_whole_process_group(tmp_path: Path, monkeypatch) -> None:
+    """The lock resolver uses the same bounded run and leaves no orphan."""
+    import os
+    import signal
+    import stat
+    import time
+
+    from release_audit import propose
+
+    pid_file = tmp_path / "grandchild.pid"
+    resolver = tmp_path / "uv"
+    resolver.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, subprocess, sys, time\n"
+        f"pid_file = {str(pid_file)!r}\n"
+        "grandchild = (\n"
+        '    "import os, sys, time\\n"\n'
+        "    \"open(sys.argv[1], 'w').write(str(os.getpid()))\\n\"\n"
+        "    \"open(sys.argv[1] + '_ready', 'w').write('1')\\n\"\n"
+        '    "time.sleep(300)\\n"\n'
+        ")\n"
+        "child = subprocess.Popen([sys.executable, '-c', grandchild, pid_file])\n"
+        "while not os.path.exists(pid_file + '_ready'):\n"
+        "    time.sleep(0.02)\n"
+        "time.sleep(300)\n",
+        encoding="utf-8",
+    )
+    resolver.chmod(resolver.stat().st_mode | stat.S_IXUSR)
+
+    monkeypatch.setattr(propose, "UV", str(resolver))
+    monkeypatch.setattr(propose, "LOCK_TIMEOUT", 0.2)
+
+    code, output = propose._uv(["lock"], tmp_path)
+
+    assert code == 124
+    assert "did not finish in 0.2 seconds" in output
+
+    grandchild = int(pid_file.read_text(encoding="utf-8").strip())
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            os.kill(grandchild, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    else:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(grandchild, signal.SIGKILL)
+        raise AssertionError(f"the grandchild {grandchild} is still running after timeout")
+
+
+def test_a_missing_command_is_reported_not_raised(tmp_path: Path) -> None:
+    """A command that is not there is a controlled failure, not an exception."""
+    from release_audit import cli
+
+    code, output = cli._run(("definitely-not-a-real-command",), tmp_path, 1.0)
+    assert code == 127
+    assert "definitely-not-a-real-command" in output
+
+
+def test_a_completed_command_returns_its_exit_code_and_output(tmp_path: Path) -> None:
+    """The bounded run keeps the result of a command that finishes."""
+    from release_audit import cli
+
+    code, output = cli._run(
+        (sys.executable, "-c", "import sys; print('hello'); sys.exit(3)"),
+        tmp_path,
+        5.0,
+    )
+    assert code == 3
+    assert "hello" in output
 
 
 # THE ARTIFACT: the package of the wheel, its version and its digest. A
