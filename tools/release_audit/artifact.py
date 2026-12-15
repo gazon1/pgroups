@@ -28,6 +28,10 @@ WHEEL_NAME = re.compile(r"^(?P<name>[^-]+)-(?P<version>[^-]+)-")
 # compared.
 RECORD = re.compile(r"^.*\.dist-info/RECORD$")
 
+# The file type and permission bits that affect installation. Timestamps and
+# compression choices are not part of the installed artifact.
+_MODE_MASK = 0o177777
+
 
 class ArtifactError(Exception):
     """The artifact is not an artifact of this package."""
@@ -130,25 +134,46 @@ def read_metadata(data: bytes, label: str) -> tuple[str, str]:
     return name, version
 
 
-def code(data: bytes, label: str) -> dict[str, str]:
-    """Every member of that wheel and the digest of its content.
+def _member_mode(info: zipfile.ZipInfo) -> str:
+    """The installation-relevant file mode of a wheel member.
+
+    A script that is executable and a script that is not executable install
+    differently. Timestamps and compression are not part of that fact.
+    """
+    mode = info.external_attr >> 16
+    if mode:
+        return format(mode & _MODE_MASK, "o")
+    # No Unix mode recorded: keep only the file/dir distinction.
+    return "dir" if info.is_dir() else "file"
+
+
+def code(data: bytes, label: str) -> dict[str, tuple[str, str]]:
+    """Every member of that wheel, its install-relevant mode and its content.
 
     THE INSTALL METADATA IS PART OF THE ARTIFACT: two wheels that carry
     the same code and a different METADATA, a different WHEEL or a
     different entry_points.txt are two artifacts, and the second one
-    installs differently. What the proposal offers to a consumer is the
-    artifact that was checked, and an artifact whose metadata was not
-    looked at is an artifact that was not checked.
+    installs differently. The permissions of a member matter too: an
+    executable script and a non-executable one do not install the same.
+
+    A DUPLICATE NAME IS NOT AN ARTIFACT: a ZIP that names the same member
+    twice is ambiguous, and it is refused instead of being collapsed into
+    one answer.
 
     ONLY THE RECORD IS LEFT OUT: it holds the checksums of the files of
     one build, and two builds of one source differ there.
     """
     with _archive(data, label) as archive:
-        members: dict[str, str] = {}
-        for name in archive.namelist():
+        members: dict[str, tuple[str, str]] = {}
+        seen: set[str] = set()
+        for info in archive.infolist():
+            name = info.filename
+            if name in seen:
+                raise ArtifactError(f"{label} names {name!r} more than once")
+            seen.add(name)
             if RECORD.match(name):
                 continue
-            members[name] = hashlib.sha256(archive.read(name)).hexdigest()
+            members[name] = (_member_mode(info), hashlib.sha256(archive.read(name)).hexdigest())
         return members
 
 

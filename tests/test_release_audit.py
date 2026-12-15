@@ -10,6 +10,7 @@ check is given its answer.
 from __future__ import annotations
 
 import contextlib
+import io
 import os
 import shutil
 import subprocess
@@ -18,6 +19,7 @@ import tempfile
 import tomllib
 import urllib.error
 import urllib.request
+import warnings
 import zipfile
 from pathlib import Path
 
@@ -2201,6 +2203,120 @@ def test_a_completed_command_returns_its_exit_code_and_output(tmp_path: Path) ->
     assert "hello" in output
 
 
+def test_a_large_stdout_is_drained_and_only_the_tail_is_kept(tmp_path: Path) -> None:
+    """A chatty command does not fill memory, and the end of stdout remains."""
+    from release_audit import process
+
+    # More output than the limit, but small enough to be fast.
+    total = 2000
+    script = (
+        "import sys\n"
+        f"for i in range({total}):\n"
+        "    print(f'OUT-LINE-{i:04d}')\n"
+        "print('OUT-END')\n"
+    )
+    code, output = process.run(
+        (sys.executable, "-c", script),
+        cwd=tmp_path,
+        timeout=30.0,
+        limit=200,
+    )
+    assert code == 0
+    assert len(output.encode("utf-8")) <= 200
+    assert "OUT-END" in output
+    # The beginning was larger than the kept tail and must not be retained.
+    assert "OUT-LINE-0000" not in output
+
+
+def test_a_large_stderr_is_drained_and_only_the_tail_is_kept(tmp_path: Path) -> None:
+    """A chatty stderr does not fill memory, and the end of stderr remains."""
+    from release_audit import process
+
+    total = 2000
+    script = (
+        "import sys\n"
+        f"for i in range({total}):\n"
+        "    print(f'ERR-LINE-{i:04d}', file=sys.stderr)\n"
+        "print('ERR-END', file=sys.stderr)\n"
+    )
+    code, output = process.run(
+        (sys.executable, "-c", script),
+        cwd=tmp_path,
+        timeout=30.0,
+        limit=200,
+    )
+    assert code == 0
+    assert len(output.encode("utf-8")) <= 200
+    assert "ERR-END" in output
+    assert "ERR-LINE-0000" not in output
+
+
+def test_large_output_on_both_streams_is_drained_without_deadlock(tmp_path: Path) -> None:
+    """Both streams may be noisy at once; the run drains them and finishes."""
+    from release_audit import process
+
+    total = 1500
+    script = (
+        "import sys\n"
+        f"for i in range({total}):\n"
+        "    print(f'OUT-{i:04d}')\n"
+        "    print(f'ERR-{i:04d}', file=sys.stderr)\n"
+        "print('OUT-LAST')\n"
+        "print('ERR-LAST', file=sys.stderr)\n"
+    )
+    code, output = process.run(
+        (sys.executable, "-c", script),
+        cwd=tmp_path,
+        timeout=30.0,
+        limit=400,
+    )
+    assert code == 0
+    assert len(output.encode("utf-8")) <= 400
+    # The tail of each stream is diagnostic data; both must survive.
+    assert "OUT-LAST" in output
+    assert "ERR-LAST" in output
+
+
+def test_a_large_output_keeps_the_exit_code(tmp_path: Path) -> None:
+    """Bounding the output does not change the exit code of the command."""
+    from release_audit import process
+
+    script = "import sys\nfor i in range(2000):\n    print(f'LINE-{i:04d}')\nsys.exit(7)\n"
+    code, output = process.run(
+        (sys.executable, "-c", script),
+        cwd=tmp_path,
+        timeout=30.0,
+        limit=128,
+    )
+    assert code == 7
+    assert len(output.encode("utf-8")) <= 128
+    assert "LINE-1999" in output
+
+
+def test_a_large_output_does_not_grow_process_memory(tmp_path: Path) -> None:
+    """The saved output is bounded even when the command writes much more."""
+    import tracemalloc
+
+    from release_audit import process
+
+    script = "import sys\nfor i in range(200000):\n    print('X' * 100)\nprint('THE-END')\n"
+    tracemalloc.start()
+    code, output = process.run(
+        (sys.executable, "-c", script),
+        cwd=tmp_path,
+        timeout=60.0,
+        limit=256,
+    )
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    assert code == 0
+    assert "THE-END" in output
+    assert len(output.encode("utf-8")) <= 256
+    # The command produced ~20 MB of output; the runner must not retain it.
+    assert peak < 8 * 1024 * 1024
+
+
 # THE ARTIFACT: the package of the wheel, its version and its digest. A
 # wheel of another package is not an artifact of this package, and a
 # damaged wheel is a failure and not a traceback.
@@ -2493,6 +2609,65 @@ def test_the_record_of_a_wheel_is_not_the_artifact(tmp_path: Path) -> None:
     )
 
 
+def test_two_wheels_that_differ_only_by_executable_mode_are_not_the_same(
+    tmp_path: Path,
+) -> None:
+    """An executable script and a non-executable one install differently."""
+
+    def make(name: str, executable: bool) -> Path:
+        path = tmp_path / name
+        with zipfile.ZipFile(path, "w") as archive:
+            for member, content in _members_of().items():
+                archive.writestr(member, content)
+            info = zipfile.ZipInfo("process_kit/cli.sh")
+            info.create_system = 3
+            info.external_attr = (0o100755 if executable else 0o100644) << 16
+            archive.writestr(info, "#!/bin/sh\necho hi\n")
+        return path
+
+    plain = make("plain.whl", executable=False)
+    executable = make("exec.whl", executable=True)
+    same = make("plain2.whl", executable=False)
+
+    assert artifact.code(plain.read_bytes(), str(plain)) != artifact.code(
+        executable.read_bytes(), str(executable)
+    )
+    # Sanity: the same mode is still the same artifact.
+    assert artifact.code(plain.read_bytes(), str(plain)) == artifact.code(
+        same.read_bytes(), str(same)
+    )
+
+
+def test_a_wheel_with_duplicate_member_names_is_refused(tmp_path: Path) -> None:
+    """A ZIP with the same name twice is ambiguous and not an artifact."""
+    path = tmp_path / "dup.whl"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr("process_kit/__init__.py", "one\n")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            archive.writestr("process_kit/__init__.py", "two\n")
+    path.write_bytes(buf.getvalue())
+    with pytest.raises(artifact.ArtifactError, match="more than once"):
+        artifact.code(path.read_bytes(), str(path))
+
+
+def test_a_wheel_with_duplicate_record_is_refused(tmp_path: Path) -> None:
+    """A duplicate RECORD is ambiguous too, even though RECORD is not compared."""
+    path = tmp_path / "dup-record.whl"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr("process_kit/__init__.py", "")
+        archive.writestr("process_kit-0.4.0.dist-info/METADATA", _metadata_of("0.4.0"))
+        archive.writestr("process_kit-0.4.0.dist-info/RECORD", "one\n")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            archive.writestr("process_kit-0.4.0.dist-info/RECORD", "two\n")
+    path.write_bytes(buf.getvalue())
+    with pytest.raises(artifact.ArtifactError, match="more than once"):
+        artifact.code(path.read_bytes(), str(path))
+
+
 def test_a_file_that_is_added_or_removed_is_another_artifact(tmp_path: Path) -> None:
     """A wheel that holds a file more or less is another artifact."""
     plain = _wheel_of(tmp_path, _members_of(), "plain.whl")
@@ -2521,6 +2696,38 @@ def test_a_published_wheel_with_another_install_metadata_is_refused(tmp_path: Pa
     wheel = _wheel(tmp_path)
     with pytest.raises(propose.ProposalError, match="does not carry the code"):
         propose.propose(manifest, "chatgpt-use", wheel)
+
+
+def test_a_published_wheel_with_different_executable_mode_is_refused(
+    tmp_path: Path,
+) -> None:
+    """Same bytes and names but different install mode is a different artifact."""
+    published_dir = tmp_path / "releases" / "download" / "v0.4.0"
+    published_dir.mkdir(parents=True, exist_ok=True)
+    published = published_dir / "process_kit-0.4.0-py3-none-any.whl"
+    with zipfile.ZipFile(published, "w") as archive:
+        archive.writestr("process_kit-0.4.0.dist-info/METADATA", _metadata_of("0.4.0"))
+        script = zipfile.ZipInfo("process_kit/cli.sh")
+        script.create_system = 3
+        script.external_attr = (0o100644) << 16
+        archive.writestr(script, "#!/bin/sh\necho hi\n")
+        archive.writestr("process_kit/__init__.py", "")
+        archive.writestr("process_kit-0.4.0.dist-info/RECORD", "x\n")
+
+    manifest = load_text(_release_manifest(tmp_path, "0.4.0", artifact.describe(published).sha256))
+
+    candidate = tmp_path / "candidate.whl"
+    with zipfile.ZipFile(candidate, "w") as archive:
+        archive.writestr("process_kit-0.4.0.dist-info/METADATA", _metadata_of("0.4.0"))
+        script = zipfile.ZipInfo("process_kit/cli.sh")
+        script.create_system = 3
+        script.external_attr = (0o100755) << 16
+        archive.writestr(script, "#!/bin/sh\necho hi\n")
+        archive.writestr("process_kit/__init__.py", "")
+        archive.writestr("process_kit-0.4.0.dist-info/RECORD", "y\n")
+
+    with pytest.raises(propose.ProposalError, match="does not carry the code"):
+        propose.propose(manifest, "chatgpt-use", candidate)
 
 
 # --------------------------------------------------------------------------
