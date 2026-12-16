@@ -61,8 +61,8 @@ jobs:
           ref: ${{ steps.agent-isolation.outputs.commit }}
           path: agent-isolation
           persist-credentials: false
-      - name: Install Bubblewrap for consumer parity
-        run: sudo apt-get update && sudo apt-get install --yes bubblewrap
+      - name: Install Bubblewrap and libseccomp for the consumer measurements
+        run: sudo apt-get update && sudo apt-get install --yes bubblewrap libseccomp2
       - name: Consumer parity against the pinned Bubblewrap argv
         env:
           AGENT_ISOLATION_REPO: ${{ github.workspace }}/agent-isolation
@@ -71,6 +71,15 @@ jobs:
         run: >-
           uv run pytest
           experiments/namespaces/test_experiment.py::test_the_sandbox_matches_what_agent_isolation_really_builds
+          -q
+      - name: The syscall policy and the PID inventory of the pinned consumer
+        env:
+          AGENT_ISOLATION_REPO: ${{ github.workspace }}/agent-isolation
+          AGENT_ISOLATION_REF: 61773d3fa53cb4159c1016f9064cc9757e1dd7f4
+          NAMESPACE_PARITY_REQUIRED: "1"
+        run: >-
+          uv run pytest experiments/namespaces/test_experiment.py
+          -k "syscall_policy or syscall_surface or pid_inventory or namespace_local_pid"
           -q
       - name: The wheel and the sdist install and run a real child
         run: bash scripts/smoke-wheel.sh

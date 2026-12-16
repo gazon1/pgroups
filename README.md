@@ -1125,9 +1125,17 @@ itself is held to.
   per-launch syscall policy that the unit-wide `SystemCallFilter=` cannot
   express; direct `unshare` is research-only.
 
-  This directory is a measurement base for #8, not completion of #8. The
-  external host PID producer/consumer inventory, the real agent syscall
-  policy, the privileged root-Supervisor integration and the root-Supervisor
+  This directory is a measurement base for #8, not completion of #8. Two of
+  the open items are now measured against ONE pinned external consumer and
+  only against it: its syscall policy (`docs/syscall-policy.md`) and its host
+  PID producer/consumer inventory (`docs/pid-inventory.md`). The inventory
+  is checked for completeness AND for correctness (the class of a callsite
+  is derived from the code, not read back from the table), but the
+  acceptance criteria of issue #35 are NOT met yet: the pinned consumer
+  still has a `kill(pid)` fallback in its bound wrapper, so
+  **issue #35 stays open** - naming the fallback is not removing it, and
+  closing it needs a change in `agent-isolation` and a moved pinned SHA.
+  The privileged root-Supervisor integration and the root-Supervisor
   user-namespace model remain unproven. No production default, consumer
   behavior or completed production ADR is declared here.
 
