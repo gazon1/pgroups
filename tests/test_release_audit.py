@@ -736,6 +736,59 @@ def test_the_row_of_the_reasoning_is_kept() -> None:
     assert "The prose of the document is not touched by the render." in rendered
 
 
+def test_a_manual_library_row_is_kept_and_stale_managed_library_row_is_replaced() -> None:
+    """A user row that merely starts with `the library` is not a managed
+    fact, but a stale renderer-produced library row is still replaced."""
+    manifest = load(MANIFEST)
+    manual = "| the library | Additional architectural reasoning |"
+    stale_managed = (
+        "| the library | `process-kit` `0.3.0`, the wheel of the `v0.3.0` release, "
+        "with its digest |"
+    )
+    document = _document_with(
+        [
+            stale_managed,
+            _row_of("chatgpt-use", "e38514acc993bdcc014143e979ce3db2d7ff2785"),
+            _row_of("agent-isolation", "61773d3fa53cb4159c1016f9064cc9757e1dd7f4"),
+            manual,
+        ]
+    )
+    rendered = render.with_pins(document, manifest, "0.4.0")
+    assert manual in rendered
+    assert stale_managed not in rendered
+    assert rendered.count("| the library |") == 2
+    assert (
+        "| the library | `process-kit` `0.4.0`, the wheel of the `v0.4.0` release, "
+        "with its digest |"
+    ) in rendered
+
+
+def test_a_manual_library_row_is_kept_for_unpublished_version() -> None:
+    """The no-release-yet managed library row is also recognized by shape."""
+    manifest = load(MANIFEST)
+    manual = "| the library | Additional architectural reasoning |"
+    stale_managed = (
+        "| the library | `process-kit` `0.4.0`, the wheel of the `v0.4.0` release, "
+        "with its digest |"
+    )
+    document = _document_with(
+        [
+            stale_managed,
+            _row_of("chatgpt-use", "e38514acc993bdcc014143e979ce3db2d7ff2785"),
+            _row_of("agent-isolation", "61773d3fa53cb4159c1016f9064cc9757e1dd7f4"),
+            manual,
+        ]
+    )
+    rendered = render.with_pins(document, manifest, "9.9.9")
+    assert manual in rendered
+    assert stale_managed not in rendered
+    assert (
+        "| the library | `process-kit` `9.9.9`, "
+        "the version of this branch, and no release of it yet |"
+    ) in rendered
+    assert rendered.count("| the library |") == 2
+
+
 def test_the_render_of_the_pins_is_idempotent() -> None:
     """The render of the render is the render: a second pass does not
     move a row and does not add one."""
@@ -2496,11 +2549,6 @@ def test_a_successful_command_does_not_leave_its_process_group_running(
             with contextlib.suppress(Exception):
                 grandchild = int(pid_file.read_text(encoding="utf-8").strip())
         _kill_leftover(grandchild)
-
-
-# THE ARTIFACT: the package of the wheel, its version and its digest. A
-# wheel of another package is not an artifact of this package, and a
-# damaged wheel is a failure and not a traceback.
 
 
 def test_a_wheel_of_another_package_is_refused_by_the_verification(tmp_path: Path, capsys) -> None:

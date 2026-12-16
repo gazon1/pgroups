@@ -35,6 +35,15 @@ CONSUMER_ROW = re.compile(
     r"\| `(?P<name>" + IDENTITY_BODY + r")` \| commit `(?P<commit>[0-9a-f]{40})`, "
     r"the `v(?P<version>[0-9]+(?:\.[0-9A-Za-z]+)*)` release \|"
 )
+# The row of the library, in the two forms the renderer writes it in: the
+# package at a published release, and the package at a branch version that
+# has no release yet. A row that only happens to start with "the library"
+# is the row of the document.
+LIBRARY_ROW = re.compile(
+    r"\| the library \| `(?P<package>[^`]+)` `(?P<version>[0-9]+(?:\.[0-9A-Za-z]+)*)`, "
+    r"(?:the wheel of the `v(?P=version)` release, with its digest"
+    r"|the version of this branch, and no release of it yet) \|"
+)
 
 
 def package_version(root: Path = ROOT) -> str:
@@ -241,18 +250,16 @@ def _is_managed(line: str) -> bool:
     """Whether that row is a fact of the manifest: the row of the library
     and the row of a consumer.
 
-    THE ROW OF A CONSUMER IS RECOGNIZED BY ITS SHAPE: the identity of
-    the consumer, the commit it was audited at and the release it pins,
-    in the words the renderer writes them in. A row of the document that
-    carries a name in backticks and something else after it is the row
+    THE ROW IS RECOGNIZED BY ITS SHAPE, not by a loose prefix: the
+    renderer owns only the rows it can produce (the library row in its
+    published-release or no-release-yet form, and a consumer row with a
+    commit and a pinned release). A row of the document that merely
+    starts with "the library" but is not one of those shapes is the row
     of the document, and the render keeps it.
     """
     if not line.startswith("|"):
         return False
-    cells = _cells(line)
-    if not cells:
-        return False
-    if cells[0] == "the library":
+    if LIBRARY_ROW.fullmatch(line) is not None:
         return True
     return CONSUMER_ROW.fullmatch(line) is not None
 
