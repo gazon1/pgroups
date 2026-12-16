@@ -1,0 +1,114 @@
+# The compatibility snapshot: ONE machine-readable file, and the only place
+# where the facts of the release are written down.
+#
+# WHAT LIVES HERE: the facts that cannot be DISCOVERED at runtime - the
+# identifiers of the consumers, the immutable commits they are audited at,
+# the releases they pin, the named suites and the evidence level of each.
+#
+# WHAT DOES NOT LIVE HERE: a hand-copied version, a hand-copied digest, a
+# hand-copied pin. Those are DERIVED: the version comes from the package
+# metadata and from the built wheel, the digest from the artifact itself,
+# and the pin from the metadata of the consumer. What is written here is
+# the EXPECTATION of them, and a check compares the two.
+
+[package]
+name = "process-kit"
+
+# A release: the version, the artifact of that version and the digest of
+# that artifact. Those three facts cannot be discovered at runtime - the
+# artifact is a file of a release of a past moment - and every release here
+# is downloaded and hashed by the check, so that the digest is a claim and
+# not a decoration.
+#
+# THE RELEASES ARE MANY: a consumer advances its pin in a reviewed change
+# of its own repository, and the consumers do not advance together. The
+# snapshot holds every release a consumer pins, and each consumer names
+# the one it pins.
+[[release]]
+version = "0.3.0"
+url = "https://github.com/gazon1/pgroups/releases/download/v0.3.0/process_kit-0.3.0-py3-none-any.whl"
+sha256 = "b89255d90edb8e21ecad65ea9c7d886819dc8b56efd5a0e6e3ed2c19402bea9f"
+
+# The release of THIS repository: the wheel of the current version, and the
+# one a proposal of a pin update names.
+[[release]]
+version = "0.4.0"
+url = "https://github.com/gazon1/pgroups/releases/download/v0.4.0/process_kit-0.4.0-py3-none-any.whl"
+sha256 = "1de16b24ff96a5865c9a318476b97d88df23a38c9cf45cc29e3e7fca225919d6"
+
+# A consumer: the repository, the commit it is AUDITED at and the branch to
+# watch. The commit is a SHA and never a branch: the answer of a branch is
+# the answer of today. The release is the one this consumer pins AT THAT
+# COMMIT: a consumer that has advanced its pin is a consumer that is
+# audited at another commit.
+[[consumer]]
+name = "chatgpt-use"
+repository = "gazon1/chatgpt-use"
+commit = "e38514acc993bdcc014143e979ce3db2d7ff2785"
+default_branch = "main"
+release = "0.3.0"
+
+[[consumer]]
+name = "agent-isolation"
+repository = "gazon1/agent-isolation"
+commit = "61773d3fa53cb4159c1016f9064cc9757e1dd7f4"
+default_branch = "main"
+release = "0.3.0"
+
+# A suite: a NAME, the paths that make it and the EVIDENCE LEVEL it carries.
+# The evidence level says what kind of proof the suite is, and the levels are
+# not interchangeable: a static inventory is not a runtime test, and a
+# runtime test on a privileged host is not the same proof as a parity test.
+#
+# The command is optional: it defaults to pytest over the paths, which are
+# the paths of the repository the suite belongs to - the checkout of the
+# consumer for a consumer suite, and this repository for the others.
+
+[[suite]]
+name = "contract-matrix"
+evidence = "static"
+paths = ["tests/test_contract_matrix.py"]
+
+[[suite]]
+name = "library"
+evidence = "library"
+paths = ["tests"]
+
+[[suite]]
+name = "chatgpt-use-parity"
+consumer = "chatgpt-use"
+evidence = "consumer"
+paths = [
+    "tests/python/test_process_kit.py",
+    "tests/python/test_process_lifecycle.py",
+    "tests/python/test_process_output.py",
+]
+
+[[suite]]
+name = "agent-isolation-parity"
+consumer = "agent-isolation"
+evidence = "consumer"
+paths = [
+    "tests/test_process_kit.py",
+    "tests/test_proc.py",
+    "tests/test_runner.py",
+]
+
+# The privileged suites are NOT run on a shared runner: they need a
+# disposable host, and the host is provisioned outside of this repository.
+# Their status and their reason are written down here, so that a check that
+# did not run reports itself as UNAVAILABLE and never as a pass.
+
+[[suite]]
+name = "namespaces-host"
+evidence = "host"
+paths = ["experiments/namespaces/test_experiment.py"]
+status = "unavailable"
+reason = "the privileged integration needs a disposable host; see experiments/namespaces/README.md"
+
+[[suite]]
+name = "host-root"
+evidence = "host"
+paths = ["experiments/host_root/test_experiment.py"]
+status = "unavailable"
+reason = "the privileged integration needs a disposable host; see experiments/host_root/README.md"

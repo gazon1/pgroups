@@ -43,8 +43,61 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   implementation: there is no daemon, no endpoint, no polkit rule, no
   sudoers edit and no setuid helper in this repository, and the two
   consumers are NO-GO in both of them.
+- THE COMPATIBILITY SNAPSHOT LIVES IN ONE MACHINE-READABLE FILE.
+  `compatibility.toml` holds the facts that cannot be discovered at
+  runtime: the identifiers of the consumers, the immutable commits they
+  are audited at, the releases they pin, the named suites and the evidence
+  level of each. A version, a digest and a pin are DERIVED - from the
+  package metadata, from the bytes of the artifact and from the metadata
+  of the consumer - and the manifest holds the EXPECTATION of them. THE
+  RELEASES ARE MANY: the consumers do not advance together, and each of
+  them names the release it pins; every release is downloaded and hashed
+  by the check.
+  `tools/release_audit` reads the manifest and does four things with it:
+  `check` compares the snapshot with the facts and answers PASS, FAIL,
+  SKIPPED or UNAVAILABLE for every check, `render` writes
+  `docs/release-matrix.md` and the rows of the pins of the contract
+  matrix, `verify-artifact` hashes a wheel and compares the digest with
+  the one that is expected, and `propose-updates` prints the patch that
+  moves a consumer's pin to the candidate - and prints it, and touches
+  nothing. The digest it writes is the digest of the PUBLISHED artifact -
+  the bytes that the URL of the release serves - and not the digest of a
+  local build, which is a pin that no consumer could install; a release
+  that is not published yet, and a release that carries other code than
+  the candidate, are refused. THE PYPROJECT OF A CONSUMER AND ITS LOCK
+  FILE ARE ONE DEPENDENCY SNAPSHOT: the check reads both and holds them
+  against each other - two files that name two different artifacts are a
+  FAIL, and not a source that is read first and believed - and the
+  proposal updates BOTH of them. The lock file is resolved with the
+  resolver of the consumer itself, in a copy of the checkout, and the
+  result is checked with `uv lock --check` before the patch is printed: a
+  lock file that did not come out ends the proposal, and a half updated
+  dependency snapshot is not published at all.
+- THE COMPATIBILITY MATRIX IS GENERATED, AND THE CI REJECTS A STALE ONE.
+  `docs/release-matrix.md` is written out of the manifest, and
+  `python -m release_audit render --check` fails with a diff when the
+  checked-in document is not the one that is rendered.
+- THE CANDIDATE WHEEL IS BUILT ONCE, AND EVERY CONSUMER IS CHECKED
+  AGAINST THAT WHEEL. `.github/workflows/compatibility.yml` builds the
+  wheel of the branch, installs THAT wheel in the environment of each
+  consumer, checks out the consumer at the immutable commit of the
+  manifest and runs the consumer's own parity tests against it. The
+  every release of the snapshot is verified by its digest, the privileged
+  suites are NOT run by that workflow and are reported as UNAVAILABLE -
+  with the reason - until a separately verified infrastructure runs them
+  on a host that is proven disposable: a runner label proves nothing. A
+  value of the manifest never reaches the shell of a workflow as code, and
+  the freshness job reports that the default branch of a consumer moved
+  beyond the commit it was audited at.
 
 ### Changed
+
+- THE COMMITS OF THE CONSUMERS COME OUT OF THE MANIFEST. The pins of the
+  contract matrix lived in `tools/contract_matrix/config.py` and in the
+  document and in the workflow, and they were written down three times.
+  They come out of `compatibility.toml` now: the checker reads them from
+  there, the rows of the document are RENDERED out of them, and the
+  workflow checks the consumer out at the commit the manifest names.
 
 - THE CHECKER OF THE CONTRACT MATRIX IS A STATIC INVENTORY, AND NOT A
   SIMULATOR OF PYTEST. The checker used to read the configuration of

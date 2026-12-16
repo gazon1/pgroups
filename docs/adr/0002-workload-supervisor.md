@@ -409,11 +409,11 @@ from pgroups_supervisor import SupervisorClient
 client = SupervisorClient("/run/pgroups/supervisor.sock")
 
 invocation = client.submit(["git", "diff", "--stat"], deadline=30.0)
-invocation.state          # "running"
-invocation.pid            # the host pid
+invocation.state  # "running"
+invocation.pid  # the host pid
 
 state = client.wait(invocation.id, timeout=35.0)
-state.status             # the exit status, and only for the state "ended"
+state.status  # the exit status, and only for the state "ended"
 ```
 
 | the call | what it does | what it returns |

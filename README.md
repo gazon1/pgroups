@@ -1008,6 +1008,85 @@ Neither ADR is an implementation, and neither is a promise that the two
 consumers may adopt the Supervisor: the compatibility matrix above says
 that `chatgpt-use` and `agent-isolation` are NO-GO, and the ADR says the
 same in the same words.
+## The release audit
+
+The snapshot of the release lives in ONE machine-readable file,
+`compatibility.toml`: the identifiers of the consumers, the immutable
+commits they are audited at, the releases they pin, the named suites and
+the evidence level of each. It holds the facts that cannot be discovered
+at runtime, and nothing else: a version, a digest and a pin are DERIVED
+from the package metadata, from the artifact itself and from the metadata
+of the consumer, and the manifest holds the EXPECTATION of them.
+
+THE RELEASES ARE MANY, and not one: a consumer advances its pin in a
+reviewed change of its own repository, and the consumers do not advance
+together. The manifest holds every release a consumer pins - the version,
+the artifact and the digest of it - and every one of them is downloaded
+and hashed by the check, so that the digest of a release is a claim and
+not a decoration. Each consumer names the release it pins.
+
+The small tool in `tools/release_audit` does four things, with the
+standard library and nothing else:
+
+- `check` compares the snapshot with the facts: the pin of a consumer
+  against its own metadata, the digest of an artifact against its bytes,
+  the suites against the checkouts, and the default branch of a consumer
+  against the commit it was audited at. Every check answers PASS, FAIL,
+  SKIPPED or UNAVAILABLE, and it says which evidence it carries - static,
+  library, consumer or host. A check that did not run is never a pass.
+  A suite that is asked for by name is a suite of the manifest: a name
+  that is not there runs nothing at all, and a check that ran nothing is
+  a FAIL. A suite that was asked for and did not run - because the
+  checkout of its consumer was not given, or because it was not asked to
+  run - keeps the gate from being green, and the gate says which one it
+  was.
+  The pyproject of a consumer and its lock file are ONE dependency
+  snapshot: the check reads both, and a consumer whose two files name two
+  different artifacts is a FAIL, and not a source that is read first and
+  believed. A consumer that locks must declare its pin in its metadata
+  as well: a pin that is in one of the two halves of the snapshot and not
+  in the other one is a FAIL too, and the audit says which half is
+  missing it. EVERY DECLARATION OF THE PACKAGE IS READ: a metadata that
+  states the package twice - in the dependencies, in the optional
+  dependencies or in a dependency group - says twice what it wants, and
+  two declarations that do not say the same thing are a FAIL, and not the
+  first one that was read. The candidate artifact must be the wheel of
+  THIS package: a wheel of another package is a FAIL, and the checks that
+  follow it are not run.
+- `render` writes `docs/release-matrix.md` and the rows of the pins out
+  of the manifest, and `render --check` fails with a diff when the
+  checked-in document is stale.
+- `verify-artifact` hashes a wheel, compares the digest with the one that
+  is expected, and holds the package of the wheel to the package of the
+  manifest: the artifact the consumers pin is the artifact of THIS
+  package, and a wheel of another package is a FAIL even when its version
+  and its digest are right.
+- `propose-updates` prints the patch that moves a consumer's pin to the
+  published artifact of the candidate's version: the URL of the release
+  and the digest of the bytes that URL serves are read out of the release
+  itself, and the release must carry the same code AND the same install
+  metadata as the candidate that was evaluated: the METADATA, the WHEEL
+  and the entry points of a wheel say what is installed with it, and a
+  release that says something else installs differently. A release that
+  is not published yet has no bytes to pin, and the proposal is refused. It prints the patch and touches nothing:
+  the pin of a consumer advances only in a reviewed change of the
+  consumer's own repository. The patch is a WHOLE dependency snapshot: a
+  consumer that locks gets its lock file updated too, with the resolver of
+  the consumer itself, in a copy of the checkout - the original checkout
+  is not written to - and the result is checked with `uv lock --check`
+  before it is printed. A lock file that did not come out, and a lock file
+  that still names another artifact, end the proposal: a half updated
+  snapshot is not published at all.
+
+The workflow `.github/workflows/compatibility.yml` builds the candidate
+wheel ONCE, installs THAT wheel in the environment of each consumer, runs
+the consumer's own parity tests against it, and reports the three kinds of
+evidence apart. A value of the manifest never reaches the shell of a
+workflow as code: it is passed as an environment variable and quoted where
+it is used. The privileged suites are NOT run by that workflow: a runner
+label does not prove that a host is disposable, and they stay UNAVAILABLE
+- with the reason - until a separately verified infrastructure runs them
+on a host that is.
 
 ## The experiments
 

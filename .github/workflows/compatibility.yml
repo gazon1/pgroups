@@ -1,0 +1,152 @@
+# The compatibility gate: the candidate wheel, the consumers at their
+# immutable commits, and the freshness of the snapshot.
+#
+# THE KINDS OF EVIDENCE ARE KEPT APART: every release of the snapshot is
+# verified by its digest, the candidate wheel is built ONCE and every
+# consumer is checked against THAT wheel. The privileged suites do NOT run
+# here: a runner label does not prove that a host is disposable, and the
+# suites of the host stay unavailable, with their reason, until a
+# separately verified infrastructure runs them. A check that did not run is
+# reported as skipped or as unavailable, and never as a pass.
+name: compatibility
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # The freshness of the consumers, once a week: the snapshot says when a
+    # consumer moved beyond the commit it was audited at.
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    outputs:
+      consumers: ${{ steps.facts.outputs.consumers }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+      - name: The names of the consumers, out of the manifest
+        id: facts
+        run: echo "consumers=$(PYTHONPATH=tools python3 -m release_audit list consumers)" >> "$GITHUB_OUTPUT"
+      - name: The tools
+        run: uv sync --locked
+      - name: The manifest, the library's own tests and the static inventory
+        run: |
+          PYTHONPATH=tools uv run python -m release_audit check --run-suites
+          PYTHONPATH=tools python3 -m release_audit render --check
+
+  pinned-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Every release of the snapshot, byte for byte
+        run: |
+          for version in $(PYTHONPATH=tools python3 -m release_audit list releases --lines); do
+            url=$(PYTHONPATH=tools python3 -m release_audit release --version "$version" --field url)
+            digest=$(PYTHONPATH=tools python3 -m release_audit release --version "$version" --field sha256)
+            curl --fail --location --silent --show-error "$url" --output "/tmp/release-$version.whl"
+            PYTHONPATH=tools python3 -m release_audit verify-artifact --wheel "/tmp/release-$version.whl" --expect-version "$version" --expect-sha256 "$digest"
+          done
+
+  candidate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+      - name: The candidate wheel, built ONCE
+        run: uv build --wheel --out-dir dist
+      - name: The version and the digest of that wheel
+        run: PYTHONPATH=tools python3 -m release_audit verify-artifact --wheel dist/*.whl
+      - name: The candidate wheel, for the consumers
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.0.0
+        with:
+          name: candidate-wheel
+          path: dist/*.whl
+          if-no-files-found: error
+
+  consumers:
+    needs: [snapshot, candidate]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        consumer: ${{ fromJSON(needs.snapshot.outputs.consumers) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          # The consumers run 3.12, and the lock of a consumer is resolved
+          # for the version its own metadata asks for.
+          python-version: "3.12"
+      - name: The immutable commit of the consumer
+        id: pin
+        env:
+          # The name of the consumer comes out of the manifest, and the
+          # manifest is the content of the pull request. A value of that
+          # kind never reaches the shell as code: it is passed as an
+          # environment variable and quoted where it is used.
+          CONSUMER: ${{ matrix.consumer }}
+        run: |
+          echo "repository=$(PYTHONPATH=tools python3 -m release_audit pin --consumer "$CONSUMER" --field repository)" >> "$GITHUB_OUTPUT"
+          echo "commit=$(PYTHONPATH=tools python3 -m release_audit pin --consumer "$CONSUMER" --field commit)" >> "$GITHUB_OUTPUT"
+      - name: Checkout the consumer at that commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ steps.pin.outputs.repository }}
+          ref: ${{ steps.pin.outputs.commit }}
+          path: consumer
+          persist-credentials: false
+      - name: The candidate wheel
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
+        with:
+          name: candidate-wheel
+          path: candidate
+      - name: The environment of the consumer, with the candidate wheel in it
+        run: |
+          cd consumer
+          uv sync --frozen
+          uv pip install --python .venv/bin/python --reinstall ../candidate/*.whl
+      - name: The parity suite against the exact candidate wheel
+        env:
+          CONSUMER: ${{ matrix.consumer }}
+        run: |
+          export PATH="$GITHUB_WORKSPACE/consumer/.venv/bin:$PATH"
+          PYTHONPATH="$GITHUB_WORKSPACE/tools" python3 -m release_audit check --artifact "$GITHUB_WORKSPACE"/candidate/*.whl --consumer "$CONSUMER=$GITHUB_WORKSPACE/consumer" --suite "${CONSUMER}-parity" --run-suites
+
+  freshness:
+    # The drift of a consumer is REPORTED and not a gate: a snapshot that
+    # went stale is a thing to refresh, and not a failure of this commit.
+    # The weekly sweep IS the gate: it says that the refresh is due. A
+    # pull request and a manual run are diagnostics: they say that the
+    # snapshot went stale, and they do not hold the gate of a commit that
+    # has nothing to do with that drift.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: The default branch of every consumer
+        run: PYTHONPATH=tools python3 -m release_audit check --freshness
+        # The status of the freshness is never hidden: the check prints
+        # STALE and UNAVAILABLE when it cannot say that the snapshot is
+        # current. Only the weekly sweep makes that status a gate.
+        continue-on-error: ${{ github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
+
+# The privileged suites (the ones of the evidence level "host") are NOT run
+# by this workflow, and not by any runner that is picked by a label: a label
+# does not prove that a host is ephemeral, and a privileged integration on a
+# host that is not disposable is a breach of the boundary the experiments
+# exist to prove. The manifest declares those suites unavailable, with the
+# reason, and the check reports them as UNAVAILABLE and never as a pass.
+#
+# They run where they can be trusted: on a disposable host that is
+# provisioned outside of this repository, with the audit of this repository
+# invoked by hand (`python -m release_audit check --suite namespaces-host
+# --run-suites --force`) after the host has been verified to be disposable.

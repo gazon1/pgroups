@@ -45,11 +45,20 @@ jobs:
         run: uv run pytest experiments/host_root
       - name: The namespace and security-layer experiment, where the host allows it
         run: uv run pytest experiments/namespaces
+      - name: The immutable commit of the agent-isolation consumer
+        id: agent-isolation
+        run: |
+          echo "repository=$(PYTHONPATH=tools python3 -m release_audit pin --consumer agent-isolation --field repository)" >> "$GITHUB_OUTPUT"
+          echo "commit=$(PYTHONPATH=tools python3 -m release_audit pin --consumer agent-isolation --field commit)" >> "$GITHUB_OUTPUT"
       - name: Checkout the pinned agent-isolation consumer
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          repository: gazon1/agent-isolation
-          ref: 61773d3fa53cb4159c1016f9064cc9757e1dd7f4
+          # The repository is a fact of the manifest, and the manifest is
+          # the only place that holds it: the name above selects the
+          # consumer and the audit refuses a name the manifest does not
+          # hold.
+          repository: ${{ steps.agent-isolation.outputs.repository }}
+          ref: ${{ steps.agent-isolation.outputs.commit }}
           path: agent-isolation
           persist-credentials: false
       - name: Install Bubblewrap for consumer parity
@@ -57,7 +66,7 @@ jobs:
       - name: Consumer parity against the pinned Bubblewrap argv
         env:
           AGENT_ISOLATION_REPO: ${{ github.workspace }}/agent-isolation
-          AGENT_ISOLATION_REF: 61773d3fa53cb4159c1016f9064cc9757e1dd7f4
+          AGENT_ISOLATION_REF: ${{ steps.agent-isolation.outputs.commit }}
           NAMESPACE_PARITY_REQUIRED: "1"
         run: >-
           uv run pytest

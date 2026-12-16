@@ -112,7 +112,25 @@ NL = "\n"
 GATES_OVER_DOCUMENTS = (
     "test_contract_matrix.py",
     "test_compatibility_matrix.py",
+    # The release audit checks a SNAPSHOT of the release and not a promise
+    # of the package: the map of the contracts does not name it.
+    "test_release_audit.py",
+    # The workflows of the audit are the orchestration of that snapshot and
+    # not a promise of the package: the map of the contracts does not name
+    # them either.
+    "test_release_audit_workflow.py",
 )
+
+
+def test_every_gate_of_the_release_audit_is_declared_as_a_gate() -> None:
+    """The tests of the release audit check a SNAPSHOT of the release and
+    not a promise of the package, and every one of them is declared as a
+    gate over a document: a file that checks the snapshot and is not
+    declared is a gate that the map of the contracts does not know about."""
+    declared = set(GATES_OVER_DOCUMENTS)
+    files = {path.name for path in (ROOT / "tests").glob("test_release_audit*.py")}
+    assert files
+    assert files <= declared
 
 
 def _document() -> str:
